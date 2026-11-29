@@ -657,6 +657,29 @@ inline void FastQueryReplicaList(void* conn, DsListPtr* outConstruct, DsListPtr*
         DsMapNode* arr0 = list0->arr;
         uint32_t w0 = 0;
         for (uint32_t i = 0; i < n0; ++i) {
+            if (i + 4u < n0 && arr0[i + 4u].val) {
+                const char* pfRep = static_cast<const char*>(arr0[i + 4u].val);
+#if defined(__GNUC__) || defined(__clang__)
+                __builtin_prefetch(pfRep - 0x20, 0, 3);
+#elif defined(_MSC_VER)
+                _mm_prefetch(pfRep - 0x20, _MM_HINT_T0);
+#endif
+            }
+            if (i + 2u < n0 && arr0[i + 2u].val) {
+                void* r2 = arr0[i + 2u].val;
+                if (*reinterpret_cast<void* const* const*>(r2) == cfg.networkProxyVtbl) {
+                    const char* e2 = *reinterpret_cast<const char* const*>(static_cast<const char*>(r2) - 0x08);
+                    if (e2) {
+#if defined(__GNUC__) || defined(__clang__)
+                        __builtin_prefetch(e2 + cfg.offEntHidden1c4, 0, 3);
+                        __builtin_prefetch(e2 + cfg.offEntDestroyed, 0, 3);
+#elif defined(_MSC_VER)
+                        _mm_prefetch(e2 + cfg.offEntHidden1c4, _MM_HINT_T0);
+                        _mm_prefetch(e2 + cfg.offEntDestroyed, _MM_HINT_T0);
+#endif
+                    }
+                }
+            }
             void* rep = arr0[i].val;
             if (!rep) continue;
 
@@ -881,6 +904,29 @@ inline void FastQueryReplicaList(void* conn, DsListPtr* outConstruct, DsListPtr*
         DsMapNode* arr1 = list1->arr;
         uint32_t w1 = 0;
         for (uint32_t i = 0; i < n1; ++i) {
+            if (i + 4u < n1 && arr1[i + 4u].key) {
+                const char* pfRep = static_cast<const char*>(arr1[i + 4u].key);
+#if defined(__GNUC__) || defined(__clang__)
+                __builtin_prefetch(pfRep - 0x20, 0, 3);
+#elif defined(_MSC_VER)
+                _mm_prefetch(pfRep - 0x20, _MM_HINT_T0);
+#endif
+            }
+            if (i + 2u < n1 && arr1[i + 2u].key) {
+                void* r2 = arr1[i + 2u].key;
+                if (*reinterpret_cast<void* const* const*>(r2) == cfg.networkProxyVtbl) {
+                    const char* e2 = *reinterpret_cast<const char* const*>(static_cast<const char*>(r2) - 0x08);
+                    if (e2) {
+#if defined(__GNUC__) || defined(__clang__)
+                        __builtin_prefetch(e2 + cfg.offEntHidden1c4, 0, 3);
+                        __builtin_prefetch(e2 + cfg.offEntDestroyed, 0, 3);
+#elif defined(_MSC_VER)
+                        _mm_prefetch(e2 + cfg.offEntHidden1c4, _MM_HINT_T0);
+                        _mm_prefetch(e2 + cfg.offEntDestroyed, _MM_HINT_T0);
+#endif
+                    }
+                }
+            }
             void* rep = arr1[i].key;
             if (!rep) {
                 if (w1 != i) arr1[w1] = arr1[i];

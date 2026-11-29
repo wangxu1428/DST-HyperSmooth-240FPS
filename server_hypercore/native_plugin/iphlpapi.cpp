@@ -835,6 +835,10 @@ inline hc_async_save::AsyncSaveQueue& GetAsyncSave() noexcept {
         static std::atomic<bool> init{false};
         if (!init.exchange(true, std::memory_order_acq_rel)) {
             p = new (g_asyncSaveStorage) hc_async_save::AsyncSaveQueue();
+            const auto hcCaps = hc_server_tier::ProbeHostCaps();
+            if (hcCaps.isHybridCpu && hcCaps.effCoreMask != 0u) {
+                p->SetWorkerAffinityMask(hcCaps.effCoreMask);
+            }
             g_asyncSavePtr.store(p, std::memory_order_release);
         } else {
             while (!(p = g_asyncSavePtr.load(std::memory_order_acquire))) {
@@ -1168,6 +1172,12 @@ void RunZeroCopySpatialQuery(void* grid, const float* posXZ, float radius, void*
                 void** p = cur->ent_begin;
                 void** e = cur->ent_end;
                 while (p < e) {
+                    if (p + 2 < e && p[2]) {
+                        _mm_prefetch(reinterpret_cast<const char*>(p[2]), _MM_HINT_T0);
+                    }
+                    if (p + 1 < e && p[1]) {
+                        _mm_prefetch(reinterpret_cast<const char*>(p[1]) + 0x100, _MM_HINT_T0);
+                    }
                     if (!vis(visitor, *p)) {
                         g_stats.spatial_cells_visited.fetch_add(visited_cells, std::memory_order_relaxed);
                         return;
@@ -1357,13 +1367,17 @@ void HookLuaClose(void* L) {
     }
 }
 
+static thread_local int tl_inSimUpdateDepth = 0;
+
 int HookLuaGc(void* L, int what, int data) {
     if (!g_origLuaGc) return 0;
     // Intercept external Lua/Mod explicit collectgarbage("collect") nukes ONLY during steady-state
-    // active Simulation gameplay on the main sim thread, past startup warmup, on the exact Sim VM!
+    // active Simulation::Update ticks (NEVER during ~Simulation() shutdown! Blocking shutdown
+    // LUA_GCCOLLECT leaves Physics userdata alive until lua_close() after btCollisionWorld is freed!).
     const DWORD mainTid = g_mainSimThreadId.load(std::memory_order_acquire);
     const void* activeG = g_activeSimGlobalState.load(std::memory_order_acquire);
     if (what == 2 /*LUA_GCCOLLECT*/ &&
+        tl_inSimUpdateDepth > 0 &&
         g_cfg.enable_anti_stw_gc &&
         g_setGcBudget != nullptr &&
         mainTid != 0 && GetCurrentThreadId() == mainTid &&
@@ -2811,6 +2825,10 @@ uint8_t HookSimUpdate(void* sim, float dt, uint8_t flag) {
     g_stats.cur_tick_gc_us = 0;
     tl_tickProf = {};
     const int64_t t0 = NowQpc();
+    struct SimUpdateDepthGuard {
+        SimUpdateDepthGuard() noexcept  { ++tl_inSimUpdateDepth; }
+        ~SimUpdateDepthGuard() noexcept { --tl_inSimUpdateDepth; }
+    } simDepthGuard;
     const uint8_t ret = g_origSimUpdate(sim, dt, flag);
     const uint64_t totalUs = static_cast<uint64_t>(QpcDeltaUs(t0, NowQpc()));
 

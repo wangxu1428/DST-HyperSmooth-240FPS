@@ -418,6 +418,15 @@ public:
         LeaveCriticalSection(&cs_);
     }
 
+    void SetWorkerAffinityMask(uintptr_t mask) noexcept {
+        workerAffinityMask_.store(mask, std::memory_order_relaxed);
+        EnterCriticalSection(&cs_);
+        if (workerStarted_ && workerThread_ && mask != 0u) {
+            SetThreadAffinityMask(workerThread_, static_cast<DWORD_PTR>(mask));
+        }
+        LeaveCriticalSection(&cs_);
+    }
+
     uint64_t EnqueuedCount() const noexcept { return enqueuedCount_.load(std::memory_order_relaxed); }
     uint64_t CommittedCount() const noexcept { return committedCount_.load(std::memory_order_relaxed); }
     uint64_t CommittedBytes() const noexcept { return committedBytes_.load(std::memory_order_relaxed); }
@@ -479,6 +488,11 @@ private:
                 LeaveCriticalSection(&cs_);
                 FlushAll();
                 return false;
+            }
+            SetThreadPriority(workerThread_, THREAD_PRIORITY_BELOW_NORMAL);
+            const uintptr_t aff = workerAffinityMask_.load(std::memory_order_relaxed);
+            if (aff != 0u) {
+                SetThreadAffinityMask(workerThread_, static_cast<DWORD_PTR>(aff));
             }
             workerStarted_ = true;
         }
@@ -754,6 +768,7 @@ private:
     uint64_t                         completedSeq_  = 0;
     size_t                           pendingBytes_  = 0;
     HANDLE                           workerThread_  = nullptr;
+    std::atomic<uintptr_t>           workerAffinityMask_{0u};
     SeqResult                        resultRing_[kResultRingSize]{};
     FlushFileBuffersFn_t             flushFn_       = &FlushFileBuffers;
 

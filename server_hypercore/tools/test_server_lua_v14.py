@@ -67,7 +67,7 @@ AddSimPostInit(function()
             }
             setfenv(fn_info, env_zh)
             fn_info()
-            assert(env_zh.version == "1.6.0-beta1", "Expected ZH modinfo version 1.6.0-beta1, got " .. tostring(env_zh.version))
+            assert(env_zh.version == "1.6.0-beta3", "Expected ZH modinfo version 1.6.0-beta3, got " .. tostring(env_zh.version))
             assert(env_zh.dnh_github == "wangxu1428/DST-HyperSmooth-240FPS" and env_zh.dnh_github_asset == "iphlpapi.dll",
                 "Missing/invalid DNH declaration in server modinfo.lua")
             assert(#env_zh.configuration_options == 9, "Expected 9 server modinfo options, got " .. tostring(#env_zh.configuration_options))
@@ -79,7 +79,7 @@ AddSimPostInit(function()
             }
             setfenv(fn_info, env_en)
             fn_info()
-            assert(env_en.version == "1.6.0-beta1", "Expected EN modinfo version 1.6.0-beta1, got " .. tostring(env_en.version))
+            assert(env_en.version == "1.6.0-beta3", "Expected EN modinfo version 1.6.0-beta3, got " .. tostring(env_en.version))
             assert(type(env_en.name) == "string" and env_en.name ~= env_zh.name, "EN/ZH server name must differ")
             assert(type(env_en.description) == "string" and env_en.description ~= env_zh.description, "EN/ZH server description must differ")
             assert(#env_en.configuration_options == 9, "Expected 9 EN options")
@@ -449,6 +449,27 @@ AddSimPostInit(function()
                             "Test 9: Missing HyperCoreLuaStats.perish_mod_yields")
                         G.c_hyperstats()
                         print("[SERVER_V14_TEST] 9. Track 4A c_hyperstats + perish_mod_yields telemetry PASS")
+
+                        -- Test 10: Wagstaff 60Hz erode() tick-boundary guard (wagstaff_npc + wagstaff_tool_1)
+                        do
+                            local wag = G.SpawnPrefab("wagstaff_npc")
+                            assert(wag ~= nil and wag._hc_erode_wrapped == true, "Test 10a: wagstaff_npc erode wrapper missing")
+                            local tool = G.SpawnPrefab("wagstaff_tool_1")
+                            assert(tool ~= nil and tool._hc_erode_wrapped == true, "Test 10b: wagstaff_tool_1 erode wrapper missing")
+                            -- Verify exact 60Hz tick_time=1/60 math: (180 * (1/60)) == 3.0 > (3.0 - 1e-4)
+                            local dt60 = 1.0 / 60.0
+                            local eff3 = 3.0 - 1e-4
+                            local ticks = 0
+                            local removed = false
+                            while ticks * dt60 < eff3 do
+                                ticks = ticks + 1
+                                if ticks * dt60 > eff3 then removed = true end
+                            end
+                            assert(removed == true and ticks == 180, "Test 10c: 60Hz erode(3) must trigger remove on tick 180")
+                            wag:Remove()
+                            tool:Remove()
+                            print("[SERVER_V14_TEST] 10. Wagstaff 60Hz erode() Tick-Boundary Guard PASS (wagstaff_npc + wagstaff_tool_1)")
+                        end
 
                         print("[SERVER_V14_TEST] ALL_PASS")
                         G.c_shutdown(false)

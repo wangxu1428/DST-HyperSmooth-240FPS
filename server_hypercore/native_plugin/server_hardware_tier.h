@@ -76,11 +76,24 @@ inline const char* TierName(ServerTier t) noexcept {
 }
 
 struct HostCaps {
-    uint32_t logicalCores  = 4;
-    uint32_t perfCoreCount = 0;
-    uint32_t perfCoreIds[64] = {};
-    uint64_t totalRamMb    = 0;
+    uint32_t  logicalCores    = 4;
+    uint32_t  perfCoreCount   = 0;
+    uint32_t  perfCoreIds[64] = {};
+    uintptr_t perfCoreMask    = 0;
+    uintptr_t effCoreMask     = 0;
+    bool      isHybridCpu     = false;
+    uint64_t  totalRamMb      = 0;
 };
+
+#ifdef _WIN32
+struct HcProcRelAbi {
+    BYTE           Flags;
+    BYTE           EfficiencyClass;
+    BYTE           Reserved[20];
+    WORD           GroupCount;
+    GROUP_AFFINITY GroupMask[1];
+};
+#endif
 
 inline HostCaps ProbeHostCaps() noexcept {
     HostCaps caps{};
@@ -110,38 +123,44 @@ inline HostCaps ProbeHostCaps() noexcept {
                 if (raw) {
                     if (pLpiEx(RelationProcessorCore,
                                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(raw), &bytes)) {
-                        uint8_t maxEff = 0;
+                        uint8_t maxEff = 0u;
+                        uint8_t minEff = 0xFFu;
                         for (DWORD off = 0; off + sizeof(DWORD) * 2u <= bytes; ) {
-                            auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(raw + off);
-                            if (info->Size == 0 || off + info->Size > bytes) break;
-                            if (info->Relationship == RelationProcessorCore) {
-                                if (info->Processor.EfficiencyClass > maxEff) {
-                                    maxEff = info->Processor.EfficiencyClass;
-                                }
+                            const uint32_t rel = *reinterpret_cast<const uint32_t*>(raw + off);
+                            const uint32_t sz  = *reinterpret_cast<const uint32_t*>(raw + off + 4u);
+                            if (sz == 0u || off + sz > bytes) break;
+                            if (rel == static_cast<uint32_t>(RelationProcessorCore) && sz >= 8u + sizeof(HcProcRelAbi)) {
+                                const auto* pr = reinterpret_cast<const HcProcRelAbi*>(raw + off + 8u);
+                                if (pr->EfficiencyClass > maxEff) maxEff = pr->EfficiencyClass;
+                                if (pr->EfficiencyClass < minEff) minEff = pr->EfficiencyClass;
                             }
-                            off += info->Size;
+                            off += sz;
                         }
                         for (DWORD off = 0; off + sizeof(DWORD) * 2u <= bytes && caps.perfCoreCount < 64u; ) {
-                            auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(raw + off);
-                            if (info->Size == 0 || off + info->Size > bytes) break;
-                            if (info->Relationship == RelationProcessorCore &&
-                                info->Processor.EfficiencyClass == maxEff &&
-                                info->Processor.GroupCount > 0) {
-                                const KAFFINITY mask = info->Processor.GroupMask[0].Mask;
-                                if (mask != 0) {
-                                    uint32_t bit = 0;
-                                    KAFFINITY m = mask;
-                                    while ((m & 1u) == 0 && bit < 63u) {
-                                        m >>= 1u;
-                                        ++bit;
-                                    }
-                                    if (info->Processor.GroupMask[0].Group == 0) {
+                            const uint32_t rel = *reinterpret_cast<const uint32_t*>(raw + off);
+                            const uint32_t sz  = *reinterpret_cast<const uint32_t*>(raw + off + 4u);
+                            if (sz == 0u || off + sz > bytes) break;
+                            if (rel == static_cast<uint32_t>(RelationProcessorCore) && sz >= 8u + sizeof(HcProcRelAbi)) {
+                                const auto* pr = reinterpret_cast<const HcProcRelAbi*>(raw + off + 8u);
+                                if (pr->GroupCount > 0u && pr->GroupMask[0].Group == 0u) {
+                                    const KAFFINITY mask = pr->GroupMask[0].Mask;
+                                    if (pr->EfficiencyClass == maxEff && mask != 0) {
+                                        caps.perfCoreMask |= static_cast<uintptr_t>(mask);
+                                        uint32_t bit = 0;
+                                        KAFFINITY m = mask;
+                                        while ((m & 1u) == 0 && bit < 63u) {
+                                            m >>= 1u;
+                                            ++bit;
+                                        }
                                         caps.perfCoreIds[caps.perfCoreCount++] = bit;
+                                    } else if (mask != 0) {
+                                        caps.effCoreMask |= static_cast<uintptr_t>(mask);
                                     }
                                 }
                             }
-                            off += info->Size;
+                            off += sz;
                         }
+                        caps.isHybridCpu = (maxEff > minEff) && (caps.perfCoreMask != 0) && (caps.effCoreMask != 0);
                     }
                     std::free(raw);
                 }

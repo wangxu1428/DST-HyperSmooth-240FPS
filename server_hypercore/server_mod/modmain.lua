@@ -93,6 +93,8 @@ local HC_LUA_STATS = {
     sim_tick_rate = 30,
     hardware_tier = 1,
     replica_pacing_budget = -1,
+    builder_memo_hits = 0,
+    builder_memo_misses = 0,
 }
 rawset(G, "HyperCoreLuaStats", HC_LUA_STATS)
 
@@ -1311,6 +1313,217 @@ if OPT_WILD_BEEFALO_CAP > 0 then
                 end
                 return orig_test(herd_inst)
             end)
+        end
+    end)
+end
+
+-- =============================================================================
+-- 60Hz Tick-Boundary Erosion Guard for Wagstaff NPCs & Moonstorm Tools
+-- Klei's wagstaff_npc.lua & wagstaff_tools.lua `erode()` loop checks:
+--   `while ticks * tick_time < time_to_erode` followed by `if ticks * tick_time > time_to_erode`
+-- (strict `>` instead of `>=`). At 60Hz (tick_time = 1/60), integer durations
+-- like 2s (120/60 == 2.0) or 3s (180/60 == 3.0) land on exact equality, so
+-- neither `<` nor `>` triggers: Wagstaff turns invisible without ever calling
+-- `inst:Remove()`, permanently blocking `onremovewagstaff` & future respawns.
+-- Subtracting a tiny epsilon (1e-4) from `time` guarantees the final tick
+-- strictly exceeds `time_to_erode` at any tick rate (30/60/120Hz), with a
+-- belt-and-suspenders `DoTaskInTime` removal fallback when `removewhendone` is true.
+-- =============================================================================
+if type(AddPrefabPostInit) == "function" then
+    local WAGSTAFF_ERODE_PREFABS = {
+        "wagstaff_npc",
+        "wagstaff_npc_pstboss",
+        "wagstaff_npc_mutations",
+        "wagstaff_npc_wagpunk",
+        "wagstaff_npc_wagpunk_arena",
+        "wagstaff_tool_1",
+        "wagstaff_tool_2",
+        "wagstaff_tool_3",
+        "wagstaff_tool_4",
+        "wagstaff_tool_5",
+    }
+    for _, prefab in ipairs(WAGSTAFF_ERODE_PREFABS) do
+        AddPrefabPostInit(prefab, function(inst)
+            if not (G.TheWorld and G.TheWorld.ismastersim) then return end
+            if type(inst.erode) ~= "function" or inst._hc_erode_wrapped then return end
+            inst._hc_erode_wrapped = true
+            local orig_erode = inst.erode
+            inst.erode = function(self, time, erodein, removewhendone, ...)
+                local eff_time = time or 1
+                if type(eff_time) == "number" and eff_time > 0.05 then
+                    eff_time = eff_time - 1e-4
+                end
+                local r = orig_erode(self, eff_time, erodein, removewhendone, ...)
+                if type(self.DoTaskInTime) == "function" then
+                    local fallback_delay = (type(time) == "number" and time > 0) and (time + 0.25) or 1.25
+                    if removewhendone then
+                        self:DoTaskInTime(fallback_delay, function(e)
+                            if e ~= nil and e.IsValid ~= nil and e:IsValid() then
+                                e:Remove()
+                            end
+                        end)
+                    elseif erodein then
+                        self:DoTaskInTime(fallback_delay, function(e)
+                            if e ~= nil and e.IsValid ~= nil and e:IsValid() then
+                                if e.AnimState ~= nil and type(e.AnimState.SetErosionParams) == "function" then
+                                    local cutoff = (type(e.erodeparam) == "number") and e.erodeparam or -0.125
+                                    e.AnimState:SetErosionParams(0, cutoff, -1.0)
+                                end
+                                if e.DynamicShadow ~= nil and type(e.DynamicShadow.Enable) == "function" then
+                                    e.DynamicShadow:Enable(true)
+                                end
+                                e.shadow = true
+                                if e.Light ~= nil and type(e.Light.Enable) == "function" then
+                                    e.Light:Enable(true)
+                                end
+                            end
+                        end)
+                    end
+                end
+                return r
+            end
+        end)
+    end
+end
+
+-- =============================================================================
+-- Server-Side Zero-Divergence Builder Scoped Epoch Memoization
+-- Eliminates redundant HasTag / EquipHasTag / HasItemWithTag / medal_infosave
+-- queries during heavy-mod EvaluateTechTrees / HasIngredients / CanBuild scans.
+-- Strictly scoped to a single synchronous call (depth 0->1->0, guaranteed restore).
+-- =============================================================================
+if type(AddComponentPostInit) == "function" then
+    local _HC_NIL_MARK = {}
+    local function RunWithBuilderMemo(builder, fn, ...)
+        local inst = builder ~= nil and builder.inst or nil
+        if inst == nil then
+            return fn(builder, ...)
+        end
+        local depth = (builder._hc_memo_depth or 0) + 1
+        builder._hc_memo_depth = depth
+        if depth > 1 then
+            local ok, r1, r2, r3, r4 = pcall(fn, builder, ...)
+            builder._hc_memo_depth = depth - 1
+            if not ok then G.error(r1, 0) end
+            return r1, r2, r3, r4
+        end
+
+        local orig_has_tag = inst.HasTag
+        local tag_cache = nil
+        if type(orig_has_tag) == "function" then
+            tag_cache = {}
+            inst.HasTag = function(self_inst, tag)
+                if self_inst == inst and type(tag) == "string" then
+                    local cached = tag_cache[tag]
+                    if cached ~= nil then
+                        HC_LUA_STATS.builder_memo_hits = HC_LUA_STATS.builder_memo_hits + 1
+                        return cached
+                    end
+                    HC_LUA_STATS.builder_memo_misses = HC_LUA_STATS.builder_memo_misses + 1
+                    local res = orig_has_tag(self_inst, tag) and true or false
+                    tag_cache[tag] = res
+                    return res
+                end
+                return orig_has_tag(self_inst, tag)
+            end
+        end
+
+        local inv = inst.components ~= nil and inst.components.inventory or nil
+        local orig_equip_has_tag = inv ~= nil and inv.EquipHasTag or nil
+        local orig_has_item_tag = inv ~= nil and inv.HasItemWithTag or nil
+        local equip_cache = nil
+        local item_min_true = nil
+        local item_max_false = nil
+        if type(orig_equip_has_tag) == "function" then
+            equip_cache = {}
+            inv.EquipHasTag = function(self_inv, tag)
+                if self_inv == inv and type(tag) == "string" then
+                    local cached = equip_cache[tag]
+                    if cached ~= nil then
+                        HC_LUA_STATS.builder_memo_hits = HC_LUA_STATS.builder_memo_hits + 1
+                        return cached
+                    end
+                    HC_LUA_STATS.builder_memo_misses = HC_LUA_STATS.builder_memo_misses + 1
+                    local res = orig_equip_has_tag(self_inv, tag) and true or false
+                    equip_cache[tag] = res
+                    return res
+                end
+                return orig_equip_has_tag(self_inv, tag)
+            end
+        end
+        if type(orig_has_item_tag) == "function" then
+            item_min_true = {}
+            item_max_false = {}
+            inv.HasItemWithTag = function(self_inv, tag, amount)
+                if self_inv == inv and type(tag) == "string" and (amount == nil or type(amount) == "number") then
+                    local req = amount or 1
+                    local mt = item_min_true[tag]
+                    if mt ~= nil and req <= mt then
+                        HC_LUA_STATS.builder_memo_hits = HC_LUA_STATS.builder_memo_hits + 1
+                        return true
+                    end
+                    local mf = item_max_false[tag]
+                    if mf ~= nil and req >= mf then
+                        HC_LUA_STATS.builder_memo_hits = HC_LUA_STATS.builder_memo_hits + 1
+                        return false
+                    end
+                    HC_LUA_STATS.builder_memo_misses = HC_LUA_STATS.builder_memo_misses + 1
+                    local res = orig_has_item_tag(self_inv, tag, amount) and true or false
+                    if res then
+                        if mt == nil or req > mt then item_min_true[tag] = req end
+                    else
+                        if mf == nil or req < mf then item_max_false[tag] = req end
+                    end
+                    return res
+                end
+                return orig_has_item_tag(self_inv, tag, amount)
+            end
+        end
+
+        local medal = inst.components ~= nil and inst.components.medal_infosave or nil
+        local orig_medal_act = medal ~= nil and medal.IsActivated or nil
+        local medal_cache = nil
+        if type(orig_medal_act) == "function" then
+            medal_cache = {}
+            medal.IsActivated = function(self_m, key, ...)
+                if self_m == medal and select("#", ...) == 0 and key ~= nil then
+                    local cached = medal_cache[key]
+                    if cached ~= nil then
+                        HC_LUA_STATS.builder_memo_hits = HC_LUA_STATS.builder_memo_hits + 1
+                        if cached == _HC_NIL_MARK then return nil end
+                        return cached
+                    end
+                    HC_LUA_STATS.builder_memo_misses = HC_LUA_STATS.builder_memo_misses + 1
+                    local res = orig_medal_act(self_m, key)
+                    medal_cache[key] = (res == nil) and _HC_NIL_MARK or res
+                    return res
+                end
+                return orig_medal_act(self_m, key, ...)
+            end
+        end
+
+        local ok, r1, r2, r3, r4 = pcall(fn, builder, ...)
+
+        if tag_cache ~= nil then inst.HasTag = orig_has_tag end
+        if equip_cache ~= nil then inv.EquipHasTag = orig_equip_has_tag end
+        if item_min_true ~= nil then inv.HasItemWithTag = orig_has_item_tag end
+        if medal_cache ~= nil then medal.IsActivated = orig_medal_act end
+        builder._hc_memo_depth = 0
+
+        if not ok then G.error(r1, 0) end
+        return r1, r2, r3, r4
+    end
+
+    AddComponentPostInit("builder", function(self)
+        if type(self) ~= "table" or self._hc_builder_memo_hooked then return end
+        self._hc_builder_memo_hooked = true
+        for _, mname in ipairs({ "EvaluateTechTrees", "HasIngredients", "CanBuild" }) do
+            local orig_m = self[mname]
+            if type(orig_m) == "function" then
+                self[mname] = function(b, ...)
+                    return RunWithBuilderMemo(b, orig_m, ...)
+                end
+            end
         end
     end)
 end
