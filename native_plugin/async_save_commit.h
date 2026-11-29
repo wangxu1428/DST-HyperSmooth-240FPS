@@ -414,6 +414,15 @@ public:
     uint64_t CompressedCount() const noexcept { return asyncCompressedCount_.load(std::memory_order_relaxed); }
     uint64_t CompressUsSum() const noexcept { return asyncCompressUsSum_.load(std::memory_order_relaxed); }
 
+    void SetWorkerAffinityMask(uintptr_t mask) noexcept {
+        workerAffinityMask_.store(mask, std::memory_order_relaxed);
+        EnterCriticalSection(&cs_);
+        if (workerStarted_ && workerThread_ && mask != 0u) {
+            SetThreadAffinityMask(workerThread_, static_cast<DWORD_PTR>(mask));
+        }
+        LeaveCriticalSection(&cs_);
+    }
+
     void ResetTelemetry() noexcept {
         enqueuedCount_.store(0, std::memory_order_relaxed);
         committedCount_.store(0, std::memory_order_relaxed);
@@ -464,6 +473,11 @@ private:
                 LeaveCriticalSection(&cs_);
                 FlushAll();
                 return false;
+            }
+            SetThreadPriority(workerThread_, THREAD_PRIORITY_BELOW_NORMAL);
+            const uintptr_t aff = workerAffinityMask_.load(std::memory_order_relaxed);
+            if (aff != 0u) {
+                SetThreadAffinityMask(workerThread_, static_cast<DWORD_PTR>(aff));
             }
             workerStarted_ = true;
         }
@@ -751,6 +765,7 @@ private:
     std::atomic<uint64_t> flushCount_{0};
     std::atomic<uint64_t> errorCount_{0};
     std::atomic<uint64_t> backpressureWaits_{0};
+    std::atomic<uintptr_t> workerAffinityMask_{0u};
     std::atomic<uint64_t> asyncCompressedCount_{0};
     std::atomic<uint64_t> asyncCompressUsSum_{0};
 };

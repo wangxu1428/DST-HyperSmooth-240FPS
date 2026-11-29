@@ -56,7 +56,7 @@ AddSimPostInit(function()
     }
     setfenv(fn_info, bare_env)
     fn_info()
-    assert(bare_env.version == "2.9.7-beta1", "Expected modinfo version 2.9.7-beta1, got " .. tostring(bare_env.version))
+    assert(bare_env.version == "2.9.7-beta3", "Expected modinfo version 2.9.7-beta3, got " .. tostring(bare_env.version))
     assert(bare_env.dnh_github == "wangxu1428/DST-HyperSmooth-240FPS" and bare_env.dnh_github_asset == "dinput8.dll",
            "Missing DNH bootstrap declaration in modinfo.lua")
     assert(bare_env.client_only_mod == true and bare_env.all_clients_require_mod == false, "Wrong mod flags")
@@ -92,7 +92,7 @@ AddSimPostInit(function()
     }
     setfenv(fn_info, bare_env_en)
     fn_info()
-    assert(bare_env_en.version == "2.9.7-beta1", "Expected EN modinfo version 2.9.7-beta1, got " .. tostring(bare_env_en.version))
+    assert(bare_env_en.version == "2.9.7-beta3", "Expected EN modinfo version 2.9.7-beta3, got " .. tostring(bare_env_en.version))
     assert(type(bare_env_en.name) == "string" and bare_env_en.name ~= bare_env.name,
            "Expected localized EN modinfo name to differ from ZH")
     assert(type(bare_env_en.description) == "string" and bare_env_en.description ~= bare_env.description,

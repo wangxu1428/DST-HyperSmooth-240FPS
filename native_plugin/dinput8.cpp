@@ -68,6 +68,7 @@
 #include "foliage_field.h"
 #include "world_pos_smooth.h"
 #include "skeletal_fluid.h"
+#include "hyper_scheduler.h"
 #include "skeletal_mt_pool.h"
 #include "combat_impact.h"
 #include "look_matcher.h"
@@ -314,6 +315,7 @@ std::atomic<bool> g_optLowLatencyGpuSync{true};
 std::atomic<bool> g_optD3d9ExLowLatency{true};
 std::atomic<bool> g_optFastSpatialQuery{true};
 std::atomic<bool> g_optTexTimeSlice{true};
+std::atomic<bool> g_optAdaptiveShadowReuse{true};
 std::atomic<bool> g_optGlStateCache{true};
 std::atomic<bool> g_optGlUniformCache{true};
 std::atomic<bool> g_optSpriteBatch{true};
@@ -689,7 +691,7 @@ size_t g_gameRenderPatchIdx    = static_cast<size_t>(-1);
 size_t g_postProcPatchIdx      = static_cast<size_t>(-1);
 size_t g_vbPoolPatchIdx        = static_cast<size_t>(-1);
 std::atomic<int>  g_cfgRenderBackend{2}; // 0=d3d9, 1=opengl, 2=auto
-std::atomic<int>  g_cfgDxgiFlipPresent{0}; // 0=off (default), 1=on, 2=auto
+std::atomic<int>  g_cfgDxgiFlipPresent{2}; // 0=off, 1=on, 2=auto (default: Independent Flip for stutter-free windowed/borderless)
 hs_hw_tier::HardwareCaps g_hwCaps{};
 std::atomic<int>         g_cfgHardwareTier{1}; // 0=low, 1=balanced, 2=unleashed
 std::atomic<bool>        g_optBoostPriority{true};
@@ -908,6 +910,9 @@ std::atomic<uint64_t> g_pboTexTimeouts{0ULL};
 std::atomic<uint64_t> g_pboTexSlotSkips{0ULL};
 std::atomic<uint64_t> g_glErrSkipped{0ULL};
 std::atomic<uint64_t> g_fboChkSkipped{0ULL};
+std::atomic<uint64_t> g_fboChkDriverCalls{0ULL};
+std::atomic<uint64_t> g_fboChkSlowCalls{0ULL};
+std::atomic<uint64_t> g_fboIdenticalAttachments{0ULL};
 std::atomic<uint64_t> g_sbStencilBypassDraws{0ULL};
 std::atomic<uint32_t> g_hd2dProgLayoutGen{1u};
 std::atomic<bool>     g_fboCompleteCacheHooksReady{false};
@@ -1535,21 +1540,28 @@ static void ApplyHardwareTierLive(int rawTier, bool writeIni = false) {
         SetPriorityClass(GetCurrentProcess(),
                          b.highPriority ? HIGH_PRIORITY_CLASS : ABOVE_NORMAL_PRIORITY_CLASS);
     }
+    if (g_hwCaps.isHybridCpu && g_hwCaps.effCoreMask != 0u) {
+        GetAsyncSave().SetWorkerAffinityMask(g_hwCaps.effCoreMask);
+    }
     if (writeIni && !g_iniPath.empty()) {
         WritePrivateProfileStringW(L"OPTIMIZE", L"hardware_tier",
                                    hs_hw_tier::TierNameW(tier), g_iniPath.c_str());
         g_selfIniWriteTime.store(GetFileModTime(g_iniPath), std::memory_order_release);
     }
     if (prev != clamped || !writeIni) {
-        LogMsg("[HW_TIER] tier=%s cores=%u ram=%lluMB vbPool=%zuMB shadowCache=%zuMB animShed=(%.0fus/%u, %.0fus/%u) texSlice=%.0fus ecoQosOff=%d(ok=%d) persistentRing=%d",
+        const auto pplan = hs_scheduler::DetectActivePowerPlan();
+        LogMsg("[HW_TIER] tier=%s cores=%u(P=%u E=%u hybrid=%d pMask=0x%llX eMask=0x%llX) ram=%lluMB vbPool=%zuMB shadowCache=%zuMB animShed=(%.0fus/%u, %.0fus/%u) texSlice=%.0fus ecoQosOff=%d(ok=%d) persistentRing=%d powerPlan=%s",
                hs_hw_tier::TierName(tier), g_hwCaps.logicalCores,
+               g_hwCaps.perfCoreCount, g_hwCaps.effCoreCount, g_hwCaps.isHybridCpu ? 1 : 0,
+               static_cast<unsigned long long>(g_hwCaps.perfCoreMask),
+               static_cast<unsigned long long>(g_hwCaps.effCoreMask),
                static_cast<unsigned long long>(g_hwCaps.totalRamMb),
                b.vbPoolMaxBytes / (1024u * 1024u),
                b.spriteShadowCacheBytes / (1024u * 1024u),
                b.animShedL1Us, b.animShedL1Ents,
                b.animShedL2Us, b.animShedL2Ents,
                b.texSliceBudgetUs, b.disableEcoQos ? 1 : 0, ecoApplied ? 1 : 0,
-               b.persistentSpriteRing ? 1 : 0);
+               b.persistentSpriteRing ? 1 : 0, hs_scheduler::PowerPlanName(pplan));
     }
     ApplyElasticPoolPlan(prev != clamped || !writeIni);
 }
@@ -2229,8 +2241,22 @@ struct ThreadLocalAnimState {
     int64_t  batchShedFrames = 0;
     int64_t  batchDeJitterHits = 0;
 
+    // O(1) Immutable Asset Frame-Pair Traits Cache (4096 slots, heap-allocated, ABA-guarded by worldResetGen + elemCount):
+    static constexpr uint32_t kPairTraitsCap  = 4096u;
+    static constexpr uint32_t kPairTraitsMask = kPairTraitsCap - 1u;
+    struct AnimPairTraitsEntry {
+        const void* animPtr   = nullptr;
+        uint32_t    resetGen  = 0u;
+        uint16_t    idx0      = 0xFFFFu;
+        uint16_t    idx1      = 0xFFFFu;
+        uint16_t    elemCount = 0u;
+        uint8_t     flags     = 0u; // b0=valid01, b1=allIdentical, b2=indexAlignedUnique, b3=validSpline, b4=m1Aligned, b5=p2Aligned
+        uint8_t     wrap      = 0u;
+    };
+    std::vector<AnimPairTraitsEntry> pairTraitsCache;
+
     AnimBufferSlot* mtOutSlot = nullptr;
-    ThreadLocalAnimState() : tracks(kTrackSlots) {}
+    ThreadLocalAnimState() : tracks(kTrackSlots), pairTraitsCache(kPairTraitsCap) {}
 
     AnimBufferSlot& NextSlot(AnimChannel ch) {
         if (mtOutSlot != nullptr) return *mtOutSlot;
@@ -2443,62 +2469,60 @@ static inline bool IsStormScrollOverlayAnim(const Animation* anim) noexcept {
     // Full-screen scrolling tiled storm sheets (verified unique across all DST anim zips):
     //   sand_over.zip      `dust_loop` (sym=0x95B3FF72, layer=0xE97E2A8D, 8 tiles)
     //   moonstorm_over.zip `dust_loop` (sym=0xFB87AC44, layer=0xE97E2A8D, 8 tiles)
-    // Tiles move 33..110px/frame (> 48px dup-particle cap), tearing into wave seams if partially
-    // interpolated -> pass through untouched to vanilla discrete frames.
-    return (sh0 == 0x95B3FF72u || sh0 == 0xFB87AC44u);
+    //   sand_over.zip / moonstorm_over.zip `blind_loop` (sym=0xCA990DE2, layer=0xE97E2A8D)
+    // Tiles move 33..110px/frame (> 48px dup-particle cap), tearing into wave seams / drifting
+    // transparent squares if partially interpolated -> pass through untouched to vanilla discrete frames.
+    return (sh0 == 0x95B3FF72u || sh0 == 0xFB87AC44u || sh0 == 0xCA990DE2u);
 }
 
-// General geometric detector for any mod/vanilla multi-tile scrolling UI overlay sheet:
-// If >=4 elements in frame[0] share the same symbol_hash and their nearest same-symbol
-// frame[0]->frame[1] translation exceeds 30px (900 sq-px), cross-frame interpolation would
-// tear wrapped seam tiles; keep vanilla discrete stepping (cached per Animation* in TLS).
+// General geometric detector for any mod/vanilla multi-tile scrolling UI/Overlay storm sheet
+// (e.g. vanilla sandstorm, Uncompromising Mode blizzard, modded snowstorm/fog overlays):
+// Scans up to 16 consecutive frame pairs (cached per Animation* in TLS) and detects:
+//   1) Repeated-symbol tiled sheets (>=2 identical symbol_hash elements) with nearest step > 28px (784 sq-px)
+//   2) Any overlay element wrapping across screen edges (> 120px / 14400 sq-px jump between consecutive frames)
+// Cross-frame interpolation would tear wrapped seam tiles into drifting transparent squares; keep vanilla stepping.
 static inline bool IsLargeStepTiledUiOverlay(const Animation* anim) noexcept {
     if (anim == nullptr || anim->num_frames < 2u || anim->frames == nullptr) return false;
     struct CacheSlot { const Animation* anim = nullptr; bool result = false; };
-    static thread_local CacheSlot tl_cache[8]{};
+    static thread_local CacheSlot tl_cache[16]{};
     static thread_local uint32_t tl_cursor = 0u;
     for (const auto& s : tl_cache) {
         if (s.anim == anim) return s.result;
     }
     bool detected = false;
-    const AnimFrame& f0 = anim->frames[0];
-    const AnimFrame& f1 = anim->frames[1];
-    if (f0.num_elements >= 4u && f1.num_elements >= 4u && f0.elements && f1.elements) {
+    const uint32_t pairLimit = std::min<uint32_t>(anim->num_frames - 1u, 16u);
+    for (uint32_t f = 0u; f < pairLimit && !detected; ++f) {
+        const AnimFrame& f0 = anim->frames[f];
+        const AnimFrame& f1 = anim->frames[f + 1u];
+        if (f0.num_elements == 0u || f1.num_elements == 0u || !f0.elements || !f1.elements) continue;
         const uint32_t lim0 = std::min<uint32_t>(f0.num_elements, 64u);
         const uint32_t lim1 = std::min<uint32_t>(f1.num_elements, 64u);
-        uint32_t repSym = 0u;
-        uint32_t repCnt = 0u;
-        for (uint32_t i = 0u; i < lim0; ++i) {
+        for (uint32_t i = 0u; i < lim0 && !detected; ++i) {
             const uint32_t sh = f0.elements[i].symbol_hash;
             if (sh == 0u) continue;
-            uint32_t c = 0u;
+            uint32_t repCnt = 0u;
             for (uint32_t j = 0u; j < lim0; ++j) {
-                if (f0.elements[j].symbol_hash == sh) ++c;
+                if (f0.elements[j].symbol_hash == sh) ++repCnt;
             }
-            if (c >= 4u) { repSym = sh; repCnt = c; break; }
-        }
-        if (repCnt >= 4u) {
-            for (uint32_t i = 0u; i < lim0; ++i) {
-                if (f0.elements[i].symbol_hash != repSym) continue;
-                const float x0 = hs_skeletal::HalfToFloat(f0.elements[i].m[4]);
-                const float y0 = hs_skeletal::HalfToFloat(f0.elements[i].m[5]);
-                float minD2 = 1e30f;
-                bool matched = false;
-                for (uint32_t j = 0u; j < lim1; ++j) {
-                    if (f1.elements[j].symbol_hash != repSym) continue;
-                    const float dx = hs_skeletal::HalfToFloat(f1.elements[j].m[4]) - x0;
-                    const float dy = hs_skeletal::HalfToFloat(f1.elements[j].m[5]) - y0;
-                    const float d2 = dx * dx + dy * dy;
-                    if (d2 < minD2) { minD2 = d2; matched = true; }
-                }
-                if (matched && minD2 > 900.0f) {
+            const float x0 = hs_skeletal::HalfToFloat(f0.elements[i].m[4]);
+            const float y0 = hs_skeletal::HalfToFloat(f0.elements[i].m[5]);
+            float minD2 = 1e30f;
+            bool matched = false;
+            for (uint32_t j = 0u; j < lim1; ++j) {
+                if (f1.elements[j].symbol_hash != sh) continue;
+                const float dx = hs_skeletal::HalfToFloat(f1.elements[j].m[4]) - x0;
+                const float dy = hs_skeletal::HalfToFloat(f1.elements[j].m[5]) - y0;
+                const float d2 = dx * dx + dy * dy;
+                if (d2 < minD2) { minD2 = d2; matched = true; }
+            }
+            if (matched) {
+                if ((repCnt >= 2u && minD2 > 784.0f) || minD2 > 14400.0f) {
                     detected = true;
-                    break;
                 }
             }
         }
     }
-    tl_cache[tl_cursor & 7u] = { anim, detected };
+    tl_cache[tl_cursor & 15u] = { anim, detected };
     ++tl_cursor;
     return detected;
 }
@@ -2604,6 +2628,431 @@ static const float* HookLightGetWorldMatrix(void* transform) {
     return tl_lightMtx;
 }
 
+static bool BuildFramePairMatches(const AnimFrame& f0, const AnimFrame& f1, bool useSpline,
+                                  int16_t* matchedF1, uint8_t* uniqueRigid) noexcept {
+    const uint32_t n0 = f0.num_elements;
+    const uint32_t n1 = f1.num_elements;
+    bool anyUniqueRigidMoving = false;
+    // L1-resident O(N) stack hash table + exact spatial/2-opt multi-instance particle matcher:
+    //   1) Unique (layer, symbol) bones: fast O(1) path; caps jump at 48px ONLY if the layer_hash
+    //      itself hosts multiple particles (fixes autumn tree_leaf_fx fade-out cross-tree streaks
+    //      while preserving full 420px Boss slams on unique limb layers).
+    //   2) Multi-instance duplicate (layer, symbol) buckets (fireflies, pond wave_still reflections,
+    //      oasis/lava pools, falling leaves, evergreen tiers):
+    //      - Safe exact-(layer,sym,fn) lock ONLY when <=48px, det-sign consistent, AND within
+    //        +16px^2 of the closest same-(layer,sym) candidate (fixes 689/2810 DST anim zips
+    //        including 48/48 pond reflection frames & firefly 153-234px streaks!).
+    //      - Global closest-pair matching (det-sign consistent, zero penalty for fn+1 flipbooks)
+    //        + 2-opt minimum-squared-distance uncrossing (eliminates crossing firefly swaps!).
+    constexpr uint32_t kHashSize = 128;
+    constexpr uint32_t kHashMask = kHashSize - 1;
+    constexpr float kDupMaxDistSq = 48.0f * 48.0f;
+    constexpr uint32_t kMaxDupBucket = 64;
+    int16_t headLS[kHashSize];
+    int16_t nextLS[kMaxAnimElements];
+    int16_t headLS0[kHashSize];
+    int16_t nextLS0[kMaxAnimElements];
+    uint8_t f0Processed[kMaxAnimElements];
+    uint64_t usedF1[kMaxAnimElements / 64] = { 0 }; // 512 bits (matches kMaxAnimElements)
+
+    uint8_t l0BktCnt[kHashSize];
+    uint8_t l1BktCnt[kHashSize];
+    memset(headLS, -1, sizeof(headLS));
+    memset(headLS0, -1, sizeof(headLS0));
+    memset(l0BktCnt, 0, sizeof(l0BktCnt));
+    memset(l1BktCnt, 0, sizeof(l1BktCnt));
+    memset(matchedF1, -1, n0 * sizeof(int16_t));
+    memset(f0Processed, 0, n0 * sizeof(uint8_t));
+    memset(uniqueRigid, 0, n0 * sizeof(uint8_t));
+
+    // Reverse insertion keeps each chain in ascending element order, preserving tie breaks.
+    for (int32_t k = static_cast<int32_t>(n0) - 1; k >= 0; --k) {
+        const uint32_t lh = f0.elements[k].layer_hash;
+        const uint32_t lb = (lh * 2654435761u) & kHashMask;
+        if (l0BktCnt[lb] < 255) ++l0BktCnt[lb];
+        const uint32_t h = ((lh * 2654435761u) ^ f0.elements[k].symbol_hash) & kHashMask;
+        nextLS0[k] = headLS0[h];
+        headLS0[h] = static_cast<int16_t>(k);
+    }
+    // Reverse-insert f1 so bucket chains traverse in strict ascending index order (0, 1, 2, ...)
+    for (int32_t j = static_cast<int32_t>(n1) - 1; j >= 0; --j) {
+        const uint32_t lh = f1.elements[j].layer_hash;
+        const uint32_t lb = (lh * 2654435761u) & kHashMask;
+        if (l1BktCnt[lb] < 255) ++l1BktCnt[lb];
+        const uint32_t h = ((lh * 2654435761u) ^ f1.elements[j].symbol_hash) & kHashMask;
+        nextLS[j] = headLS[h];
+        headLS[h] = static_cast<int16_t>(j);
+    }
+
+    auto isUsedF1 = [&](uint32_t j) -> bool {
+        return j < kMaxAnimElements && ((usedF1[j >> 6] >> (j & 63)) & 1ULL) != 0;
+    };
+    auto markUsedF1 = [&](uint32_t j) {
+        if (j < kMaxAnimElements) usedF1[j >> 6] |= (1ULL << (j & 63));
+    };
+    auto elemDet = [](const uint16_t m[6]) -> float {
+        return HalfToFloat(m[0]) * HalfToFloat(m[3]) - HalfToFloat(m[1]) * HalfToFloat(m[2]);
+    };
+    // O(1) fast-path + memoized exact particle-layer detector (mathematically 100% identical to full scan!):
+    //   - 90%+ of unique bones live on 1-element layers -> l0BktCnt[lb] <= 1 && l1BktCnt[lb] <= 1 -> O(1) false!
+    //   - Multi-element layers are computed AT MOST ONCE per distinct layer_hash and cached in stack memo table.
+    uint32_t partCacheKey[16];
+    uint8_t  partCacheVal[16];
+    uint32_t partCacheCnt = 0u;
+    auto isParticleLayer = [&](uint32_t lhash) -> bool {
+        const uint32_t lb = (lhash * 2654435761u) & kHashMask;
+        if (l0BktCnt[lb] <= 1u && l1BktCnt[lb] <= 1u) return false;
+        for (uint32_t c = 0; c < partCacheCnt; ++c) {
+            if (partCacheKey[c] == lhash) return partCacheVal[c] != 0u;
+        }
+        bool res = false;
+        uint32_t c0 = 0, c1 = 0;
+        for (uint32_t k = 0; k < n0; ++k) {
+            if (f0.elements[k].layer_hash == lhash) ++c0;
+        }
+        for (uint32_t j = 0; j < n1; ++j) {
+            if (f1.elements[j].layer_hash == lhash) ++c1;
+        }
+        if (c0 <= 1 && c1 <= 1) {
+            res = false;
+        } else if (c0 != c1) {
+            res = true; // particle spawn/despawn on this layer -> cap 48px
+        } else {
+            for (uint32_t k = 0; k < n0; ++k) {
+                if (f0.elements[k].layer_hash != lhash) continue;
+                const uint32_t sym = f0.elements[k].symbol_hash;
+                uint32_t m0 = 0, m1 = 0;
+                for (uint32_t a = 0; a < n0; ++a) {
+                    if (f0.elements[a].layer_hash == lhash && f0.elements[a].symbol_hash == sym) ++m0;
+                }
+                if (m0 != 1) { res = true; break; } // duplicate symbol on layer -> particle layer
+                for (uint32_t b = 0; b < n1; ++b) {
+                    if (f1.elements[b].layer_hash == lhash && f1.elements[b].symbol_hash == sym) ++m1;
+                }
+                if (m1 != 1) { res = true; break; } // symbol churn (vanished/replaced) -> particle layer
+            }
+        }
+        if (partCacheCnt < 16u) {
+            partCacheKey[partCacheCnt] = lhash;
+            partCacheVal[partCacheCnt] = res ? 1u : 0u;
+            ++partCacheCnt;
+        }
+        return res;
+    };
+
+    uint32_t matchedCount = 0u;
+
+    for (uint32_t i = 0; i < n0; ++i) {
+        if (f0Processed[i]) continue;
+        const AnimElement& e0 = f0.elements[i];
+        const uint32_t lhash = e0.layer_hash, shash = e0.symbol_hash;
+        const uint32_t h = ((lhash * 2654435761u) ^ shash) & kHashMask;
+
+        uint32_t cnt0LS = 1;
+        for (int16_t k = nextLS0[i]; k >= 0; k = nextLS0[k]) {
+            if (f0.elements[k].symbol_hash == shash && f0.elements[k].layer_hash == lhash) ++cnt0LS;
+        }
+        int32_t firstJ = -1;
+        uint32_t cnt1LS = 0;
+        for (int16_t j = headLS[h]; j >= 0; j = nextLS[j]) {
+            const AnimElement& e1 = f1.elements[j];
+            if (e1.symbol_hash == shash && e1.layer_hash == lhash) {
+                if (firstJ < 0) firstJ = j;
+                ++cnt1LS;
+            }
+        }
+        if (cnt1LS == 0) {
+            f0Processed[i] = 1;
+            continue;
+        }
+
+        if (cnt0LS == 1 && cnt1LS == 1) {
+            // Fast O(1) unique (layer, symbol) 1-to-1 bone match
+            const AnimElement& e1 = f1.elements[firstJ];
+            const bool exactMat = (std::memcmp(e0.m, e1.m, 12) == 0);
+            if (exactMat) {
+                matchedF1[i] = static_cast<int16_t>(firstJ);
+                markUsedF1(static_cast<uint32_t>(firstJ));
+                ++matchedCount;
+                f0Processed[i] = 1;
+                continue;
+            }
+            const float dx = HalfToFloat(e1.m[4]) - HalfToFloat(e0.m[4]);
+            const float dy = HalfToFloat(e1.m[5]) - HalfToFloat(e0.m[5]);
+            const float d2 = dx * dx + dy * dy;
+            const bool partLayer = (d2 > kDupMaxDistSq || useSpline) ? isParticleLayer(lhash) : false;
+            if (d2 <= kDupMaxDistSq || !partLayer) {
+                matchedF1[i] = static_cast<int16_t>(firstJ);
+                markUsedF1(static_cast<uint32_t>(firstJ));
+                ++matchedCount;
+                if (!partLayer && useSpline) {
+                    uniqueRigid[i] = 1;
+                    anyUniqueRigidMoving = true;
+                }
+            }
+            f0Processed[i] = 1;
+            continue;
+        }
+
+        // Multi-instance duplicate (layer, symbol) bucket: process the entire bucket together!
+        uint16_t b0[kMaxDupBucket], b1[kMaxDupBucket];
+        uint32_t m0 = 0, m1 = 0;
+        for (int16_t k = static_cast<int16_t>(i); k >= 0; k = nextLS0[k]) {
+            if (f0.elements[k].symbol_hash == shash && f0.elements[k].layer_hash == lhash) {
+                f0Processed[k] = 1;
+                if (m0 < kMaxDupBucket) b0[m0++] = static_cast<uint16_t>(k);
+            }
+        }
+        for (int16_t j = headLS[h]; j >= 0; j = nextLS[j]) {
+            if (isUsedF1(static_cast<uint32_t>(j))) continue;
+            const AnimElement& e1 = f1.elements[j];
+            if (e1.symbol_hash == shash && e1.layer_hash == lhash) {
+                if (m1 < kMaxDupBucket) b1[m1++] = static_cast<uint16_t>(j);
+            }
+        }
+
+        if (cnt0LS <= kMaxDupBucket && cnt1LS <= kMaxDupBucket && m0 > 0 && m1 > 0) {
+            float x0[kMaxDupBucket], y0[kMaxDupBucket], d0[kMaxDupBucket];
+            float x1[kMaxDupBucket], y1[kMaxDupBucket], d1[kMaxDupBucket];
+            uint32_t fn0[kMaxDupBucket], fn1[kMaxDupBucket];
+            int16_t locMatch[kMaxDupBucket];
+            uint8_t locUsed1[kMaxDupBucket];
+
+            for (uint32_t a = 0; a < m0; ++a) {
+                const AnimElement& ea = f0.elements[b0[a]];
+                x0[a] = HalfToFloat(ea.m[4]); y0[a] = HalfToFloat(ea.m[5]);
+                d0[a] = elemDet(ea.m); fn0[a] = ea.frame_num;
+                locMatch[a] = -1;
+            }
+            for (uint32_t b = 0; b < m1; ++b) {
+                const AnimElement& eb = f1.elements[b1[b]];
+                x1[b] = HalfToFloat(eb.m[4]); y1[b] = HalfToFloat(eb.m[5]);
+                d1[b] = elemDet(eb.m); fn1[b] = eb.frame_num;
+                locUsed1[b] = 0;
+            }
+
+            // Detect zero-mutation rigid multi-part buckets (e.g. Deadly Brightshade head_parts/vine_parts,
+            // Poison Birchnut, Deerclops, Evergreen tiers) vs flipbook/cycling particle swarms (e.g. fireflies):
+            //   1) Distinct frame_num set is identical between f0 and f1 (zero part-ID creation/extinction)
+            //   2) Multiset L1 count delta == |m0 - m1| <= 1 (zero fn->fn+1 or mod-N flipbook shifts!)
+            //   3) At least 2 distinct static part-IDs in the bucket
+            bool isRigidPartBucket = false;
+            {
+                const uint32_t dm = (m0 >= m1) ? (m0 - m1) : (m1 - m0);
+                if (dm <= 1u) {
+                    uint32_t uniqFns[kMaxDupBucket];
+                    uint32_t uniqCnt = 0;
+                    uint32_t l1Delta = 0;
+                    bool setMatches = true;
+                    for (uint32_t a = 0; a < m0; ++a) {
+                        const uint32_t fa = fn0[a];
+                        bool seen = false;
+                        for (uint32_t u = 0; u < uniqCnt; ++u) {
+                            if (uniqFns[u] == fa) { seen = true; break; }
+                        }
+                        if (seen) continue;
+                        uniqFns[uniqCnt++] = fa;
+                        uint32_t c0 = 0, c1 = 0;
+                        for (uint32_t k = 0; k < m0; ++k) { if (fn0[k] == fa) ++c0; }
+                        for (uint32_t k = 0; k < m1; ++k) { if (fn1[k] == fa) ++c1; }
+                        if (c1 == 0u) { setMatches = false; break; }
+                        l1Delta += (c0 >= c1) ? (c0 - c1) : (c1 - c0);
+                    }
+                    if (setMatches) {
+                        for (uint32_t b = 0; b < m1; ++b) {
+                            const uint32_t fb = fn1[b];
+                            bool inSet = false;
+                            for (uint32_t u = 0; u < uniqCnt; ++u) {
+                                if (uniqFns[u] == fb) { inSet = true; break; }
+                            }
+                            if (!inSet) { setMatches = false; break; }
+                        }
+                    }
+                    isRigidPartBucket = (setMatches && uniqCnt >= 2u && l1Delta == dm);
+                }
+            }
+
+            // Step B1: Safe exact-(layer,sym,fn) lock:
+            //   - Rigid multi-part buckets (Deadly Brightshade / Birchnut / Deerclops / Evergreen):
+            //     allow up to 280px/frame without proximity veto (prevents 30fps freezing & cross-part spinning!).
+            //   - Particle/flipbook buckets (fireflies / sparks / leaves): keep strict <=48px & minD2+16px^2 guard!
+            constexpr float kRigidPartMaxDistSq = 280.0f * 280.0f;
+            for (uint32_t a = 0; a < m0; ++a) {
+                uint32_t c0Ex = 0, c1Ex = 0;
+                int32_t exB = -1;
+                const uint32_t fa = fn0[a];
+                for (uint32_t k = 0; k < m0; ++k) {
+                    if (fn0[k] == fa) ++c0Ex;
+                }
+                if (c0Ex != 1) continue;
+                for (uint32_t b = 0; b < m1; ++b) {
+                    if (fn1[b] == fa) { exB = static_cast<int32_t>(b); ++c1Ex; }
+                }
+                if (c1Ex != 1 || locUsed1[exB] || d0[a] * d1[exB] < 0.0f) continue;
+                const float dxEx = x1[exB] - x0[a], dyEx = y1[exB] - y0[a];
+                const float d2Ex = dxEx * dxEx + dyEx * dyEx;
+                if (isRigidPartBucket) {
+                    if (d2Ex <= kRigidPartMaxDistSq) {
+                        locMatch[a] = static_cast<int16_t>(exB);
+                        locUsed1[exB] = 1;
+                    }
+                    continue;
+                }
+                if (d2Ex > kDupMaxDistSq) continue;
+                float minD2 = 1e30f;
+                for (uint32_t b = 0; b < m1; ++b) {
+                    if (locUsed1[b] || d0[a] * d1[b] < 0.0f) continue;
+                    const float dx = x1[b] - x0[a], dy = y1[b] - y0[a];
+                    const float dd = dx * dx + dy * dy;
+                    if (dd < minD2) minD2 = dd;
+                }
+                if (d2Ex <= minD2 + 16.0f) {
+                    locMatch[a] = static_cast<int16_t>(exB);
+                    locUsed1[exB] = 1;
+                }
+            }
+
+            // Step B2: Global closest-pair greedy (det-consistent, 0 penalty for fn+1 flipbooks!)
+            uint8_t b2List[kMaxDupBucket];
+            uint32_t b2Cnt = 0;
+            for (;;) {
+                float bestSc = 1e30f;
+                int32_t bestA = -1, bestB = -1;
+                for (uint32_t a = 0; a < m0; ++a) {
+                    if (locMatch[a] >= 0) continue;
+                    for (uint32_t b = 0; b < m1; ++b) {
+                        if (locUsed1[b] || d0[a] * d1[b] < 0.0f) continue;
+                        const float dx = x1[b] - x0[a], dy = y1[b] - y0[a];
+                        const float dd = dx * dx + dy * dy;
+                        if (dd <= kDupMaxDistSq) {
+                            const float tie = (fn1[b] == fn0[a] || fn1[b] == fn0[a] + 1u) ? 0.0f : 0.25f;
+                            const float sc = dd + tie;
+                            if (sc < bestSc) {
+                                bestSc = sc;
+                                bestA = static_cast<int32_t>(a);
+                                bestB = static_cast<int32_t>(b);
+                            }
+                        }
+                    }
+                }
+                if (bestA < 0) break;
+                locMatch[bestA] = static_cast<int16_t>(bestB);
+                locUsed1[bestB] = 1;
+                b2List[b2Cnt++] = static_cast<uint8_t>(bestA);
+            }
+
+            // Step B3: 2-opt minimum-squared-distance uncrossing (fixes crossing firefly/leaf swaps!)
+            for (int sweep = 0; sweep < 2 && b2Cnt >= 2; ++sweep) {
+                bool improved = false;
+                for (uint32_t p = 0; p < b2Cnt; ++p) {
+                    const uint32_t a1 = b2List[p];
+                    int16_t b1i = locMatch[a1];
+                    for (uint32_t q = p + 1; q < b2Cnt; ++q) {
+                        const uint32_t a2 = b2List[q];
+                        const int16_t b2i = locMatch[a2];
+                        if (d0[a1] * d1[b2i] < 0.0f || d0[a2] * d1[b1i] < 0.0f) continue;
+                        const float dx11 = x1[b1i] - x0[a1], dy11 = y1[b1i] - y0[a1];
+                        const float dx22 = x1[b2i] - x0[a2], dy22 = y1[b2i] - y0[a2];
+                        const float dx12 = x1[b2i] - x0[a1], dy12 = y1[b2i] - y0[a1];
+                        const float dx21 = x1[b1i] - x0[a2], dy21 = y1[b1i] - y0[a2];
+                        const float d12 = dx12 * dx12 + dy12 * dy12;
+                        const float d21 = dx21 * dx21 + dy21 * dy21;
+                        if (d12 <= kDupMaxDistSq && d21 <= kDupMaxDistSq &&
+                            (d12 + d21 + 1e-3f) < (dx11 * dx11 + dy11 * dy11 + dx22 * dx22 + dy22 * dy22)) {
+                            locMatch[a1] = b2i;
+                            locMatch[a2] = b1i;
+                            b1i = b2i;
+                            improved = true;
+                        }
+                    }
+                }
+                if (!improved) break;
+            }
+
+            for (uint32_t a = 0; a < m0; ++a) {
+                if (locMatch[a] >= 0) {
+                    const uint16_t fj = b1[locMatch[a]];
+                    matchedF1[b0[a]] = static_cast<int16_t>(fj);
+                    markUsedF1(fj);
+                    ++matchedCount;
+                }
+            }
+        } else {
+            // Overflow fallback (>64 identical particles in one bucket): det-consistent bounded NN
+            for (int16_t k = static_cast<int16_t>(i); k >= 0; k = nextLS0[k]) {
+                const AnimElement& ek = f0.elements[k];
+                if (ek.symbol_hash != shash || ek.layer_hash != lhash) continue;
+                const float tx0 = HalfToFloat(ek.m[4]), ty0 = HalfToFloat(ek.m[5]);
+                const float det0k = elemDet(ek.m);
+                int32_t bestJ = -1;
+                float bestSc = 1e30f;
+                for (int16_t j = headLS[h]; j >= 0; j = nextLS[j]) {
+                    if (isUsedF1(static_cast<uint32_t>(j))) continue;
+                    const AnimElement& e1 = f1.elements[j];
+                    if (e1.symbol_hash != shash || e1.layer_hash != lhash) continue;
+                    if (det0k * elemDet(e1.m) < 0.0f) continue;
+                    const float dx = HalfToFloat(e1.m[4]) - tx0, dy = HalfToFloat(e1.m[5]) - ty0;
+                    const float dd = dx * dx + dy * dy;
+                    if (dd <= kDupMaxDistSq) {
+                        const float tie = (e1.frame_num == ek.frame_num || e1.frame_num == ek.frame_num + 1u) ? 0.0f : 0.25f;
+                        if (dd + tie < bestSc) { bestSc = dd + tie; bestJ = j; }
+                    }
+                }
+                if (bestJ >= 0) {
+                    matchedF1[k] = static_cast<int16_t>(bestJ);
+                    markUsedF1(static_cast<uint32_t>(bestJ));
+                    ++matchedCount;
+                }
+            }
+        }
+    }
+
+    // Pass 2: Cross-Layer Orbit Handoff (e.g. Enlightened Crown `hat_alterguardian_equipped`
+    // activate_loop where orbiting crown shards step ~1.9px while crossing between front & back
+    // layers). Only runs when unmatched bones remain in both f0 and f1 (O(1) skip for 95%+ entities!).
+    if (matchedCount < n0 && matchedCount < n1) {
+        constexpr float kCrossLayerMaxDistSq = 20.0f * 20.0f;
+        int16_t headBySymbol[kHashSize];
+        int16_t nextBySymbol[kMaxAnimElements];
+        std::memset(headBySymbol, -1, sizeof(headBySymbol));
+        for (int32_t j = static_cast<int32_t>(n1) - 1; j >= 0; --j) {
+            const uint32_t bucket = f1.elements[j].symbol_hash & kHashMask;
+            nextBySymbol[j] = headBySymbol[bucket];
+            headBySymbol[bucket] = static_cast<int16_t>(j);
+        }
+
+        for (;;) {
+            float bestD2 = kCrossLayerMaxDistSq + 1.0f;
+            int32_t bestI = -1, bestJ = -1;
+            for (uint32_t i = 0; i < n0; ++i) {
+                if (matchedF1[i] >= 0) continue;
+                const AnimElement& e0 = f0.elements[i];
+                const float x0i = HalfToFloat(e0.m[4]), y0i = HalfToFloat(e0.m[5]);
+                const float d0i = elemDet(e0.m);
+                for (int16_t j = headBySymbol[e0.symbol_hash & kHashMask]; j >= 0; j = nextBySymbol[j]) {
+                    if (isUsedF1(j)) continue;
+                    const AnimElement& e1 = f1.elements[j];
+                    if (e1.symbol_hash != e0.symbol_hash) continue;
+                    if (d0i * elemDet(e1.m) < 0.0f) continue;
+                    const float dx = HalfToFloat(e1.m[4]) - x0i;
+                    const float dy = HalfToFloat(e1.m[5]) - y0i;
+                    const float d2 = dx * dx + dy * dy;
+                    if (d2 <= kCrossLayerMaxDistSq && d2 < bestD2) {
+                        bestD2 = d2;
+                        bestI = static_cast<int32_t>(i);
+                        bestJ = static_cast<int32_t>(j);
+                    }
+                }
+            }
+            if (bestI < 0) break;
+            matchedF1[bestI] = static_cast<int16_t>(bestJ);
+            markUsedF1(static_cast<uint32_t>(bestJ));
+            ++matchedCount;
+        }
+    }
+    return anyUniqueRigidMoving;
+}
+
 static const void* InterpGetFrameCore(const void* animPtr, int32_t playMode, float time, uintptr_t key,
                                       AnimChannel channel, ThreadLocalAnimState* optTls = nullptr,
                                       int64_t optNowQpc = 0, const float* curAxisX = nullptr,
@@ -2636,7 +3085,7 @@ static const void* InterpGetFrameCore(const void* animPtr, int32_t playMode, flo
         return bailOrig();
     }
     if (IsStormScrollOverlayAnim(anim) ||
-        (channel == AnimChannel::UI && IsLargeStepTiledUiOverlay(anim))) {
+        ((channel == AnimChannel::UI || channel == AnimChannel::Overlay) && IsLargeStepTiledUiOverlay(anim))) {
         return bailOrig();
     }
 
@@ -2927,41 +3376,66 @@ static const void* InterpGetFrameCore(const void* animPtr, int32_t playMode, flo
     if (n0 == n1) {
         bool allIdentical = true;
         bool indexAlignedUnique = (n0 <= 128u);
-        uint32_t seenLKey[256];
-        uint8_t  seenLOcc[256];
-        if (indexAlignedUnique) {
-            memset(seenLOcc, 0, sizeof(seenLOcc));
+        const uint32_t curResetGen = g_worldResetGen.load(std::memory_order_relaxed);
+        ThreadLocalAnimState::AnimPairTraitsEntry* ptSlot = nullptr;
+        if (idx0 < 65535u && idx1 < 65535u && !tls.pairTraitsCache.empty()) {
+            const uint64_t ap = reinterpret_cast<uintptr_t>(anim);
+            const uint32_t ph = static_cast<uint32_t>(((ap >> 4) * 2654435761u) ^ (idx0 * 40503u) ^ (idx1 << 7))
+                              & ThreadLocalAnimState::kPairTraitsMask;
+            ptSlot = &tls.pairTraitsCache[ph];
         }
-        for (uint32_t k = 0; k < n0; ++k) {
-            const AnimElement& e0 = f0.elements[k];
-            const AnimElement& e1 = f1.elements[k];
-            if (e0.symbol_hash != e1.symbol_hash || e0.layer_hash != e1.layer_hash) {
-                allIdentical = false;
-                indexAlignedUnique = false;
-                break;
-            }
-            if (allIdentical && (e0.frame_num != e1.frame_num || memcmp(e0.m, e1.m, 12) != 0)) {
-                allIdentical = false;
-            }
+        if (ptSlot && ptSlot->animPtr == anim && ptSlot->resetGen == curResetGen &&
+            ptSlot->elemCount == static_cast<uint16_t>(n0) &&
+            ptSlot->idx0 == static_cast<uint16_t>(idx0) &&
+            ptSlot->idx1 == static_cast<uint16_t>(idx1) && (ptSlot->flags & 1u) != 0u) {
+            allIdentical       = (ptSlot->flags & 2u) != 0u;
+            indexAlignedUnique = (ptSlot->flags & 4u) != 0u;
+        } else {
+            uint32_t seenLKey[256];
+            uint8_t  seenLOcc[256];
             if (indexAlignedUnique) {
-                const uint32_t lh = e0.layer_hash;
-                const uint32_t base = (lh * 2654435761u) & 255u;
-                bool placed = false;
-                for (uint32_t p = 0; p < 8u; ++p) {
-                    const uint32_t s = (base + p) & 255u;
-                    if (!seenLOcc[s]) {
-                        seenLOcc[s] = 1u;
-                        seenLKey[s] = lh;
-                        placed = true;
-                        break;
-                    }
-                    if (seenLKey[s] == lh) {
-                        indexAlignedUnique = false; // duplicate layer_hash -> use full matcher
-                        placed = true;
-                        break;
-                    }
+                memset(seenLOcc, 0, sizeof(seenLOcc));
+            }
+            for (uint32_t k = 0; k < n0; ++k) {
+                const AnimElement& e0 = f0.elements[k];
+                const AnimElement& e1 = f1.elements[k];
+                if (e0.symbol_hash != e1.symbol_hash || e0.layer_hash != e1.layer_hash) {
+                    allIdentical = false;
+                    indexAlignedUnique = false;
+                    break;
                 }
-                if (!placed) indexAlignedUnique = false;
+                if (allIdentical && (e0.frame_num != e1.frame_num || memcmp(e0.m, e1.m, 12) != 0)) {
+                    allIdentical = false;
+                }
+                if (indexAlignedUnique) {
+                    const uint32_t lh = e0.layer_hash;
+                    const uint32_t base = (lh * 2654435761u) & 255u;
+                    bool placed = false;
+                    for (uint32_t p = 0; p < 8u; ++p) {
+                        const uint32_t s = (base + p) & 255u;
+                        if (!seenLOcc[s]) {
+                            seenLOcc[s] = 1u;
+                            seenLKey[s] = lh;
+                            placed = true;
+                            break;
+                        }
+                        if (seenLKey[s] == lh) {
+                            indexAlignedUnique = false; // duplicate layer_hash -> use full matcher
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if (!placed) indexAlignedUnique = false;
+                }
+            }
+            if (ptSlot) {
+                ptSlot->animPtr   = anim;
+                ptSlot->resetGen  = curResetGen;
+                ptSlot->idx0      = static_cast<uint16_t>(idx0);
+                ptSlot->idx1      = static_cast<uint16_t>(idx1);
+                ptSlot->elemCount = static_cast<uint16_t>(n0);
+                ptSlot->flags     = static_cast<uint8_t>(1u | (allIdentical ? 2u : 0u) | (indexAlignedUnique ? 4u : 0u));
+                ptSlot->wrap      = 0u;
             }
         }
         if (allIdentical) {
@@ -2996,13 +3470,21 @@ static const void* InterpGetFrameCore(const void* animPtr, int32_t playMode, flo
             int16_t headP2[kFastHashSize], nextP2[kMaxAnimElements];
 
             if (useSplineFast) {
+                const uint8_t wrapTag = isWrappingSeg ? 2u : 1u;
+                const bool splineMemoHit = (ptSlot && ptSlot->animPtr == anim && ptSlot->resetGen == curResetGen &&
+                                            ptSlot->elemCount == static_cast<uint16_t>(n0) &&
+                                            ptSlot->idx0 == static_cast<uint16_t>(idx0) &&
+                                            ptSlot->idx1 == static_cast<uint16_t>(idx1) &&
+                                            ptSlot->wrap == wrapTag && (ptSlot->flags & 8u) != 0u);
                 const uint32_t idxM1 = isWrappingSeg ? ((idx0 + nframes - 1u) % nframes) : ((idx0 > 0u) ? (idx0 - 1u) : idx0);
                 const uint32_t idxP2 = isWrappingSeg ? ((idx1 + 1u) % nframes) : ((idx1 + 1u < nframes) ? (idx1 + 1u) : idx1);
                 if (idxM1 != idx0 && idxM1 != idx1) {
                     const AnimFrame& cand = anim->frames[idxM1];
                     if (cand.elements && cand.num_elements > 0u && cand.num_elements <= kMaxAnimElements) {
                         fM1 = &cand;
-                        if (cand.num_elements == n0) {
+                        if (splineMemoHit) {
+                            m1Aligned = (ptSlot->flags & 16u) != 0u;
+                        } else if (cand.num_elements == n0) {
                             m1Aligned = true;
                             for (uint32_t k = 0; k < n0; ++k) {
                                 if (cand.elements[k].layer_hash != f0.elements[k].layer_hash ||
@@ -3026,7 +3508,9 @@ static const void* InterpGetFrameCore(const void* animPtr, int32_t playMode, flo
                     const AnimFrame& cand = anim->frames[idxP2];
                     if (cand.elements && cand.num_elements > 0u && cand.num_elements <= kMaxAnimElements) {
                         fP2 = &cand;
-                        if (cand.num_elements == n0) {
+                        if (splineMemoHit) {
+                            p2Aligned = (ptSlot->flags & 32u) != 0u;
+                        } else if (cand.num_elements == n0) {
                             p2Aligned = true;
                             for (uint32_t k = 0; k < n0; ++k) {
                                 if (cand.elements[k].layer_hash != f0.elements[k].layer_hash ||
@@ -3045,6 +3529,11 @@ static const void* InterpGetFrameCore(const void* animPtr, int32_t playMode, flo
                             }
                         }
                     }
+                }
+                if (ptSlot && !splineMemoHit && ptSlot->animPtr == anim && ptSlot->resetGen == curResetGen) {
+                    ptSlot->wrap  = wrapTag;
+                    ptSlot->flags = static_cast<uint8_t>((ptSlot->flags & 7u) | 8u |
+                                                         (m1Aligned ? 16u : 0u) | (p2Aligned ? 32u : 0u));
                 }
             }
 
@@ -3125,418 +3614,12 @@ static const void* InterpGetFrameCore(const void* animPtr, int32_t playMode, flo
     bufSlot.frame.elements = bufSlot.elems;
     memcpy(bufSlot.elems, f0.elements, n0 * sizeof(AnimElement));
 
-    // L1-resident O(N) stack hash table + exact spatial/2-opt multi-instance particle matcher:
-    //   1) Unique (layer, symbol) bones: fast O(1) path; caps jump at 48px ONLY if the layer_hash
-    //      itself hosts multiple particles (fixes autumn tree_leaf_fx fade-out cross-tree streaks
-    //      while preserving full 420px Boss slams on unique limb layers).
-    //   2) Multi-instance duplicate (layer, symbol) buckets (fireflies, pond wave_still reflections,
-    //      oasis/lava pools, falling leaves, evergreen tiers):
-    //      - Safe exact-(layer,sym,fn) lock ONLY when <=48px, det-sign consistent, AND within
-    //        +16px^2 of the closest same-(layer,sym) candidate (fixes 689/2810 DST anim zips
-    //        including 48/48 pond reflection frames & firefly 153-234px streaks!).
-    //      - Global closest-pair matching (det-sign consistent, zero penalty for fn+1 flipbooks)
-    //        + 2-opt minimum-squared-distance uncrossing (eliminates crossing firefly swaps!).
     constexpr uint32_t kHashSize = 128;
     constexpr uint32_t kHashMask = kHashSize - 1;
-    constexpr float kDupMaxDistSq = 48.0f * 48.0f;
-    constexpr uint32_t kMaxDupBucket = 64;
-    int16_t headLS[kHashSize];
-    int16_t nextLS[kMaxAnimElements];
-    uint8_t f0BucketCnt[kHashSize];
-    int16_t matchedF1[kMaxAnimElements];
-    uint8_t f0Processed[kMaxAnimElements];
-    uint8_t uniqueRigid[kMaxAnimElements];
-    uint64_t usedF1[kMaxAnimElements / 64] = { 0 }; // 512 bits (matches kMaxAnimElements)
-
-    uint8_t l0BktCnt[kHashSize];
-    uint8_t l1BktCnt[kHashSize];
-    memset(headLS, -1, sizeof(headLS));
-    memset(f0BucketCnt, 0, sizeof(f0BucketCnt));
-    memset(l0BktCnt, 0, sizeof(l0BktCnt));
-    memset(l1BktCnt, 0, sizeof(l1BktCnt));
-    memset(matchedF1, -1, n0 * sizeof(int16_t));
-    memset(f0Processed, 0, n0 * sizeof(uint8_t));
-    memset(uniqueRigid, 0, n0 * sizeof(uint8_t));
-
-    for (uint32_t k = 0; k < n0; ++k) {
-        const uint32_t lh = f0.elements[k].layer_hash;
-        const uint32_t lb = (lh * 2654435761u) & kHashMask;
-        if (l0BktCnt[lb] < 255) ++l0BktCnt[lb];
-        const uint32_t h = ((lh * 2654435761u) ^ f0.elements[k].symbol_hash) & kHashMask;
-        if (f0BucketCnt[h] < 255) ++f0BucketCnt[h];
-    }
-    // Reverse-insert f1 so bucket chains traverse in strict ascending index order (0, 1, 2, ...)
-    for (int32_t j = static_cast<int32_t>(n1) - 1; j >= 0; --j) {
-        const uint32_t lh = f1.elements[j].layer_hash;
-        const uint32_t lb = (lh * 2654435761u) & kHashMask;
-        if (l1BktCnt[lb] < 255) ++l1BktCnt[lb];
-        const uint32_t h = ((lh * 2654435761u) ^ f1.elements[j].symbol_hash) & kHashMask;
-        nextLS[j] = headLS[h];
-        headLS[h] = static_cast<int16_t>(j);
-    }
-
-    auto isUsedF1 = [&](uint32_t j) -> bool {
-        return j < kMaxAnimElements && ((usedF1[j >> 6] >> (j & 63)) & 1ULL) != 0;
-    };
-    auto markUsedF1 = [&](uint32_t j) {
-        if (j < kMaxAnimElements) usedF1[j >> 6] |= (1ULL << (j & 63));
-    };
-    auto elemDet = [](const uint16_t m[6]) -> float {
-        return HalfToFloat(m[0]) * HalfToFloat(m[3]) - HalfToFloat(m[1]) * HalfToFloat(m[2]);
-    };
-    // O(1) fast-path + memoized exact particle-layer detector (mathematically 100% identical to full scan!):
-    //   - 90%+ of unique bones live on 1-element layers -> l0BktCnt[lb] <= 1 && l1BktCnt[lb] <= 1 -> O(1) false!
-    //   - Multi-element layers are computed AT MOST ONCE per distinct layer_hash and cached in stack memo table.
-    uint32_t partCacheKey[16];
-    uint8_t  partCacheVal[16];
-    uint32_t partCacheCnt = 0u;
-    auto isParticleLayer = [&](uint32_t lhash) -> bool {
-        const uint32_t lb = (lhash * 2654435761u) & kHashMask;
-        if (l0BktCnt[lb] <= 1u && l1BktCnt[lb] <= 1u) return false;
-        for (uint32_t c = 0; c < partCacheCnt; ++c) {
-            if (partCacheKey[c] == lhash) return partCacheVal[c] != 0u;
-        }
-        bool res = false;
-        uint32_t c0 = 0, c1 = 0;
-        for (uint32_t k = 0; k < n0; ++k) {
-            if (f0.elements[k].layer_hash == lhash) ++c0;
-        }
-        for (uint32_t j = 0; j < n1; ++j) {
-            if (f1.elements[j].layer_hash == lhash) ++c1;
-        }
-        if (c0 <= 1 && c1 <= 1) {
-            res = false;
-        } else if (c0 != c1) {
-            res = true; // particle spawn/despawn on this layer -> cap 48px
-        } else {
-            for (uint32_t k = 0; k < n0; ++k) {
-                if (f0.elements[k].layer_hash != lhash) continue;
-                const uint32_t sym = f0.elements[k].symbol_hash;
-                uint32_t m0 = 0, m1 = 0;
-                for (uint32_t a = 0; a < n0; ++a) {
-                    if (f0.elements[a].layer_hash == lhash && f0.elements[a].symbol_hash == sym) ++m0;
-                }
-                if (m0 != 1) { res = true; break; } // duplicate symbol on layer -> particle layer
-                for (uint32_t b = 0; b < n1; ++b) {
-                    if (f1.elements[b].layer_hash == lhash && f1.elements[b].symbol_hash == sym) ++m1;
-                }
-                if (m1 != 1) { res = true; break; } // symbol churn (vanished/replaced) -> particle layer
-            }
-        }
-        if (partCacheCnt < 16u) {
-            partCacheKey[partCacheCnt] = lhash;
-            partCacheVal[partCacheCnt] = res ? 1u : 0u;
-            ++partCacheCnt;
-        }
-        return res;
-    };
-
     const bool useSpline = (splineStr > 0.001f && !fastOnly && nframes >= 3u);
-    uint32_t matchedCount = 0u;
-    bool anyUniqueRigidMoving = false;
-
-    for (uint32_t i = 0; i < n0; ++i) {
-        if (f0Processed[i]) continue;
-        const AnimElement& e0 = f0.elements[i];
-        const uint32_t lhash = e0.layer_hash, shash = e0.symbol_hash;
-        const uint32_t h = ((lhash * 2654435761u) ^ shash) & kHashMask;
-
-        uint32_t cnt0LS = 1;
-        if (f0BucketCnt[h] > 1) {
-            cnt0LS = 0;
-            for (uint32_t k = i; k < n0; ++k) {
-                if (f0.elements[k].symbol_hash == shash && f0.elements[k].layer_hash == lhash) ++cnt0LS;
-            }
-        }
-        int32_t firstJ = -1;
-        uint32_t cnt1LS = 0;
-        for (int16_t j = headLS[h]; j >= 0; j = nextLS[j]) {
-            const AnimElement& e1 = f1.elements[j];
-            if (e1.symbol_hash == shash && e1.layer_hash == lhash) {
-                if (firstJ < 0) firstJ = j;
-                ++cnt1LS;
-            }
-        }
-        if (cnt1LS == 0) {
-            f0Processed[i] = 1;
-            continue;
-        }
-
-        if (cnt0LS == 1 && cnt1LS == 1) {
-            // Fast O(1) unique (layer, symbol) 1-to-1 bone match
-            const AnimElement& e1 = f1.elements[firstJ];
-            const bool exactMat = (std::memcmp(e0.m, e1.m, 12) == 0);
-            if (exactMat) {
-                matchedF1[i] = static_cast<int16_t>(firstJ);
-                markUsedF1(static_cast<uint32_t>(firstJ));
-                ++matchedCount;
-                f0Processed[i] = 1;
-                continue;
-            }
-            const float dx = HalfToFloat(e1.m[4]) - HalfToFloat(e0.m[4]);
-            const float dy = HalfToFloat(e1.m[5]) - HalfToFloat(e0.m[5]);
-            const float d2 = dx * dx + dy * dy;
-            const bool partLayer = (d2 > kDupMaxDistSq || useSpline) ? isParticleLayer(lhash) : false;
-            if (d2 <= kDupMaxDistSq || !partLayer) {
-                matchedF1[i] = static_cast<int16_t>(firstJ);
-                markUsedF1(static_cast<uint32_t>(firstJ));
-                ++matchedCount;
-                if (!partLayer && useSpline) {
-                    uniqueRigid[i] = 1;
-                    anyUniqueRigidMoving = true;
-                }
-            }
-            f0Processed[i] = 1;
-            continue;
-        }
-
-        // Multi-instance duplicate (layer, symbol) bucket: process the entire bucket together!
-        uint16_t b0[kMaxDupBucket], b1[kMaxDupBucket];
-        uint32_t m0 = 0, m1 = 0;
-        for (uint32_t k = i; k < n0; ++k) {
-            if (f0.elements[k].symbol_hash == shash && f0.elements[k].layer_hash == lhash) {
-                f0Processed[k] = 1;
-                if (m0 < kMaxDupBucket) b0[m0++] = static_cast<uint16_t>(k);
-            }
-        }
-        for (int16_t j = headLS[h]; j >= 0; j = nextLS[j]) {
-            if (isUsedF1(static_cast<uint32_t>(j))) continue;
-            const AnimElement& e1 = f1.elements[j];
-            if (e1.symbol_hash == shash && e1.layer_hash == lhash) {
-                if (m1 < kMaxDupBucket) b1[m1++] = static_cast<uint16_t>(j);
-            }
-        }
-
-        if (cnt0LS <= kMaxDupBucket && cnt1LS <= kMaxDupBucket && m0 > 0 && m1 > 0) {
-            float x0[kMaxDupBucket], y0[kMaxDupBucket], d0[kMaxDupBucket];
-            float x1[kMaxDupBucket], y1[kMaxDupBucket], d1[kMaxDupBucket];
-            uint32_t fn0[kMaxDupBucket], fn1[kMaxDupBucket];
-            int16_t locMatch[kMaxDupBucket];
-            uint8_t locUsed1[kMaxDupBucket];
-
-            for (uint32_t a = 0; a < m0; ++a) {
-                const AnimElement& ea = f0.elements[b0[a]];
-                x0[a] = HalfToFloat(ea.m[4]); y0[a] = HalfToFloat(ea.m[5]);
-                d0[a] = elemDet(ea.m); fn0[a] = ea.frame_num;
-                locMatch[a] = -1;
-            }
-            for (uint32_t b = 0; b < m1; ++b) {
-                const AnimElement& eb = f1.elements[b1[b]];
-                x1[b] = HalfToFloat(eb.m[4]); y1[b] = HalfToFloat(eb.m[5]);
-                d1[b] = elemDet(eb.m); fn1[b] = eb.frame_num;
-                locUsed1[b] = 0;
-            }
-
-            // Detect zero-mutation rigid multi-part buckets (e.g. Deadly Brightshade head_parts/vine_parts,
-            // Poison Birchnut, Deerclops, Evergreen tiers) vs flipbook/cycling particle swarms (e.g. fireflies):
-            //   1) Distinct frame_num set is identical between f0 and f1 (zero part-ID creation/extinction)
-            //   2) Multiset L1 count delta == |m0 - m1| <= 1 (zero fn->fn+1 or mod-N flipbook shifts!)
-            //   3) At least 2 distinct static part-IDs in the bucket
-            bool isRigidPartBucket = false;
-            {
-                const uint32_t dm = (m0 >= m1) ? (m0 - m1) : (m1 - m0);
-                if (dm <= 1u) {
-                    uint32_t uniqFns[kMaxDupBucket];
-                    uint32_t uniqCnt = 0;
-                    uint32_t l1Delta = 0;
-                    bool setMatches = true;
-                    for (uint32_t a = 0; a < m0; ++a) {
-                        const uint32_t fa = fn0[a];
-                        bool seen = false;
-                        for (uint32_t u = 0; u < uniqCnt; ++u) {
-                            if (uniqFns[u] == fa) { seen = true; break; }
-                        }
-                        if (seen) continue;
-                        uniqFns[uniqCnt++] = fa;
-                        uint32_t c0 = 0, c1 = 0;
-                        for (uint32_t k = 0; k < m0; ++k) { if (fn0[k] == fa) ++c0; }
-                        for (uint32_t k = 0; k < m1; ++k) { if (fn1[k] == fa) ++c1; }
-                        if (c1 == 0u) { setMatches = false; break; }
-                        l1Delta += (c0 >= c1) ? (c0 - c1) : (c1 - c0);
-                    }
-                    if (setMatches) {
-                        for (uint32_t b = 0; b < m1; ++b) {
-                            const uint32_t fb = fn1[b];
-                            bool inSet = false;
-                            for (uint32_t u = 0; u < uniqCnt; ++u) {
-                                if (uniqFns[u] == fb) { inSet = true; break; }
-                            }
-                            if (!inSet) { setMatches = false; break; }
-                        }
-                    }
-                    isRigidPartBucket = (setMatches && uniqCnt >= 2u && l1Delta == dm);
-                }
-            }
-
-            // Step B1: Safe exact-(layer,sym,fn) lock:
-            //   - Rigid multi-part buckets (Deadly Brightshade / Birchnut / Deerclops / Evergreen):
-            //     allow up to 280px/frame without proximity veto (prevents 30fps freezing & cross-part spinning!).
-            //   - Particle/flipbook buckets (fireflies / sparks / leaves): keep strict <=48px & minD2+16px^2 guard!
-            constexpr float kRigidPartMaxDistSq = 280.0f * 280.0f;
-            for (uint32_t a = 0; a < m0; ++a) {
-                uint32_t c0Ex = 0, c1Ex = 0;
-                int32_t exB = -1;
-                const uint32_t fa = fn0[a];
-                for (uint32_t k = 0; k < m0; ++k) {
-                    if (fn0[k] == fa) ++c0Ex;
-                }
-                if (c0Ex != 1) continue;
-                for (uint32_t b = 0; b < m1; ++b) {
-                    if (fn1[b] == fa) { exB = static_cast<int32_t>(b); ++c1Ex; }
-                }
-                if (c1Ex != 1 || locUsed1[exB] || d0[a] * d1[exB] < 0.0f) continue;
-                const float dxEx = x1[exB] - x0[a], dyEx = y1[exB] - y0[a];
-                const float d2Ex = dxEx * dxEx + dyEx * dyEx;
-                if (isRigidPartBucket) {
-                    if (d2Ex <= kRigidPartMaxDistSq) {
-                        locMatch[a] = static_cast<int16_t>(exB);
-                        locUsed1[exB] = 1;
-                    }
-                    continue;
-                }
-                if (d2Ex > kDupMaxDistSq) continue;
-                float minD2 = 1e30f;
-                for (uint32_t b = 0; b < m1; ++b) {
-                    if (locUsed1[b] || d0[a] * d1[b] < 0.0f) continue;
-                    const float dx = x1[b] - x0[a], dy = y1[b] - y0[a];
-                    const float dd = dx * dx + dy * dy;
-                    if (dd < minD2) minD2 = dd;
-                }
-                if (d2Ex <= minD2 + 16.0f) {
-                    locMatch[a] = static_cast<int16_t>(exB);
-                    locUsed1[exB] = 1;
-                }
-            }
-
-            // Step B2: Global closest-pair greedy (det-consistent, 0 penalty for fn+1 flipbooks!)
-            uint8_t b2List[kMaxDupBucket];
-            uint32_t b2Cnt = 0;
-            for (;;) {
-                float bestSc = 1e30f;
-                int32_t bestA = -1, bestB = -1;
-                for (uint32_t a = 0; a < m0; ++a) {
-                    if (locMatch[a] >= 0) continue;
-                    for (uint32_t b = 0; b < m1; ++b) {
-                        if (locUsed1[b] || d0[a] * d1[b] < 0.0f) continue;
-                        const float dx = x1[b] - x0[a], dy = y1[b] - y0[a];
-                        const float dd = dx * dx + dy * dy;
-                        if (dd <= kDupMaxDistSq) {
-                            const float tie = (fn1[b] == fn0[a] || fn1[b] == fn0[a] + 1u) ? 0.0f : 0.25f;
-                            const float sc = dd + tie;
-                            if (sc < bestSc) {
-                                bestSc = sc;
-                                bestA = static_cast<int32_t>(a);
-                                bestB = static_cast<int32_t>(b);
-                            }
-                        }
-                    }
-                }
-                if (bestA < 0) break;
-                locMatch[bestA] = static_cast<int16_t>(bestB);
-                locUsed1[bestB] = 1;
-                b2List[b2Cnt++] = static_cast<uint8_t>(bestA);
-            }
-
-            // Step B3: 2-opt minimum-squared-distance uncrossing (fixes crossing firefly/leaf swaps!)
-            for (int sweep = 0; sweep < 2 && b2Cnt >= 2; ++sweep) {
-                bool improved = false;
-                for (uint32_t p = 0; p < b2Cnt; ++p) {
-                    const uint32_t a1 = b2List[p];
-                    int16_t b1i = locMatch[a1];
-                    for (uint32_t q = p + 1; q < b2Cnt; ++q) {
-                        const uint32_t a2 = b2List[q];
-                        const int16_t b2i = locMatch[a2];
-                        if (d0[a1] * d1[b2i] < 0.0f || d0[a2] * d1[b1i] < 0.0f) continue;
-                        const float dx11 = x1[b1i] - x0[a1], dy11 = y1[b1i] - y0[a1];
-                        const float dx22 = x1[b2i] - x0[a2], dy22 = y1[b2i] - y0[a2];
-                        const float dx12 = x1[b2i] - x0[a1], dy12 = y1[b2i] - y0[a1];
-                        const float dx21 = x1[b1i] - x0[a2], dy21 = y1[b1i] - y0[a2];
-                        const float d12 = dx12 * dx12 + dy12 * dy12;
-                        const float d21 = dx21 * dx21 + dy21 * dy21;
-                        if (d12 <= kDupMaxDistSq && d21 <= kDupMaxDistSq &&
-                            (d12 + d21 + 1e-3f) < (dx11 * dx11 + dy11 * dy11 + dx22 * dx22 + dy22 * dy22)) {
-                            locMatch[a1] = b2i;
-                            locMatch[a2] = b1i;
-                            b1i = b2i;
-                            improved = true;
-                        }
-                    }
-                }
-                if (!improved) break;
-            }
-
-            for (uint32_t a = 0; a < m0; ++a) {
-                if (locMatch[a] >= 0) {
-                    const uint16_t fj = b1[locMatch[a]];
-                    matchedF1[b0[a]] = static_cast<int16_t>(fj);
-                    markUsedF1(fj);
-                    ++matchedCount;
-                }
-            }
-        } else {
-            // Overflow fallback (>64 identical particles in one bucket): det-consistent bounded NN
-            for (uint32_t k = i; k < n0; ++k) {
-                const AnimElement& ek = f0.elements[k];
-                if (ek.symbol_hash != shash || ek.layer_hash != lhash) continue;
-                const float tx0 = HalfToFloat(ek.m[4]), ty0 = HalfToFloat(ek.m[5]);
-                const float det0k = elemDet(ek.m);
-                int32_t bestJ = -1;
-                float bestSc = 1e30f;
-                for (int16_t j = headLS[h]; j >= 0; j = nextLS[j]) {
-                    if (isUsedF1(static_cast<uint32_t>(j))) continue;
-                    const AnimElement& e1 = f1.elements[j];
-                    if (e1.symbol_hash != shash || e1.layer_hash != lhash) continue;
-                    if (det0k * elemDet(e1.m) < 0.0f) continue;
-                    const float dx = HalfToFloat(e1.m[4]) - tx0, dy = HalfToFloat(e1.m[5]) - ty0;
-                    const float dd = dx * dx + dy * dy;
-                    if (dd <= kDupMaxDistSq) {
-                        const float tie = (e1.frame_num == ek.frame_num || e1.frame_num == ek.frame_num + 1u) ? 0.0f : 0.25f;
-                        if (dd + tie < bestSc) { bestSc = dd + tie; bestJ = j; }
-                    }
-                }
-                if (bestJ >= 0) {
-                    matchedF1[k] = static_cast<int16_t>(bestJ);
-                    markUsedF1(static_cast<uint32_t>(bestJ));
-                    ++matchedCount;
-                }
-            }
-        }
-    }
-
-    // Pass 2: Cross-Layer Orbit Handoff (e.g. Enlightened Crown `hat_alterguardian_equipped`
-    // activate_loop where orbiting crown shards step ~1.9px while crossing between front & back
-    // layers). Only runs when unmatched bones remain in both f0 and f1 (O(1) skip for 95%+ entities!).
-    if (matchedCount < n0 && matchedCount < n1) {
-        constexpr float kCrossLayerMaxDistSq = 20.0f * 20.0f;
-        for (;;) {
-            float bestD2 = kCrossLayerMaxDistSq + 1.0f;
-            int32_t bestI = -1, bestJ = -1;
-            for (uint32_t i = 0; i < n0; ++i) {
-                if (matchedF1[i] >= 0) continue;
-                const AnimElement& e0 = f0.elements[i];
-                const float x0i = HalfToFloat(e0.m[4]), y0i = HalfToFloat(e0.m[5]);
-                const float d0i = elemDet(e0.m);
-                for (uint32_t j = 0; j < n1; ++j) {
-                    if (isUsedF1(j)) continue;
-                    const AnimElement& e1 = f1.elements[j];
-                    if (e1.symbol_hash != e0.symbol_hash) continue;
-                    if (d0i * elemDet(e1.m) < 0.0f) continue;
-                    const float dx = HalfToFloat(e1.m[4]) - x0i;
-                    const float dy = HalfToFloat(e1.m[5]) - y0i;
-                    const float d2 = dx * dx + dy * dy;
-                    if (d2 <= kCrossLayerMaxDistSq && d2 < bestD2) {
-                        bestD2 = d2;
-                        bestI = static_cast<int32_t>(i);
-                        bestJ = static_cast<int32_t>(j);
-                    }
-                }
-            }
-            if (bestI < 0) break;
-            matchedF1[bestI] = static_cast<int16_t>(bestJ);
-            markUsedF1(static_cast<uint32_t>(bestJ));
-            ++matchedCount;
-        }
-    }
+    int16_t matchedF1[kMaxAnimElements];
+    uint8_t uniqueRigid[kMaxAnimElements];
+    const bool anyUniqueRigidMoving = BuildFramePairMatches(f0, f1, useSpline, matchedF1, uniqueRigid);
 
     // A2: Optional 4-keyframe C1 Monotone PCHIP Spline neighbor lookup (fM1, fP2)
     //     Strictly limited to moving unique rigid 1-to-1 bones (zero wasted hash build on static frames!).
@@ -3661,6 +3744,21 @@ static const void* MtEvalSkeletalJob(ThreadLocalAnimState& st, const hs_skeletal
 static void MtResetShardState(ThreadLocalAnimState& st) {
     for (auto& t : st.tracks) t.valid = 0;
     st.posePool = hs_skeletal::PoseCrossfadePool();
+}
+
+static bool MtIsReadOnlyAnimFrame(const void* animPtr, const void* outFrame) noexcept {
+    if (!animPtr || !outFrame) return false;
+    const auto* anim = static_cast<const Animation*>(animPtr);
+    if (!anim->frames || anim->num_frames == 0u) return false;
+    const auto addr  = reinterpret_cast<uintptr_t>(outFrame);
+    const auto base  = reinterpret_cast<uintptr_t>(anim->frames);
+    const auto end   = base + static_cast<uintptr_t>(anim->num_frames) * sizeof(AnimFrame);
+    return (addr >= base && addr < end);
+}
+
+static hs_scheduler::FrameOrchestrator& GetFrameOrchestrator() {
+    static hs_scheduler::FrameOrchestrator s_orch{};
+    return s_orch;
 }
 
 extern "C" const void* FastInterpGetFrameMain(const void* animPtr, int32_t playMode, float time, const void* animRenderCmd) {
@@ -4002,6 +4100,11 @@ extern "C" void FastSmoothCollectGarbage(uint8_t* sim) {
         actualDt = static_cast<float>(dt);
     }
     tl_lastGcQpc = nowQpc;
+    static thread_local bool tl_mainPinnedPerf = false;
+    if (!tl_mainPinnedPerf) {
+        tl_mainPinnedPerf = true;
+        hs_hw_tier::PinCriticalThreadToPerfCores(GetCurrentThread(), g_hwCaps);
+    }
 
     const int gcMinKb = g_tierGcHeadroomMinKb.load(std::memory_order_relaxed);
     const int gcMaxKb = g_tierGcHeadroomMaxKb.load(std::memory_order_relaxed);
@@ -4989,8 +5092,8 @@ extern "C" void HookFrameLimiterWait(FrameLimiterObj* fl, uint8_t /*bSleep*/) {
                     }
                 }
 
-                if (frameUs > 25000.0) {
-                    // Tear-free Hitch & Severe-Stall (>=500ms) capture (0 MainThread I/O; WorkerProc logs max 1x/10s)
+                if (frameUs > 11000.0) {
+                    // Tear-free Micro-Spike (>11ms) & Severe-Stall (>=500ms) capture (0 MainThread I/O; WorkerProc logs max 1x/10s)
                     const bool isSevere = (frameUs >= 500000.0);
                     AcquireSRWLockExclusive(&g_hitchLock);
                     if (isSevere) {
@@ -5569,6 +5672,12 @@ static void HookClientSpatialQuery(void* grid, const float* posXZ, float radius,
                 void** p = cur->ent_begin;
                 void** e = cur->ent_end;
                 while (p < e) {
+                    if (p + 2 < e && p[2]) {
+                        _mm_prefetch(reinterpret_cast<const char*>(p[2]), _MM_HINT_T0);
+                    }
+                    if (p + 1 < e && p[1]) {
+                        _mm_prefetch(reinterpret_cast<const char*>(p[1]) + 0x100, _MM_HINT_T0);
+                    }
                     if (trackWall) ++wallEnts;
                     if (!vis(visitor, *p)) {
                         tl_c += visited_cells;
@@ -5712,9 +5821,9 @@ void PrepareClientSpatialZeroCopyHooks(std::vector<PendingCodePatch>& patches, u
 // Prevents Boss/Swarm/Event on-demand DXT5 texture bursts (e.g. CC3 meteors,
 // Dragonfly lavae, Bee Queen bees, Fuelweaver minions, Frog Rain) from stalling
 // ANGLE RenderThread for 20-60ms in a single frame:
-//   - Active gameplay: uploads >=1 texture and caps at 1.2ms/frame (remaining jobs
-//     finish smoothly 4ms later on the next frame).
-//   - Loading screens / VM resets / bulk >48 queue: unlimited full speed!
+//   - Both loaders share an upload budget per client frame and stop admitting
+//     jobs when the client frame is nearing its deadline.
+//   - Outside active gameplay, the queues can drain at full speed.
 //------------------------------------------------------------------------------
 static thread_local bool     tl_inAsyncTexJob = false;
 static thread_local int64_t  tl_texJobGlQpc   = 0;
@@ -5724,7 +5833,7 @@ static thread_local int32_t  tl_texJobMaxW    = 0;
 static thread_local int32_t  tl_texJobMaxH    = 0;
 static thread_local uint32_t tl_texJobFmt     = 0u;
 
-static void HookProcessAsyncTextureQueue(void* loader) {
+static void HookProcessAsyncTextureQueue(void* loader, size_t queueIndex) {
     if (!loader || !g_optTexTimeSlice.load(std::memory_order_relaxed)) {
         const int64_t tFallback0 = NowQpc();
         if (g_origProcessAsyncTexQueue) g_origProcessAsyncTexQueue(loader);
@@ -5742,40 +5851,42 @@ static void HookProcessAsyncTextureQueue(void* loader) {
     auto** pBegin = reinterpret_cast<void***>(bytes + 0xB8);
     auto** pEnd   = reinterpret_cast<void***>(bytes + 0xC0);
 
-    static thread_local uint32_t tl_lastTexSeq = 0xFFFFFFFFu;
-    static thread_local uint32_t tl_frameTexUs = 0;
-    static thread_local uint32_t tl_texCooldownFrames = 0;
-    const uint32_t curSeq = g_frameSeq.load(std::memory_order_relaxed);
-    if (curSeq != tl_lastTexSeq) {
-        tl_lastTexSeq = curSeq;
-        tl_frameTexUs = 0;
-        if (tl_texCooldownFrames > 0u) --tl_texCooldownFrames;
-    }
+    static thread_local hs_scheduler::TextureUploadBudget budget;
+    budget.BeginFrame(g_frameSeq.load(std::memory_order_acquire),
+                      g_worldResetGen.load(std::memory_order_acquire));
+    auto& queue = budget.queues[queueIndex];
 
+    const int64_t t0 = NowQpc();
     EnterCriticalSection(cs);
     void** begin = *pBegin;
     void** end   = *pEnd;
     if (!begin || end <= begin) {
+        queue.pending = false;
         LeaveCriticalSection(cs);
         return;
     }
 
     const size_t initCount = static_cast<size_t>(end - begin);
-    // Keep 1.2ms budget slicing active during gameplay unless truly in a bulk loading screen (>256 queued textures).
-    // NEVER disable slicing just because a prior frame hitched (>150ms): that caused 25ms+ cascade texture dumps!
-    const bool limitActive = (g_inGameplay.load(std::memory_order_relaxed) != 0) &&
-                             (initCount <= 256);
-    const double kTexSliceBudgetUs = g_tierTexSliceUs.load(std::memory_order_relaxed);
-    if (limitActive && initCount > 0 &&
-        (tl_texCooldownFrames > 0u || static_cast<double>(tl_frameTexUs) >= kTexSliceBudgetUs)) {
+    const bool limitActive = g_inGameplay.load(std::memory_order_acquire) != 0;
+    const double sliceUs = g_tierTexSliceUs.load(std::memory_order_relaxed);
+    const auto targetFps = g_currentFps.load(std::memory_order_relaxed);
+    const double deadlineUs = hs_scheduler::FrameWorkDeadlineUs(
+        targetFps > 0 ? static_cast<uint32_t>(targetFps) : 0u);
+    const int64_t frameStart = g_frameStartQpc.load(std::memory_order_acquire);
+    const int64_t workStart = frameStart > 0 && frameStart < t0 ? frameStart : t0;
+    const double elapsedUs = static_cast<double>(NowQpc() - workStart) * g_qpcToUs;
+    if (limitActive && !budget.Admit(queue, elapsedUs, deadlineUs, sliceUs)) {
         LeaveCriticalSection(cs);
+        const auto waitUs = static_cast<uint32_t>(
+            std::clamp(static_cast<double>(NowQpc() - t0) * g_qpcToUs, 0.0, 60000000.0));
+        budget.usedUs += waitUs;
+        g_frameTexUploadUs.fetch_add(waitUs, std::memory_order_relaxed);
         InterlockedIncrement64(&g_texUploadSlices);
         return;
     }
 
     RegisterRenderThreadForHitchSampler();
     RenderWorkPhaseScope phaseScope(5u);
-    const int64_t t0 = NowQpc();
     size_t processed = 0;
     bool sliced = false;
 
@@ -5805,10 +5916,6 @@ static void HookProcessAsyncTextureQueue(void* loader) {
         ++processed;
 
         const double jUs = static_cast<double>(NowQpc() - j0) * g_qpcToUs;
-        if (jUs >= 4000.0 && limitActive) {
-            // Space out heavy >=4ms mod texture uploads by 2 frames so back-to-back 9ms uploads cannot chain-stutter!
-            tl_texCooldownFrames = 2u;
-        }
         if (jUs >= 6000.0 && g_inGameplay.load(std::memory_order_relaxed) != 0) {
             static std::atomic<uint32_t> s_texSpikeLogs{0u};
             if (s_texSpikeLogs.load(std::memory_order_relaxed) < 8u &&
@@ -5819,14 +5926,16 @@ static void HookProcessAsyncTextureQueue(void* loader) {
                 LogMsg("[DIAG][TEX_SPIKE] singleJob=%.2fms (gl=%.2fms[%u pbo=%u/%u %dx%d fmt=0x%X] cpu=%.2fms) initQ=%zu proc=%zu frameTex=%.2fms limit=%d",
                        jobMs, glMs, tl_texJobGlCalls, tl_texJobPboHits, tl_texJobGlCalls,
                        tl_texJobMaxW, tl_texJobMaxH, tl_texJobFmt, cpuMs,
-                       initCount, processed, static_cast<double>(tl_frameTexUs) * 0.001,
+                       initCount, processed, budget.usedUs * 0.001,
                        limitActive ? 1 : 0);
             }
         }
 
         if (limitActive && processed < curCount) {
-            const double elapsedUs = static_cast<double>(NowQpc() - t0) * g_qpcToUs;
-            if (jUs >= 4000.0 || (elapsedUs + static_cast<double>(tl_frameTexUs) >= kTexSliceBudgetUs)) {
+            const int64_t now = NowQpc();
+            const double uploadUs = static_cast<double>(now - t0) * g_qpcToUs;
+            const double frameUs = static_cast<double>(now - workStart) * g_qpcToUs;
+            if (budget.usedUs + uploadUs >= sliceUs || frameUs >= deadlineUs) {
                 sliced = true;
                 break;
             }
@@ -5847,11 +5956,17 @@ static void HookProcessAsyncTextureQueue(void* loader) {
 
     const uint32_t usedUs = static_cast<uint32_t>(
         std::clamp(static_cast<double>(NowQpc() - t0) * g_qpcToUs, 0.0, 60000000.0));
-    tl_frameTexUs += usedUs;
-    g_lastTexUploadUs.store(tl_frameTexUs, std::memory_order_relaxed);
+    budget.Finish(queue, usedUs, processed < finalCount);
+    g_lastTexUploadUs.store(static_cast<uint32_t>(std::min(budget.usedUs, 60000000.0)),
+                            std::memory_order_relaxed);
     g_frameTexUploadUs.fetch_add(usedUs, std::memory_order_relaxed);
     if (processed > 0) InterlockedAdd64(&g_texUploadsTotal, static_cast<LONG64>(processed));
     if (sliced) InterlockedIncrement64(&g_texUploadSlices);
+}
+
+template<size_t QueueIndex>
+static void HookTextureQueue(void* loader) {
+    HookProcessAsyncTextureQueue(loader, QueueIndex);
 }
 
 void PrepareTexStreamTimeSliceHook(std::vector<PendingCodePatch>& patches, uint8_t* textStart, size_t textSize) {
@@ -5901,12 +6016,12 @@ void PrepareTexStreamTimeSliceHook(std::vector<PendingCodePatch>& patches, uint8
     // Allocate 2 independent W^X RX relay stubs (1 per callsite) so partial-rollback on
     // ThreadFreezeGuard RIP collision can NEVER free a page still referenced by the sibling callsite.
     char msg1[224], msg2[224];
-    snprintf(msg1, sizeof(msg1), "Hooked RenderThread AsyncTextureUpload[1] @ %p (fn=%p) -> 1.2ms/frame Time-Slice",
+    snprintf(msg1, sizeof(msg1), "Hooked RenderThread AsyncTextureUpload[1] @ %p (fn=%p) -> Shared Frame Budget",
              static_cast<void*>(cs1), static_cast<void*>(fn1));
-    snprintf(msg2, sizeof(msg2), "Hooked RenderThread AsyncTextureUpload[0] @ %p (fn=%p) -> 1.2ms/frame Time-Slice",
+    snprintf(msg2, sizeof(msg2), "Hooked RenderThread AsyncTextureUpload[0] @ %p (fn=%p) -> Shared Frame Budget",
              static_cast<void*>(cs2), static_cast<void*>(fn1));
-    QueueRel32NearRelayHook(patches, cs1, reinterpret_cast<const void*>(&HookProcessAsyncTextureQueue), msg1);
-    QueueRel32NearRelayHook(patches, cs2, reinterpret_cast<const void*>(&HookProcessAsyncTextureQueue), msg2);
+    QueueRel32NearRelayHook(patches, cs1, reinterpret_cast<const void*>(&HookTextureQueue<1>), msg1);
+    QueueRel32NearRelayHook(patches, cs2, reinterpret_cast<const void*>(&HookTextureQueue<0>), msg2);
 }
 
 //------------------------------------------------------------------------------
@@ -8475,17 +8590,88 @@ static thread_local WorldProgInfo*                       tl_curWorldProg = nullp
 static thread_local uint32_t                             tl_curBoundProg = 0u;
 static thread_local uint32_t                             tl_curBoundFbo  = 0u;
 static thread_local uint32_t                             tl_curReadFbo   = 0u;
-struct FboCompleteCacheEntry {
-    uint32_t fbo   = 0u;
-    bool     valid = false;
+struct FboCompletenessCache {
+    bool Contains(uint32_t fbo) const noexcept {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (entries[i].fbo == fbo) return entries[i].complete;
+        }
+        return false;
+    }
+
+    void Remember(uint32_t fbo) noexcept {
+        FindOrInsert(fbo).complete = true;
+    }
+
+    // Leave validation intact only when this exact attachment was already
+    // issued for this object, with no intervening storage or context change.
+    bool RecordAttachment(uint32_t fbo, uint32_t attachment, uint32_t object,
+                          uint32_t objectTarget, int32_t level) noexcept {
+        uint32_t slot;
+        switch (attachment) {
+            case 0x8CE0u: slot = 0u; break; // GL_COLOR_ATTACHMENT0
+            case 0x8D00u: slot = 1u; break; // GL_DEPTH_ATTACHMENT
+            case 0x8D20u: slot = 2u; break; // GL_STENCIL_ATTACHMENT
+            default:
+                Invalidate(fbo);
+                return false;
+        }
+        auto& entry = FindOrInsert(fbo);
+        auto& old = entry.attachments[slot];
+        if (old.known && old.object == object && old.target == objectTarget && old.level == level) {
+            return entry.complete;
+        }
+        old = {object, objectTarget, level, true};
+        entry.complete = false;
+        return false;
+    }
+
+    void Invalidate(uint32_t fbo) noexcept {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (entries[i].fbo == fbo) {
+                entries[i] = entries[--count];
+                return;
+            }
+        }
+    }
+
+    void Clear() noexcept {
+        count = 0u;
+        cursor = 0u;
+    }
+
+private:
+    struct Attachment {
+        uint32_t object = 0u;
+        uint32_t target = 0u;
+        int32_t  level = 0;
+        bool     known = false;
+    };
+
+    struct Entry {
+        uint32_t fbo = 0u;
+        bool complete = false;
+        Attachment attachments[3]{};
+    };
+
+    Entry& FindOrInsert(uint32_t fbo) noexcept {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (entries[i].fbo == fbo) return entries[i];
+        }
+        const uint32_t slot = count < kCapacity ? count++ : cursor++ % kCapacity;
+        entries[slot] = {};
+        entries[slot].fbo = fbo;
+        return entries[slot];
+    }
+
+    static constexpr uint32_t kCapacity = 16u;
+    Entry entries[kCapacity]{};
+    uint32_t count = 0u;
+    uint32_t cursor = 0u;
 };
-static constexpr uint32_t kFboCompleteCacheCap = 16u;
-static thread_local FboCompleteCacheEntry                tl_fboCompleteCache[kFboCompleteCacheCap]{};
-static thread_local uint32_t                             tl_fboCompleteCount  = 0u;
-static thread_local uint32_t                             tl_fboCompleteCursor = 0u;
+static thread_local bool tl_inLightMapRender = false;
+static thread_local FboCompletenessCache tl_fboCompleteCache;
 static inline void InvalidateFboCompletenessCache() noexcept {
-    tl_fboCompleteCount  = 0u;
-    tl_fboCompleteCursor = 0u;
+    tl_fboCompleteCache.Clear();
 }
 static thread_local int32_t                              tl_curVp[4]     = { 0, 0, 1280, 720 };
 static thread_local float                                tl_curClearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -8659,6 +8845,10 @@ static void WorldShadowLogBridge(const char* msg) {
     }
 }
 
+static thread_local hs_scheduler::ShadowUpdateCadence tl_shadowCadence;
+static thread_local uint32_t tl_shadowCadenceWorld = 0u;
+static thread_local uint32_t tl_shadowStrideThisFrame = 1u;
+
 static inline const hs_world_shadow::ShadowConfig& GetCachedShadowConfig() {
     const uint32_t gen = g_hd2dStateGen.load(std::memory_order_acquire);
     if (tl_cachedShadowCfgGen != gen) {
@@ -8716,7 +8906,7 @@ static inline const hs_world_shadow::ShadowConfig& GetCachedShadowConfig() {
     tl_cachedShadowCfg.maxHdRes              = (g_visualClarityGrade.load(std::memory_order_relaxed) >= 3 &&
                                                 g_nativeGlActive.load(std::memory_order_acquire))
         ? 4096u : 2048u;
-    tl_cachedShadowCfg.temporalStride        = 1u;
+    tl_cachedShadowCfg.temporalStride        = tl_shadowStrideThisFrame;
     tl_cachedShadowCfg.fastEntityReceive1Tap = false;
     return tl_cachedShadowCfg;
 }
@@ -9814,6 +10004,7 @@ static __declspec(noinline) void SyncSpriteBatcherSlow(uint32_t gen) {
     sb.SetShadowCacheMaxBytes(g_tierShadowCacheBytes.load(std::memory_order_relaxed));
     sb.SetPersistentRingPreferred(g_tierPersistentRing.load(std::memory_order_relaxed));
     sb.SetGpuDrivenPreferred(g_elasticGpuDriven.load(std::memory_order_relaxed));
+    sb.SetRequireUploadedForBindless(true);
     sb.SetElasticRingBudget(
         g_elasticGpuRingVerts.load(std::memory_order_relaxed),
         g_elasticGpuRingIndices.load(std::memory_order_relaxed),
@@ -10415,35 +10606,17 @@ static void* WINAPI HookEglGetProcAddress(const char* procname) {
 }
 
 static inline bool IsStencilTestDisabledSynced(hs_gl_cache::ThreadState& st) noexcept {
-    if (st.caps[4] < 0 && g_fnGlGetIntegerv) {
-        int32_t drvEn = 1;
-        g_fnGlGetIntegerv(hs_gl_cache::kGlStencilTest, &drvEn);
-        st.caps[4] = (drvEn != 0) ? 1 : 0;
-    }
+    // Zero-stall fail-closed: NEVER call synchronous glGetIntegerv(GL_STENCIL_TEST) on the hot render path!
+    // Right after SwapBuffers -> ResetBindingsOnly(), calling glGetIntegerv forces NVIDIA's threaded driver
+    // (nvoglv64.dll) to drain the entire previous frame's GPU queue (verified 22~144ms 1% Low cliff!).
+    // When st.caps[4] < 0 (unknown), return false so the first stencil call passes straight through and
+    // populates the shadow state with ZERO driver sync!
     return st.caps[4] == 0;
 }
 
-static inline void SyncStencilStateIfUnknown(hs_gl_cache::ThreadState& st) noexcept {
-    if (!g_fnGlGetIntegerv) return;
-    if (!st.stencilFuncValid) {
-        int32_t fn = 0, ref = 0, fmask = 0;
-        g_fnGlGetIntegerv(hs_gl_cache::kGlStencilFuncPname, &fn);
-        g_fnGlGetIntegerv(hs_gl_cache::kGlStencilRefPname, &ref);
-        g_fnGlGetIntegerv(hs_gl_cache::kGlStencilValueMaskPname, &fmask);
-        st.RecordStencilFunc(static_cast<uint32_t>(fn), ref, static_cast<uint32_t>(fmask));
-    }
-    if (!st.stencilWriteMaskValid) {
-        int32_t wm = 0;
-        g_fnGlGetIntegerv(hs_gl_cache::kGlStencilWritemaskPname, &wm);
-        st.RecordStencilMask(static_cast<uint32_t>(wm));
-    }
-    if (!st.stencilOpValid) {
-        int32_t fail = 0, zfail = 0, zpass = 0;
-        g_fnGlGetIntegerv(hs_gl_cache::kGlStencilFailPname, &fail);
-        g_fnGlGetIntegerv(hs_gl_cache::kGlStencilPassDepthFailPname, &zfail);
-        g_fnGlGetIntegerv(hs_gl_cache::kGlStencilPassDepthPassPname, &zpass);
-        st.RecordStencilOp(static_cast<uint32_t>(fail), static_cast<uint32_t>(zfail), static_cast<uint32_t>(zpass));
-    }
+static inline void SyncStencilStateIfUnknown(hs_gl_cache::ThreadState& /*st*/) noexcept {
+    // Zero-stall fail-closed: never issue synchronous glGetIntegerv(GL_STENCIL_*) mid-frame!
+    // CanDeferStencil*WhenEnabled() already fails closed when *Valid == false.
 }
 
 static inline void CommitDeferredStencilFunc(hs_gl_cache::ThreadState& st) noexcept {
@@ -12184,7 +12357,11 @@ static void WINAPI HookGlBindFramebuffer(uint32_t target, uint32_t framebuffer) 
 }
 
 static void WINAPI HookGlDeleteFramebuffers(int32_t n, const uint32_t* framebuffers) {
-    InvalidateFboCompletenessCache();
+    if (n > 0 && framebuffers) {
+        for (int32_t i = 0; i < n; ++i) {
+            if (framebuffers[i] != 0u) tl_fboCompleteCache.Invalidate(framebuffers[i]);
+        }
+    }
     if (tl_spriteBatcher.HasPending()) {
         FlushSpriteBatchIfPending(hs_sprite_batch::FlushReason::End);
     }
@@ -12203,43 +12380,70 @@ static void WINAPI HookGlDeleteFramebuffers(int32_t n, const uint32_t* framebuff
     }
 }
 
+static bool ResolveFramebufferCacheKey(uint32_t target, uint32_t& fbo) noexcept {
+    if (target == 0x8CA8u /*GL_READ_FRAMEBUFFER*/) {
+        fbo = tl_curReadFbo;
+    } else if (target == 0x8D40u /*GL_FRAMEBUFFER*/ || target == 0x8CA9u /*GL_DRAW_FRAMEBUFFER*/) {
+        fbo = tl_curBoundFbo;
+    } else {
+        return false;
+    }
+    if (fbo == 0u && GetDxgiFlip().IsActive()) fbo = GetDxgiFlip().OffscreenFbo();
+    return true;
+}
+
 static uint32_t WINAPI HookGlCheckFramebufferStatus(uint32_t target) {
     auto orig = g_origGlCheckFramebufferStatus ? g_origGlCheckFramebufferStatus : g_fnGlCheckFramebufferStatus;
     if (!orig) return 0u;
-    if (g_fboCompleteCacheHooksReady.load(std::memory_order_relaxed) &&
-        (target == 0x8D40u /*GL_FRAMEBUFFER*/ || target == 0x8CA9u /*GL_DRAW_FRAMEBUFFER*/ || target == 0x8CA8u /*GL_READ_FRAMEBUFFER*/)) {
-        const uint32_t logicalFbo = (target == 0x8CA8u) ? tl_curReadFbo : tl_curBoundFbo;
-        const uint32_t keyFbo = (logicalFbo == 0u && GetDxgiFlip().IsActive()) ? GetDxgiFlip().OffscreenFbo() : logicalFbo;
-        for (uint32_t i = 0u; i < tl_fboCompleteCount; ++i) {
-            if (tl_fboCompleteCache[i].valid && tl_fboCompleteCache[i].fbo == keyFbo) {
-                g_fboChkSkipped.fetch_add(1ULL, std::memory_order_relaxed);
-                return 0x8CD5u /*GL_FRAMEBUFFER_COMPLETE*/;
-            }
-        }
-        const uint32_t status = orig(target);
-        if (status == 0x8CD5u /*GL_FRAMEBUFFER_COMPLETE*/) {
-            if (tl_fboCompleteCount < kFboCompleteCacheCap) {
-                tl_fboCompleteCache[tl_fboCompleteCount++] = FboCompleteCacheEntry{ keyFbo, true };
-            } else {
-                tl_fboCompleteCache[tl_fboCompleteCursor % kFboCompleteCacheCap] = FboCompleteCacheEntry{ keyFbo, true };
-                ++tl_fboCompleteCursor;
-            }
-        }
-        return status;
+    uint32_t keyFbo = 0u;
+    const bool cacheable = g_fboCompleteCacheHooksReady.load(std::memory_order_relaxed) &&
+                           ResolveFramebufferCacheKey(target, keyFbo);
+    if (cacheable && tl_fboCompleteCache.Contains(keyFbo)) {
+        g_fboChkSkipped.fetch_add(1ULL, std::memory_order_relaxed);
+        return 0x8CD5u /*GL_FRAMEBUFFER_COMPLETE*/;
     }
-    return orig(target);
+    const int64_t begin = NowQpc();
+    const uint32_t status = orig(target);
+    g_fboChkDriverCalls.fetch_add(1ULL, std::memory_order_relaxed);
+    if (static_cast<double>(NowQpc() - begin) * g_qpcToUs >= 2000.0) {
+        g_fboChkSlowCalls.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+    if (cacheable && status == 0x8CD5u /*GL_FRAMEBUFFER_COMPLETE*/) {
+        tl_fboCompleteCache.Remember(keyFbo);
+    }
+    return status;
+}
+
+static void OnFramebufferAttachmentWrite(uint32_t target, uint32_t attachment,
+                                         uint32_t object, uint32_t objectTarget, int32_t level,
+                                         bool trackLightMapWrite) noexcept {
+    uint32_t fbo = 0u;
+    if (!ResolveFramebufferCacheKey(target, fbo)) {
+        InvalidateFboCompletenessCache();
+    } else if (fbo != 0u && trackLightMapWrite && tl_inLightMapRender &&
+               target == 0x8D40u /*GL_FRAMEBUFFER*/ &&
+               g_nativeGlActive.load(std::memory_order_relaxed) &&
+               g_fboCompleteCacheHooksReady.load(std::memory_order_relaxed)) {
+        if (tl_fboCompleteCache.RecordAttachment(fbo, attachment, object, objectTarget, level)) {
+            g_fboIdenticalAttachments.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        tl_fboCompleteCache.Invalidate(fbo);
+    }
 }
 
 static void WINAPI HookGlFramebufferTexture2D(uint32_t target, uint32_t attachment, uint32_t textarget,
                                               uint32_t texture, int32_t level) {
-    InvalidateFboCompletenessCache();
+    OnFramebufferAttachmentWrite(target, attachment, texture, textarget, level,
+                                 textarget == 0x0DE1u /*GL_TEXTURE_2D*/ && level == 0);
     auto orig = g_origGlFramebufferTexture2D ? g_origGlFramebufferTexture2D : g_fnGlFramebufferTexture2D;
     if (orig) orig(target, attachment, textarget, texture, level);
 }
 
 static void WINAPI HookGlFramebufferRenderbuffer(uint32_t target, uint32_t attachment,
                                                  uint32_t renderbuffertarget, uint32_t renderbuffer) {
-    InvalidateFboCompletenessCache();
+    OnFramebufferAttachmentWrite(target, attachment, renderbuffer, renderbuffertarget, 0,
+                                 renderbuffertarget == 0x8D41u /*GL_RENDERBUFFER*/);
     auto orig = g_origGlFramebufferRenderbuffer ? g_origGlFramebufferRenderbuffer : g_fnGlFramebufferRenderbuffer;
     if (orig) orig(target, attachment, renderbuffertarget, renderbuffer);
 }
@@ -12520,7 +12724,6 @@ static void WINAPI HookGlPolygonOffset(float factor, float units) {
     g_origGlPolygonOffset(factor, units);
 }
 
-static thread_local bool tl_inLightMapRender = false;
 
 static void RecordPboUploadDiag(uint32_t internalformat, int32_t width, int32_t height, uint64_t bytes) noexcept {
     static std::atomic<uint32_t> s_pboTopLogs{0u};
@@ -12628,7 +12831,10 @@ static void WINAPI HookGlTexImage2D(uint32_t target, int32_t level, int32_t inte
         }
     }
 
-    // 16-bit half-float HDR LightMap (RGBA16F) upgrade inside LightMap::InitRenderTarget (Native OpenGL only)
+    // 16-bit UNORM LightMap (GL_RGBA16, clamped [0,1]) upgrade inside LightMap::InitRenderTarget (Native OpenGL only)
+    // Using GL_RGBA16 (0x805B) instead of unclamped GL_RGBA16F preserves 65,536-level smooth night gradients
+    // while keeping hardware [0,1] clamping identical to vanilla RGBA8 so daytime additive point lights
+    // (e.g. Magiluminescence / Starcaller Staff) never overexpose past 1.0!
     if (tl_inLightMapRender && isNat &&
         target == 0x0DE1u && level == 0 && pixels == nullptr && width >= 128 && height >= 128 &&
         (internalformat == 0x1908 || internalformat == 0x1907 || internalformat == 0x80E1)) {
@@ -12637,17 +12843,17 @@ static void WINAPI HookGlTexImage2D(uint32_t target, int32_t level, int32_t inte
             if (g_fnGlGetError) {
                 while (g_fnGlGetError() != 0u) {}
             }
-            g_origGlTexImage2D(target, 0, 0x881A /*GL_RGBA16F*/, width, height, 0,
-                               0x1908u /*GL_RGBA*/, 0x140Bu /*GL_HALF_FLOAT*/, nullptr);
+            g_origGlTexImage2D(target, 0, 0x805B /*GL_RGBA16*/, width, height, 0,
+                               0x1908u /*GL_RGBA*/, 0x1403u /*GL_UNSIGNED_SHORT*/, nullptr);
             const uint32_t glErr = g_fnGlGetError ? g_fnGlGetError() : 0u;
             if (glErr == 0u) {
                 g_visualHdrLightmapActive.store(true, std::memory_order_relaxed);
-                LogMsg("[VISUAL][HDR_LM] Upgraded LightMap RT -> RGBA16F (%dx%d)", width, height);
+                LogMsg("[VISUAL][HDR_LM] Upgraded LightMap RT -> RGBA16 UNORM (%dx%d)", width, height);
                 return;
             }
             g_visualHdrLightmapFailed.store(true, std::memory_order_relaxed);
             g_visualHdrLightmapActive.store(false, std::memory_order_relaxed);
-            LogMsg("[VISUAL][HDR_LM] RGBA16F unavailable (glErr=0x%X) -> falling back cleanly to RGBA8", glErr);
+            LogMsg("[VISUAL][HDR_LM] RGBA16 unavailable (glErr=0x%X) -> falling back cleanly to RGBA8", glErr);
         } else {
             g_visualHdrLightmapActive.store(false, std::memory_order_relaxed);
         }
@@ -13929,6 +14135,18 @@ static void HookGameRender(void* self, void* renderData) {
         }
     } rtScope;
 
+    const uint32_t shadowWorld = g_worldResetGen.load(std::memory_order_acquire);
+    const bool adaptShadows = !rtScope.prev &&
+        g_optAdaptiveShadowReuse.load(std::memory_order_relaxed) &&
+        g_inGameplay.load(std::memory_order_acquire) != 0;
+    if (!rtScope.prev) {
+        if (!adaptShadows || tl_shadowCadenceWorld != shadowWorld) {
+            tl_shadowCadence = {};
+            tl_shadowCadenceWorld = shadowWorld;
+        }
+        tl_shadowStrideThisFrame = tl_shadowCadence.Stride();
+    }
+
     // Reset any leftover post-world UI anim accumulators from the previous frame so
     // world inlineHookUs measures 100% strictly this frame's RenderThread world pass!
     if (g_tlsAnimState) {
@@ -13952,16 +14170,51 @@ static void HookGameRender(void* self, void* renderData) {
         auto& pool = GetMtSkeletalPool();
         static std::atomic<bool> s_mtLogged{false};
         const uint32_t maxWorkers = g_elasticMaxSkeletalWorkers.load(std::memory_order_relaxed);
-        if (pool.EnsureStarted(g_hwCaps.logicalCores, &MtEvalSkeletalJob, &MtResetShardState, nullptr, maxWorkers)) {
+        static thread_local bool tl_rtPinnedPerf = false;
+        if (!tl_rtPinnedPerf) {
+            tl_rtPinnedPerf = true;
+            hs_hw_tier::PinCriticalThreadToPerfCores(GetCurrentThread(), g_hwCaps);
+        }
+        if (pool.EnsureStarted(g_hwCaps.logicalCores, &MtEvalSkeletalJob, &MtResetShardState, nullptr, maxWorkers, g_hwCaps.perfCoreMask)) {
             if (!s_mtLogged.exchange(true, std::memory_order_relaxed)) {
-                LogMsg("[PERF][MT_ANIM] Parallel 240Hz Skeletal Pool ACTIVE (shards=%u, buckets=%u, cores=%u, f16c=%d)",
+                pool.SetAdaptiveTieringEnabled(true);
+                pool.SetSleepCacheEnabled(true, &MtIsReadOnlyAnimFrame);
+                auto& orch = GetFrameOrchestrator();
+                orch.RegisterTask(hs_scheduler::TaskId::SkeletalEval, "SkeletalMtPool", hs_scheduler::CommitPhase::RenderThreadPreDraw);
+                orch.RegisterTask(hs_scheduler::TaskId::StaticRenderCache, "SpriteBatcher", hs_scheduler::CommitPhase::RenderThreadPreDraw);
+                LogMsg("[PERF][MT_ANIM] Parallel 240Hz Skeletal Pool ACTIVE (shards=%u, buckets=%u, cores=%u, f16c=%d, adaptive=1, sleep=1)",
                        pool.NumShards(), pool.NumBuckets(), g_hwCaps.logicalCores, hs_skeletal::CpuHasF16c() ? 1 : 0);
             }
+            auto& orch = GetFrameOrchestrator();
+            const uint32_t frameEpoch = orch.BeginFrame();
             const int64_t mtT0 = NowQpc();
             mtDispatched = pool.DispatchAndJoin(mtT0, g_worldResetGen.load(std::memory_order_acquire),
                                                 mtEnts, mtBones, mtShed);
             if (mtDispatched > 0u) {
                 mtAnimUs = static_cast<double>(NowQpc() - mtT0) * g_qpcToUs;
+                auto bd = pool.LastStageBreakdown();
+                bd.epoch = frameEpoch;
+                orch.RecordTaskBreakdown(hs_scheduler::TaskId::SkeletalEval, bd);
+                orch.ValidateCommit(hs_scheduler::TaskId::SkeletalEval, frameEpoch, hs_scheduler::CommitPhase::RenderThreadPreDraw);
+                static thread_local int64_t tl_lastSchedDiagQpc = 0;
+                static thread_local uint32_t tl_lastSchedTierChanges = 0u;
+                const uint32_t curChanges = pool.AdaptiveTierChanges();
+                const bool tierChanged = (curChanges != tl_lastSchedTierChanges);
+                const double sinceLastSec = (tl_lastSchedDiagQpc > 0)
+                    ? (static_cast<double>(mtT0 - tl_lastSchedDiagQpc) * g_qpcToUs * 1e-6) : 99.0;
+                if ((tierChanged && sinceLastSec >= 2.0) || sinceLastSec >= 30.0) {
+                    tl_lastSchedDiagQpc = mtT0;
+                    tl_lastSchedTierChanges = curChanges;
+                    const auto sl = pool.GetSleepStats();
+                    const uint64_t iboHits = tl_spriteBatcher.IboSpanCacheHits();
+                    LogMsg("[SCHED] tier=%s jobs=%u w=%u/%u sleep=%u wake=%u iboSpanHits=%llu emaJob=%.0fns prep=%.1fus disp=%.1fus exec=%.1fus wait=%.1fus merge=%.1fus",
+                           hs_scheduler::ExecTierName(pool.CurrentExecTier()),
+                           bd.jobCount, bd.activeWorkers, pool.NumShards(),
+                           sl.lastSleepHits, sl.lastWakeups,
+                           static_cast<unsigned long long>(iboHits),
+                           pool.EmaJobNs(),
+                           bd.prepUs, bd.dispUs, bd.execUs, bd.waitUs, bd.mergeUs);
+                }
             }
         }
     } else {
@@ -13988,6 +14241,12 @@ static void HookGameRender(void* self, void* renderData) {
     g_lastWorldRenderUs.store(worldU32, std::memory_order_relaxed);
     g_frameWorldUs.fetch_add(worldU32, std::memory_order_relaxed);
     UpdateAtomicEma(g_emaWorldRenderUs, static_cast<float>(worldUs), 0.06f);
+    if (adaptShadows) {
+        const auto targetFps = g_currentFps.load(std::memory_order_relaxed);
+        const double deadlineUs = hs_scheduler::FrameWorkDeadlineUs(
+            targetFps > 0 ? static_cast<uint32_t>(targetFps) : 0u);
+        tl_shadowCadence.Observe(g_emaWorldRenderUs.load(std::memory_order_relaxed), deadlineUs);
+    }
     if (tl_rtXrayThisFrame) {
         static constexpr float kXrayEmaAlpha = 0.25f; // 1/64 frame sampling -> ~1s EMA time constant at 240 FPS
         UpdateAtomicEma(g_emaWxLmUs,       static_cast<float>(static_cast<double>(tl_rtLmQpc)       * g_qpcToUs), kXrayEmaAlpha);
@@ -14205,7 +14464,7 @@ static void HookLightMapRender(void* lightMap, uint8_t* renderData) {
         renderData[0] = savedFlag;
         LogMsg("[VISUAL] Live 0ms LightMap RT hot-swapped -> %.1fx (%s, lmAd=0, no reload needed!)",
                g_lightmapScaleSlot ? static_cast<double>(*g_lightmapScaleSlot) : 0.5,
-               g_visualHdrLightmapActive.load(std::memory_order_relaxed) ? "RGBA16F" : "RGBA8");
+               g_visualHdrLightmapActive.load(std::memory_order_relaxed) ? "RGBA16" : "RGBA8");
         return;
     }
     g_origLightMapRender(lightMap, renderData);
@@ -16585,7 +16844,7 @@ static BOOL WINAPI HookMiniDumpWriteDump(HANDLE hProcess, DWORD processId, HANDL
 }
 
 static void InstallDiagnosticsAndUtilityIatHooks() {
-    g_crashDetective.Init(g_binDir.c_str(), &g_cursorClip, "2.9.7-beta2");
+    g_crashDetective.Init(g_binDir.c_str(), &g_cursorClip, "2.9.7-beta3");
     g_crashDetective.InstallUnhandledFilter();
     const bool okDump   = PatchExeIatEntry("dbghelp.dll",     0, "MiniDumpWriteDump",     reinterpret_cast<void*>(&HookMiniDumpWriteDump),    g_origMiniDumpWriteDump);
     const bool okSteam  = PatchExeIatEntry("steam_api64.dll", 0, "SteamAPI_RunCallbacks", reinterpret_cast<void*>(&HookSteamApiRunCallbacks), g_origSteamRunCallbacks);
@@ -17884,7 +18143,7 @@ int LuaHyperSmoothGetSpriteBatchStats(void* L) {
 
 int LuaHyperSmoothVersion(void* L) {
     if (!g_luaPushString) return 0;
-    g_luaPushString(L, "DST-HyperSmooth/2.9.7-beta2");
+    g_luaPushString(L, "DST-HyperSmooth/2.9.7-beta3");
     return 1;
 }
 
@@ -18917,6 +19176,7 @@ void EnsureDefaultIni() {
         "smooth_lua_gc=1\n"
         "fast_spatial_query=1\n"
         "timeslice_tex_upload=1\n"
+        "adaptive_shadow_reuse=1\n"
         "gl_state_cache=1\n"
         "gl_uniform_cache=1\n"
         "enable_fs_neg_cache=1\n"
@@ -18924,11 +19184,11 @@ void EnsureDefaultIni() {
         "enable_rpc_qos=1\n"
         "enable_async_save=0\n"
         "render_backend=auto\n"
-        "dxgi_flip_present=off\n"
+        "dxgi_flip_present=auto\n"
         "enable_vb_pool=1\n"
         "enable_sprite_batch=1\n"
         "enable_ime_shield=1\n"
-        "hardware_tier=balanced\n"
+        "hardware_tier=auto\n"
         "\n"
         "[VISUAL]\n"
         "; Player-First Default: 100%% Vanilla Pure (all visual enhancements strictly opt-in)\n"
@@ -19126,10 +19386,10 @@ DWORD WINAPI WorkerProc(LPVOID) {
     bool optPriority = ReadIniInt(L"OPTIMIZE", L"boost_priority", 1) != 0;
     bool optPrewarm = ReadIniInt(L"OPTIMIZE", L"prewarm_bundles", 1) != 0;
     g_hwCaps = hs_hw_tier::ProbeHostCaps();
-    wchar_t optTierBuf[32] = L"balanced";
-    GetPrivateProfileStringW(L"OPTIMIZE", L"hardware_tier", L"balanced", optTierBuf, 32, g_iniPath.c_str());
+    wchar_t optTierBuf[32] = L"auto";
+    GetPrivateProfileStringW(L"OPTIMIZE", L"hardware_tier", L"auto", optTierBuf, 32, g_iniPath.c_str());
     g_optBoostPriority.store(optPriority, std::memory_order_relaxed);
-    ApplyHardwareTierLive(static_cast<int>(hs_hw_tier::ParseTier(optTierBuf)), false);
+    ApplyHardwareTierLive(static_cast<int>(hs_hw_tier::ParseTier(optTierBuf, &g_hwCaps)), false);
 
     bool optHybridPacer = ReadIniInt(L"OPTIMIZE", L"hybrid_frame_pacer", 1) != 0;
     bool optRtssPacer = ReadIniInt(L"OPTIMIZE", L"rtss_frame_pacer", optHybridPacer ? 1 : 0) != 0;
@@ -19154,8 +19414,8 @@ DWORD WINAPI WorkerProc(LPVOID) {
     bool optAsyncSave = ReadIniInt(L"OPTIMIZE", L"enable_async_save", 0) != 0;
     wchar_t optBackendBuf[32] = L"auto";
     GetPrivateProfileStringW(L"OPTIMIZE", L"render_backend", L"auto", optBackendBuf, 32, g_iniPath.c_str());
-    wchar_t optDxgiFlipBuf[32] = L"off";
-    GetPrivateProfileStringW(L"OPTIMIZE", L"dxgi_flip_present", L"off", optDxgiFlipBuf, 32, g_iniPath.c_str());
+    wchar_t optDxgiFlipBuf[32] = L"auto";
+    GetPrivateProfileStringW(L"OPTIMIZE", L"dxgi_flip_present", L"auto", optDxgiFlipBuf, 32, g_iniPath.c_str());
     bool optVbPool = ReadIniInt(L"OPTIMIZE", L"enable_vb_pool", 1) != 0;
     bool optSpriteBatch = ReadIniInt(L"OPTIMIZE", L"enable_sprite_batch", 1) != 0;
     bool optImeShield = ReadIniInt(L"OPTIMIZE", L"enable_ime_shield", 1) != 0;
@@ -19193,6 +19453,8 @@ DWORD WINAPI WorkerProc(LPVOID) {
     g_optLowLatencyGpuSync.store(optLowLatGpu, std::memory_order_relaxed);
     g_optFastSpatialQuery.store(optFastSpatial, std::memory_order_relaxed);
     g_optTexTimeSlice.store(optTexTimeSlice, std::memory_order_relaxed);
+    g_optAdaptiveShadowReuse.store(ReadIniInt(L"OPTIMIZE", L"adaptive_shadow_reuse", 1) != 0,
+                                   std::memory_order_relaxed);
     g_optGlStateCache.store(optGlStateCache, std::memory_order_relaxed);
     g_optGlUniformCache.store(optGlUniformCache, std::memory_order_relaxed);
     g_optFsNegCache.store(optFsNegCache, std::memory_order_relaxed);
@@ -19681,7 +19943,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
                        static_cast<unsigned long long>(g_sbGpuDrivenDraws.load(std::memory_order_relaxed)));
                 const uint64_t vbUs = g_xrayVbPoolUs.exchange(0, std::memory_order_relaxed);
                 const uint64_t vbCalls = g_xrayVbPoolCalls.exchange(0, std::memory_order_relaxed);
-                LogMsg("[SB_XRAY] res=%.2f inFl=%.2f wait=%.2f up=%.2f drw=%.2f | sw=%llu lat=%llu(now=%d) den=%llu[mut=%llu nil=%llu h0=%llu] ovf=%llu fbr=%llu fetch=%llu | pk=(v=%u i=%u s=%u) | pbo=(act=%d up=%llu %.1fMB sk=%llu ovf=%llu to=%llu) | glErrSkip=%llu texPool=(hit=%llu ref=%llu av=%u) | clEff=%d(%llu) sh1T=%d lmAd=%d | kFast=(uHit=%llu uSkip=%llu uFb=%llu dHit=%llu dMiss=%llu) kLk=%llu | mtPrev=%llu | vb=(%llu %.2fms) | fboSkip=%llu stByp=%llu",
+                LogMsg("[SB_XRAY] res=%.2f inFl=%.2f wait=%.2f up=%.2f drw=%.2f | sw=%llu lat=%llu(now=%d) den=%llu[mut=%llu nil=%llu h0=%llu] ovf=%llu fbr=%llu fetch=%llu | pk=(v=%u i=%u s=%u) | pbo=(act=%d up=%llu %.1fMB sk=%llu ovf=%llu to=%llu) | glErrSkip=%llu texPool=(hit=%llu ref=%llu av=%u) | clEff=%d(%llu) sh1T=%d lmAd=%d | kFast=(uHit=%llu uSkip=%llu uFb=%llu dHit=%llu dMiss=%llu) kLk=%llu | mtPrev=%llu | vb=(%llu %.2fms) | fboSkip=%llu fboDriver=%llu fboSlow=%llu fboSameAttach=%llu stByp=%llu",
                        static_cast<double>(g_emaWxSbResUs.load(std::memory_order_relaxed)) * 0.001,
                        static_cast<double>(g_emaWxSbInFlUs.load(std::memory_order_relaxed)) * 0.001,
                        static_cast<double>(g_emaWxSbWaitUs.load(std::memory_order_relaxed)) * 0.001,
@@ -19724,6 +19986,9 @@ DWORD WINAPI WorkerProc(LPVOID) {
                        static_cast<unsigned long long>(vbCalls),
                        static_cast<double>(vbUs) * 0.001,
                        static_cast<unsigned long long>(g_fboChkSkipped.load(std::memory_order_relaxed)),
+                       static_cast<unsigned long long>(g_fboChkDriverCalls.load(std::memory_order_relaxed)),
+                       static_cast<unsigned long long>(g_fboChkSlowCalls.load(std::memory_order_relaxed)),
+                       static_cast<unsigned long long>(g_fboIdenticalAttachments.load(std::memory_order_relaxed)),
                        static_cast<unsigned long long>(g_sbStencilBypassDraws.load(std::memory_order_relaxed)));
             }
         }
@@ -19777,6 +20042,8 @@ DWORD WINAPI WorkerProc(LPVOID) {
                     g_blackboxThresholdMs.store(bbMs, std::memory_order_relaxed);
                     g_optFastSpatialQuery.store(spq != 0, std::memory_order_relaxed);
                     g_optTexTimeSlice.store(texs != 0, std::memory_order_relaxed);
+                    g_optAdaptiveShadowReuse.store(ReadIniInt(L"OPTIMIZE", L"adaptive_shadow_reuse", 1) != 0,
+                                                   std::memory_order_relaxed);
                     const bool wantGlsc = (glsc != 0) && g_glCacheActive.load(std::memory_order_acquire);
                     const bool wantGluc = (gluc != 0) && g_glUniformCacheActive.load(std::memory_order_acquire);
                     if (g_optGlStateCache.exchange(wantGlsc, std::memory_order_relaxed) != wantGlsc ||
@@ -19794,9 +20061,9 @@ DWORD WINAPI WorkerProc(LPVOID) {
                     g_optHd2dWorldShaders.store(hd2d != 0, std::memory_order_relaxed);
 
                     if (!luaOwns) {
-                        wchar_t tierBuf[32] = L"balanced";
-                        GetPrivateProfileStringW(L"OPTIMIZE", L"hardware_tier", L"balanced", tierBuf, 32, g_iniPath.c_str());
-                        const int hotTier = static_cast<int>(hs_hw_tier::ParseTier(tierBuf));
+                        wchar_t tierBuf[32] = L"auto";
+                        GetPrivateProfileStringW(L"OPTIMIZE", L"hardware_tier", L"auto", tierBuf, 32, g_iniPath.c_str());
+                        const int hotTier = static_cast<int>(hs_hw_tier::ParseTier(tierBuf, &g_hwCaps));
                         if (hotTier != g_cfgHardwareTier.load(std::memory_order_acquire)) {
                             ApplyHardwareTierLive(hotTier, false);
                         }

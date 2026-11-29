@@ -1067,7 +1067,7 @@ local function CreateLiveCustomizerPanel(hud)
     T("sanity_color", "低理智保持原色", "Keep Color at Low Sanity", "理智很低时画面不再变灰暗。", "The screen no longer turns grey when sanity is low.")
     T("distort_free", "低理智去晃动", "No Sanity Wobble", "理智很低时画面不再扭曲波动。", "The screen no longer warps when sanity is low.")
     T("sand_filter", "沙尘暴护眼", "Hide Sandstorm Dust", "夏季沙尘暴时隐藏遮挡视野的风沙层。", "Hides the view-blocking dust layer during summer sandstorms.")
-    F("clean_filter", "滤镜净化（一键）", "Clean Filters (one-click)", "一键应用上面几项护眼选项。", "Applies the eye-care filter options above in one click.")
+    F("clean_filter", "一键滤镜净化（理智/启蒙/风暴/瘴气/积雪）", "Clean Filters (Sanity/Lunacy/Storm/Snow)", "一键去除低理智变灰晃动、启蒙泛白冷霜、沙尘暴/月亮风暴/瘴气遮挡，并减弱冬季积雪覆盖，随时可一键还原。", "One-click toggle to remove low-sanity grey/wobble, enlightenment/lunacy tint & frost, sandstorm/moonstorm/miasma overlays, and cap winter snow. Fully reversible.")
 
     -- Light & Glow & Shadow
     F("soft_bloom", "柔光泛光（总开关）", "Soft Bloom (master)", "灯光、火焰周围有柔和光晕。需在游戏设置里开启泛光。", "Soft halos around lights and fire. Turn on Bloom in game settings.")
@@ -2308,8 +2308,7 @@ local function CreateLiveCustomizerPanel(hud)
             { id = "power_r" }, { id = "power_g" }, { id = "power_b" },
             { id = "vignette" }, { id = "grain" } } },
         { zh = "原版滤镜接管（随时可逆）", en = "Vanilla Filters (always reversible)", rows = {
-            { id = "vanilla_cc" }, { id = "snow_cap" }, { id = "sanity_color" },
-            { id = "distort_free" }, { id = "sand_filter" }, { id = "flag_clean_filter" } } },
+            { id = "flag_clean_filter" } } },
     }, "重置本页「色彩」为默认", "Reset Color Defaults")
 
     -- 光影 (Light & Shadow)

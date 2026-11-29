@@ -212,6 +212,8 @@ local TUNE_KEYS = {
     "ocean_pbr", "ocean_sky_refl", "ocean_sun_glow", "ocean_hide_waves", "vol_edge_fog", "vol_ground_fog",
     -- v2.9.5-G All-Turf / Base Waterlogged-Style Sunbeams (#117!)
     "vol_lightrays_everywhere",
+    -- v2.9.7-beta2 Reversible Enlightenment/Lunacy Filter (#118!)
+    "lunacy_filter",
 }
 local TUNE_BOUNDS = {
     -- Sharpen / Ink / Bilateral / AURA / Texture
@@ -341,6 +343,7 @@ local TUNE_BOUNDS = {
     snow_cap       = { min = 0.00,  max = 1.00,  default = 1.00 },
     sanity_color   = { min = 0,     max = 1,     default = 0, is_bool = true },
     distort_free   = { min = 0,     max = 1,     default = 0, is_bool = true },
+    lunacy_filter  = { min = 0,     max = 1,     default = 0, is_bool = true },
     sand_filter    = { min = 0,     max = 1,     default = 0, is_bool = true },
 }
 local vis_tune = {}
@@ -349,10 +352,11 @@ for i = 1, #TUNE_KEYS do
     vis_tune[k] = TUNE_BOUNDS[k].default
 end
 if HS_CFG.CFG_VIS_CLEAN_FILTER then
-    vis_tune.sanity_color = 1
-    vis_tune.distort_free = 1
-    vis_tune.snow_cap     = 0.65
-    vis_tune.sand_filter  = 1
+    vis_tune.sanity_color  = 1
+    vis_tune.distort_free  = 1
+    vis_tune.lunacy_filter = 1
+    vis_tune.snow_cap      = 0.65
+    vis_tune.sand_filter   = 1
 end
 
 local function MakePresetTune(overrides)
@@ -385,7 +389,7 @@ local PRESET_TUNE = {
         exposure = 0.00, temp = 0.00, tint = 0.00, contrast = 0.00, lightness = 0.00, gamma = 1.00,
         sat = 1.00, vibrance = 0.00, filmic = 0.00, hl_desat = 0.00, sun_fill = 0.00, original_mix = 0.00,
         vignette = 0.00, grain = 0.00,
-        vanilla_cc = 1.00, snow_cap = 1.00, sanity_color = 0, distort_free = 0, sand_filter = 0,
+        vanilla_cc = 1.00, snow_cap = 1.00, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
     }),
     -- Preset 1: Eye-Care HD (crisp BCAS + 1.0x LM + gentle bloom + High-DPI Detail, vanilla colors)
     [1] = MakePresetTune({
@@ -399,7 +403,7 @@ local PRESET_TUNE = {
         hitfeel_enabled = 1, hitfeel_hitstop = 0.85, hitfeel_recoil = 0.90, hitfeel_flash = 0.85, hitfeel_campunch = 0.75, hitfeel_vfx = 0.85,
         vfx_fire_embers = 0.85, vfx_ambient_motes = 0.70, vfx_footsteps = 0.80,
         vol_lightrays = 0.70, vol_cloud_shade = 0.65, vol_canopy_shade = 0.55,
-        vanilla_cc = 1.00, snow_cap = 1.00, sanity_color = 0, distort_free = 0, sand_filter = 0,
+        vanilla_cc = 1.00, snow_cap = 1.00, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
     }),
     -- Preset 2: Cinematic Storybook Studio (BCAS + Warm ACES + 3D Relief Lighting + Velvety Ground Shadows + Ocean Caustics!)
     [2] = MakePresetTune({
@@ -423,7 +427,7 @@ local PRESET_TUNE = {
         exposure = 0.05, temp = 0.22, tint = -0.02, contrast = 0.03, lightness = 0.00, gamma = 1.00,
         sat = 1.04, vibrance = 0.22, filmic = 0.28, hl_desat = 0.35, sun_fill = 0.25, original_mix = 0.00,
         vignette = 0.06, grain = 0.00,
-        vanilla_cc = 0.80, snow_cap = 1.00, sanity_color = 0, distort_free = 0, sand_filter = 0,
+        vanilla_cc = 0.80, snow_cap = 1.00, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
     }),
 }
 
@@ -530,16 +534,25 @@ HS_VF.vanilla_filter_hooked = false
 HS_VF.orig_SetColourCubeData = nil
 HS_VF.orig_SetColourCubeLerp = nil
 HS_VF.orig_SetDistortionFactor = nil
+HS_VF.orig_SetOverlayBlend = nil
+HS_VF.orig_SetLunacyEnabled = nil
+HS_VF.orig_SetLunacyIntensity = nil
 HS_VF.orig_MapSetOverlayLerp = nil
 HS_VF.vf_cc_src0 = nil
 HS_VF.vf_cc_dst0 = nil
 HS_VF.vf_cc0_is_special = false
 HS_VF.vf_cc_lerp0 = nil
 HS_VF.vf_cc_lerp1 = nil
+HS_VF.vf_cc_lerp2 = nil
 HS_VF.vf_distort_last = nil
+HS_VF.vf_overlay_blend_last = nil
+HS_VF.vf_lunacy_enabled_last = nil
+HS_VF.vf_lunacy_intensity_last = nil
 HS_VF.vf_snow_map = nil
 HS_VF.vf_snow_last = nil
 HS_VF.vf_sandover_widgets = (type(setmetatable) == "function") and setmetatable({}, { __mode = "k" }) or {}
+HS_VF.vf_moonstormover_widgets = (type(setmetatable) == "function") and setmetatable({}, { __mode = "k" }) or {}
+HS_VF.vf_miasmaover_widgets = (type(setmetatable) == "function") and setmetatable({}, { __mode = "k" }) or {}
 HS_VF.IDENTITY_CC_TEX = "images/colour_cubes/identity_colourcube.tex"
 
 local function IsSpecialVisionCc(tex)
@@ -663,6 +676,12 @@ function HS_VF.IsDistortFreeActive()
     return (tn.distort_free or 0) > 0.5
 end
 
+function HS_VF.IsLunacyFilterActive()
+    if IsExternalBcasActive() or current_visual_preset == 0 then return false end
+    local tn = GetActiveVisTune()
+    return (tn.lunacy_filter or 0) > 0.5
+end
+
 function HS_VF.IsSandFilterActive()
     if IsExternalBcasActive() or current_visual_preset == 0 then return false end
     local tn = GetActiveVisTune()
@@ -737,6 +756,11 @@ function HS_VF.InstallVanillaFilterHooks()
                 if HS_VF.IsSanityColorClean() then
                     lerp = 0
                 end
+            elseif index == 2 then
+                HS_VF.vf_cc_lerp2 = lerp
+                if HS_VF.IsLunacyFilterActive() then
+                    lerp = 0
+                end
             end
             return HS_VF.orig_SetColourCubeLerp(self, index, lerp, ...)
         end
@@ -751,6 +775,42 @@ function HS_VF.InstallVanillaFilterHooks()
                 factor = 1.0
             end
             return HS_VF.orig_SetDistortionFactor(self, factor, ...)
+        end
+    end
+
+    if type(idx.SetOverlayBlend) == "function" and not idx._hs_overlayblend_hooked then
+        idx._hs_overlayblend_hooked = true
+        HS_VF.orig_SetOverlayBlend = idx.SetOverlayBlend
+        idx.SetOverlayBlend = function(self, blend, ...)
+            HS_VF.vf_overlay_blend_last = blend
+            if HS_VF.IsLunacyFilterActive() then
+                blend = 0
+            end
+            return HS_VF.orig_SetOverlayBlend(self, blend, ...)
+        end
+    end
+
+    if type(idx.SetLunacyEnabled) == "function" and not idx._hs_lunacyen_hooked then
+        idx._hs_lunacyen_hooked = true
+        HS_VF.orig_SetLunacyEnabled = idx.SetLunacyEnabled
+        idx.SetLunacyEnabled = function(self, enabled, ...)
+            HS_VF.vf_lunacy_enabled_last = enabled
+            if HS_VF.IsLunacyFilterActive() then
+                enabled = false
+            end
+            return HS_VF.orig_SetLunacyEnabled(self, enabled, ...)
+        end
+    end
+
+    if type(idx.SetLunacyIntensity) == "function" and not idx._hs_lunacyint_hooked then
+        idx._hs_lunacyint_hooked = true
+        HS_VF.orig_SetLunacyIntensity = idx.SetLunacyIntensity
+        idx.SetLunacyIntensity = function(self, intensity, ...)
+            HS_VF.vf_lunacy_intensity_last = intensity
+            if HS_VF.IsLunacyFilterActive() then
+                intensity = 0
+            end
+            return HS_VF.orig_SetLunacyIntensity(self, intensity, ...)
         end
     end
 
@@ -786,9 +846,22 @@ function HS_VF.ApplyVanillaFilters()
             if HS_VF.vf_cc_lerp1 ~= nil then
                 pcall(HS_VF.orig_SetColourCubeLerp, pp, 1, HS_VF.IsSanityColorClean() and 0 or HS_VF.vf_cc_lerp1)
             end
+            if HS_VF.vf_cc_lerp2 ~= nil then
+                pcall(HS_VF.orig_SetColourCubeLerp, pp, 2, HS_VF.IsLunacyFilterActive() and 0 or HS_VF.vf_cc_lerp2)
+            end
         end
         if HS_VF.orig_SetDistortionFactor and HS_VF.vf_distort_last ~= nil then
             pcall(HS_VF.orig_SetDistortionFactor, pp, HS_VF.IsDistortFreeActive() and 1.0 or HS_VF.vf_distort_last)
+        end
+        local hide_lunacy = HS_VF.IsLunacyFilterActive()
+        if HS_VF.orig_SetOverlayBlend and HS_VF.vf_overlay_blend_last ~= nil then
+            pcall(HS_VF.orig_SetOverlayBlend, pp, hide_lunacy and 0 or HS_VF.vf_overlay_blend_last)
+        end
+        if HS_VF.orig_SetLunacyEnabled and HS_VF.vf_lunacy_enabled_last ~= nil then
+            pcall(HS_VF.orig_SetLunacyEnabled, pp, hide_lunacy and false or HS_VF.vf_lunacy_enabled_last)
+        end
+        if HS_VF.orig_SetLunacyIntensity and HS_VF.vf_lunacy_intensity_last ~= nil then
+            pcall(HS_VF.orig_SetLunacyIntensity, pp, hide_lunacy and 0 or HS_VF.vf_lunacy_intensity_last)
         end
     end
     local tw = rawget(GLOBAL, "TheWorld")
@@ -801,21 +874,27 @@ function HS_VF.ApplyVanillaFilters()
         pcall(HS_VF.orig_MapSetOverlayLerp, HS_VF.vf_snow_map, lvl)
     end
     local hide_sand = HS_VF.IsSandFilterActive()
-    for w in pairs(HS_VF.vf_sandover_widgets) do
-        if w and w.inst and w.inst.entity then
-            if hide_sand then
-                if w.shown then pcall(w.inst.entity.Hide, w.inst.entity, false) end
-                if w.dust and w.dust.shown and w.dust.inst and w.dust.inst.entity then
-                    pcall(w.dust.inst.entity.Hide, w.dust.inst.entity, false)
-                end
-            else
-                if w.shown then pcall(w.inst.entity.Show, w.inst.entity, false) end
-                if w.dust and w.dust.shown and w.dust.inst and w.dust.inst.entity then
-                    pcall(w.dust.inst.entity.Show, w.dust.inst.entity, false)
+    local function ApplyStormOverlayHide(tbl, child_key)
+        for w in pairs(tbl) do
+            if w and w.inst and w.inst.entity then
+                local ch = child_key and w[child_key] or nil
+                if hide_sand then
+                    if w.shown then pcall(w.inst.entity.Hide, w.inst.entity, false) end
+                    if ch and ch.shown and ch.inst and ch.inst.entity then
+                        pcall(ch.inst.entity.Hide, ch.inst.entity, false)
+                    end
+                else
+                    if w.shown then pcall(w.inst.entity.Show, w.inst.entity, false) end
+                    if ch and ch.shown and ch.inst and ch.inst.entity then
+                        pcall(ch.inst.entity.Show, ch.inst.entity, false)
+                    end
                 end
             end
         end
     end
+    ApplyStormOverlayHide(HS_VF.vf_sandover_widgets, "dust")
+    ApplyStormOverlayHide(HS_VF.vf_moonstormover_widgets, "dust")
+    ApplyStormOverlayHide(HS_VF.vf_miasmaover_widgets, "clouds")
 end
 
 -- Fluid Shadow & Lighting Engine v2:
@@ -1146,7 +1225,7 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
         if px and pz and sim and sim.FindEntities and (nlc.accum >= 0.25 or type(nlc.ents) ~= "table") then
             nlc.accum = 0.0
             local cached = {}
-            local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 26)
+            local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 26, nil, { "INLIMBO", "DECOR", "NOCLICK" })
             if ok_f and type(ents) == "table" then
                 for i = 1, #ents do
                     local e = ents[i]
@@ -1822,7 +1901,8 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                 if fc.accum >= 0.25 then
                     fc.accum = 0.0
                     local sim = rawget(GLOBAL, "TheSim")
-                    local args = {}
+                    local args = fc.args_buf or {}
+                    fc.args_buf = args
                     local cnt = 0
                     if sim and sim.FindEntities then
                         local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 24, nil, HS_CFG.FOLIAGE_CANT_TAGS, HS_CFG.FOLIAGE_ONEOF_TAGS)
@@ -2906,33 +2986,37 @@ do
 end
 
 if type(AddClassPostConstruct) == "function" then
-    AddClassPostConstruct("widgets/sandover", function(w)
-        HS_VF.vf_sandover_widgets[w] = true
-        if type(w.OnUpdate) == "function" and not w._hs_sand_hooked then
-            w._hs_sand_hooked = true
-            local orig_onupdate = w.OnUpdate
-            w.OnUpdate = function(self, ...)
-                local r = orig_onupdate(self, ...)
-                if HS_VF.IsSandFilterActive() then
-                    if self.inst and self.inst.entity then
-                        pcall(self.inst.entity.Hide, self.inst.entity, false)
-                    end
-                    if self.dust and self.dust.inst and self.dust.inst.entity then
-                        pcall(self.dust.inst.entity.Hide, self.dust.inst.entity, false)
-                    end
+    local function HookStormOverlayWidget(widget_path, reg_tbl, child_key, hook_flag)
+        AddClassPostConstruct(widget_path, function(w)
+            reg_tbl[w] = true
+            local function HideNow(self)
+                if self.inst and self.inst.entity then
+                    pcall(self.inst.entity.Hide, self.inst.entity, false)
                 end
-                return r
+                local ch = child_key and self[child_key] or nil
+                if ch and ch.inst and ch.inst.entity then
+                    pcall(ch.inst.entity.Hide, ch.inst.entity, false)
+                end
             end
-        end
-        if HS_VF.IsSandFilterActive() then
-            if w.inst and w.inst.entity then
-                pcall(w.inst.entity.Hide, w.inst.entity, false)
+            if type(w.OnUpdate) == "function" and not w[hook_flag] then
+                w[hook_flag] = true
+                local orig_onupdate = w.OnUpdate
+                w.OnUpdate = function(self, ...)
+                    local r = orig_onupdate(self, ...)
+                    if HS_VF.IsSandFilterActive() then
+                        HideNow(self)
+                    end
+                    return r
+                end
             end
-            if w.dust and w.dust.inst and w.dust.inst.entity then
-                pcall(w.dust.inst.entity.Hide, w.dust.inst.entity, false)
+            if HS_VF.IsSandFilterActive() then
+                HideNow(w)
             end
-        end
-    end)
+        end)
+    end
+    HookStormOverlayWidget("widgets/sandover", HS_VF.vf_sandover_widgets, "dust", "_hs_sand_hooked")
+    HookStormOverlayWidget("widgets/moonstormover", HS_VF.vf_moonstormover_widgets, "dust", "_hs_moonstorm_hooked")
+    HookStormOverlayWidget("widgets/miasmaover", HS_VF.vf_miasmaover_widgets, "clouds", "_hs_miasma_hooked")
 end
 
 -- Diagnostic & live per-effect console helpers:
@@ -3194,6 +3278,7 @@ local OPT_ALIASES = {
 local function HasAnyCleanFilterTune(tn)
     return (tn.sanity_color or 0) > 0.5
         or (tn.distort_free or 0) > 0.5
+        or (tn.lunacy_filter or 0) > 0.5
         or (tn.sand_filter or 0) > 0.5
         or ClampTuneValue("snow_cap", tn.snow_cap) < 0.999
 end
@@ -3278,17 +3363,19 @@ end
 local function EnsureFlagTuneOnToggle(field, enabled)
     if field == "clean_filter" then
         if enabled then
-            vis_tune.sanity_color = 1
-            vis_tune.distort_free = 1
-            vis_tune.sand_filter  = 1
+            vis_tune.sanity_color  = 1
+            vis_tune.distort_free  = 1
+            vis_tune.lunacy_filter = 1
+            vis_tune.sand_filter   = 1
             if ClampTuneValue("snow_cap", vis_tune.snow_cap) >= 0.999 then
                 vis_tune.snow_cap = 0.65
             end
         else
-            vis_tune.sanity_color = 0
-            vis_tune.distort_free = 0
-            vis_tune.sand_filter  = 0
-            vis_tune.snow_cap     = 1.00
+            vis_tune.sanity_color  = 0
+            vis_tune.distort_free  = 0
+            vis_tune.lunacy_filter = 0
+            vis_tune.sand_filter   = 0
+            vis_tune.snow_cap      = 1.00
         end
         return
     end
@@ -3349,7 +3436,7 @@ local BLOOM_KEY_SET = {
     glow_tail = true, light_wrap = true, glow_rim = true, god_rays = true,
 }
 local FILTER_KEY_SET = {
-    snow_cap = true, sanity_color = true, distort_free = true, sand_filter = true,
+    snow_cap = true, sanity_color = true, distort_free = true, lunacy_filter = true, sand_filter = true,
 }
 
 local function ApplyTuneValue(field, val)
@@ -3509,6 +3596,7 @@ local TUNE_ALIASES = {
     snow = "snow_cap", snow_cap = "snow_cap",
     sanity = "sanity_color", sanity_color = "sanity_color",
     distort = "distort_free", distort_free = "distort_free",
+    lunacy = "lunacy_filter", enlighten = "lunacy_filter", lunacy_filter = "lunacy_filter",
     sand = "sand_filter", sand_filter = "sand_filter",
     -- v2.9.5-B Pure Client-Side Combat Hit-Feel & Impact Presentation (Zero Screen Shake!)
     hitfeel = "hitfeel_enabled", hitfeel_enabled = "hitfeel_enabled",
@@ -6455,6 +6543,11 @@ end
 --------------------------------------------------------------------------------
 if HS_CFG.REDUCE_240HZ_CHURN then
     local _dbg_getinfo_df = (type(GLOBAL.debug) == "table" and type(GLOBAL.debug.getinfo) == "function") and GLOBAL.debug.getinfo or nil
+    local _df_cam_epoch = 0
+    local _df_last_t = -1.0
+    local _df_cx, _df_cy, _df_cz = 0.0, 0.0, 0.0
+    local _df_dx, _df_dy, _df_dz = 0.0, 0.0, 0.0
+    local _df_now_fn = rawget(GLOBAL, "GetTimeRealSeconds")
     AddComponentPostInit("distancefade", function(self)
         if self.OnWallUpdate ~= nil and _dbg_getinfo_df ~= nil then
             local info = _dbg_getinfo_df(self.OnWallUpdate, "S")
@@ -6474,10 +6567,24 @@ if HS_CFG.REDUCE_240HZ_CHURN then
                 return
             end
             local cam = GLOBAL.TheCamera
-            local camx, camy, camz = cam.currentpos:Get()
+            local now = (_df_now_fn ~= nil) and (_df_now_fn() or 0.0) or -1.0
+            if now ~= _df_last_t or now < 0.0 then
+                _df_last_t = now
+                local cx, cy, cz = cam.currentpos:Get()
+                local down = cam:GetDownVec()
+                local dx, dy, dz = down.x, down.y, down.z
+                if cx ~= _df_cx or cy ~= _df_cy or cz ~= _df_cz or dx ~= _df_dx or dy ~= _df_dy or dz ~= _df_dz then
+                    _df_cx, _df_cy, _df_cz = cx, cy, cz
+                    _df_dx, _df_dy, _df_dz = dx, dy, dz
+                    _df_cam_epoch = _df_cam_epoch + 1
+                end
+            end
+            -- Lossless Stationary Short-Circuit: static trees/structures with no extrafn & unchanged camera skip C++ GetWorldPosition!
+            if cmp.extrafn == nil and cmp._hs_df_ep == _df_cam_epoch and cmp.inst.Physics == nil and cmp.inst.HasTag ~= nil and (cmp.inst:HasTag("tree") or cmp.inst:HasTag("structure")) then
+                return
+            end
             local x, y, z = cmp.inst.Transform:GetWorldPosition()
-            local down = cam:GetDownVec()
-            local mody = (x - camx) * down.x + (y - camy) * down.y + (z - camz) * down.z
+            local mody = (x - _df_cx) * _df_dx + (y - _df_cy) * _df_dy + (z - _df_cz) * _df_dz
             local extrapercent = cmp.extrafn and cmp.extrafn(cmp.inst, dt) or 1
             local alpha = extrapercent
             if mody > cmp.range then
@@ -6486,6 +6593,7 @@ if HS_CFG.REDUCE_240HZ_CHURN then
                 alpha = (1 - (mody / cmp.fadedist)) * extrapercent
             end
             if alpha >= 0.996 then alpha = 1.0 end
+            cmp._hs_df_ep = _df_cam_epoch
             local prev = cmp._hs_last_df_a
             if prev ~= nil and ((alpha == 1.0 and prev == 1.0) or (alpha < 1.0 and prev < 1.0 and math.abs(alpha - prev) < 0.004)) then
                 return
@@ -6779,10 +6887,120 @@ if HS_CFG.REDUCE_240HZ_CHURN then
             end
         end
 
+        -- M5 Epoch Memoization (Factorio FFF #421): scoped O(1) read-only query cache
+        -- Eliminates repeated HasTag / EquipHasTag / HasItemWithTag / IsActivated scans across 300-800 recipes.
+        local orig_owner_hastag = owner.HasTag
+        local orig_equip_hastag = inv_rep.EquipHasTag
+        local orig_has_item_tag = inv_rep.HasItemWithTag
+        local orig_medal_isact = nil
+        local medal_holder = nil
+        if owner.replica ~= nil and type(owner.replica.medal_infosave) == "table"
+            and type(owner.replica.medal_infosave.IsActivated) == "function" then
+            medal_holder = owner.replica.medal_infosave
+            orig_medal_isact = medal_holder.IsActivated
+        elseif owner.components ~= nil and type(owner.components.medal_infosave) == "table"
+            and type(owner.components.medal_infosave.IsActivated) == "function" then
+            medal_holder = owner.components.medal_infosave
+            orig_medal_isact = medal_holder.IsActivated
+        end
+
+        if type(orig_owner_hastag) == "function" then
+            local tag_memo = {}
+            owner.HasTag = function(self_ent, tag)
+                if self_ent == owner and type(tag) == "string" then
+                    local cached = tag_memo[tag]
+                    if cached ~= nil then
+                        latency_stats.craft_has_saved = latency_stats.craft_has_saved + 1
+                        return cached
+                    end
+                    local v = orig_owner_hastag(self_ent, tag) and true or false
+                    tag_memo[tag] = v
+                    return v
+                end
+                return orig_owner_hastag(self_ent, tag)
+            end
+        end
+
+        if type(orig_equip_hastag) == "function" then
+            local eq_memo = {}
+            inv_rep.EquipHasTag = function(self_inv, tag)
+                if self_inv == inv_rep and type(tag) == "string" then
+                    local cached = eq_memo[tag]
+                    if cached ~= nil then
+                        latency_stats.craft_has_saved = latency_stats.craft_has_saved + 1
+                        return cached
+                    end
+                    local v = orig_equip_hastag(self_inv, tag) and true or false
+                    eq_memo[tag] = v
+                    return v
+                end
+                return orig_equip_hastag(self_inv, tag)
+            end
+        end
+
+        if type(orig_has_item_tag) == "function" then
+            local itag_memo = {}
+            inv_rep.HasItemWithTag = function(self_inv, tag, amount)
+                if self_inv == inv_rep and type(tag) == "string" and type(amount) == "number" then
+                    local e = itag_memo[tag]
+                    if e ~= nil then
+                        if amount <= e.min then
+                            latency_stats.craft_has_saved = latency_stats.craft_has_saved + 1
+                            return true, e.min
+                        elseif e.exact then
+                            latency_stats.craft_has_saved = latency_stats.craft_has_saved + 1
+                            return false, e.min
+                        end
+                    end
+                    local enough, found = orig_has_item_tag(self_inv, tag, amount)
+                    local cnt = type(found) == "number" and found or (enough and amount or 0)
+                    if e == nil then
+                        itag_memo[tag] = { min = cnt, exact = not enough }
+                    else
+                        if cnt > e.min then e.min = cnt end
+                        if not enough then e.exact = true end
+                    end
+                    return enough, found
+                end
+                return orig_has_item_tag(self_inv, tag, amount)
+            end
+        end
+
+        if medal_holder ~= nil and type(orig_medal_isact) == "function" then
+            local medal_memo = {}
+            local NIL_MARK = {}
+            medal_holder.IsActivated = function(self_m, key, ...)
+                if self_m == medal_holder and select("#", ...) == 0 and (type(key) == "string" or type(key) == "number") then
+                    local cached = medal_memo[key]
+                    if cached ~= nil then
+                        latency_stats.craft_has_saved = latency_stats.craft_has_saved + 1
+                        if cached == NIL_MARK then return nil end
+                        return cached
+                    end
+                    local v = orig_medal_isact(self_m, key)
+                    medal_memo[key] = (v == nil) and NIL_MARK or v
+                    return v
+                end
+                return orig_medal_isact(self_m, key, ...)
+            end
+        end
+
         return function()
             inv_rep.Has = orig_rep_has
             if inv_cmp ~= nil and orig_cmp_has ~= nil then
                 inv_cmp.Has = orig_cmp_has
+            end
+            if type(orig_owner_hastag) == "function" then
+                owner.HasTag = orig_owner_hastag
+            end
+            if type(orig_equip_hastag) == "function" then
+                inv_rep.EquipHasTag = orig_equip_hastag
+            end
+            if type(orig_has_item_tag) == "function" then
+                inv_rep.HasItemWithTag = orig_has_item_tag
+            end
+            if medal_holder ~= nil and type(orig_medal_isact) == "function" then
+                medal_holder.IsActivated = orig_medal_isact
             end
         end
     end
@@ -7411,6 +7629,12 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
         end
     end
 
+    local function HudValToIdx(v)
+        if v == false or v == 0 or v == nil then return 1 end
+        if v == 2 then return 3 end
+        return 2
+    end
+
     -- Real Klei Grid uses `.rows` (not `.num_rows`, which only FillGrid sets!).
     -- Right column has 5 stock items + 3 HyperSmooth spinners = exact 8 rows (zero overflow!).
     local grid = self.grid_graphics
@@ -7444,11 +7668,6 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
             { text = "Compact", data = 1 },
             { text = "Detailed", data = 2 },
         }
-        local function HudValToIdx(v)
-            if v == false or v == 0 or v == nil then return 1 end
-            if v == 2 then return 3 end
-            return 2
-        end
         local hud_label = is_zh and "右上角 HUD 模式" or "FPS Overlay HUD"
         local hud_tip = is_zh
             and "在画面右上角显示简洁（帧率+延迟/丢包）或详细（含 1% Low/帧时/GL）实时状态"
@@ -8033,6 +8252,41 @@ do
         end
     end
 end
+
+-- SpawnPrefabFromSim collects the global post-init callbacks for every entity.
+-- Keep Klei's callback collection and error handling, but resolve mod names in one pass.
+AddSimPostInit(function()
+    local manager = rawget(GLOBAL, "ModManager")
+    local dbg = rawget(GLOBAL, "debug")
+    if not manager or not dbg or type(dbg.getinfo) ~= "function" then return end
+    local collect, get_mod = manager.GetPostInitFns, manager.GetMod
+    local function from_mods_lua(fn)
+        if type(fn) ~= "function" then return false end
+        local src = dbg.getinfo(fn, "S").source
+        if type(src) ~= "string" then return false end
+        local path = src:gsub("\\", "/")
+        return path == "scripts/mods.lua" or path == "@scripts/mods.lua"
+    end
+    if not from_mods_lua(collect) or not from_mods_lua(get_mod) then return end
+
+    local function indexed_get_mod(view, name)
+        return view.by_name[name]
+    end
+    local inherit_manager = { __index = manager }
+    manager.GetPostInitFns = function(self, kind, id, ...)
+        if self ~= manager or kind ~= "PrefabPostInitAny" or id ~= nil or self.GetMod ~= get_mod
+            or #self.enabledmods < 12 then
+            return collect(self, kind, id, ...)
+        end
+        local by_name = {}
+        for _, mod in ipairs(self.mods) do
+            local name = mod.modname
+            if name ~= nil and by_name[name] == nil then by_name[name] = mod end
+        end
+        local view = setmetatable({ by_name = by_name, GetMod = indexed_get_mod }, inherit_manager)
+        return collect(view, kind, id, ...)
+    end
+end)
 
 --------------------------------------------------------------------------------
 -- 9f. Zero-Alloc EntityScript:PushEvent_Internal & Unrolled HasTags / HasOneOfTags
@@ -9467,7 +9721,7 @@ rawset(GLOBAL, "c_hsclarity", function(grade, strength)
             (cs.active == true) and "ON" or "OFF",
             (cs.supported == true) and "YES" or "NO",
             cs.gpu_ms or 0.0,
-            (cs.hdr_lm == true) and "RGBA16F" or "RGBA8",
+            (cs.hdr_lm == true) and "RGBA16" or "RGBA8",
             cs.shadow_res or 0,
             cs.vram_mb or 0.0))
         return g

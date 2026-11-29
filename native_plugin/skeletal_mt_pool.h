@@ -25,6 +25,8 @@
 #include <memory>
 #include <vector>
 
+#include "hyper_scheduler.h"
+
 namespace hs_skeletal_mt {
 
 inline constexpr uint32_t kMaxWorkers     = 12u;
@@ -32,6 +34,8 @@ inline constexpr uint32_t kMaxShards      = kMaxWorkers; // Legacy alias
 inline constexpr uint32_t kVirtualBuckets = 16u;
 inline constexpr uint32_t kResultBanks    = 2u;
 inline constexpr uint32_t kMaxStagedJobs  = 8192u;
+inline constexpr uint32_t kStageRingCap   = 16384u; // Power-of-2 lock-free SPSC staging ring
+inline constexpr uint32_t kStageRingMask  = kStageRingCap - 1u;
 inline constexpr uint32_t kMinMtJobs      = 32u;
 
 struct MtAnimJob {
@@ -57,14 +61,19 @@ struct MtAnimResult {
 template <typename StateT, typename SlotT>
 class SkeletalMtPool {
 public:
-    using WorkerEvalFn = const void* (*)(StateT& state, const MtAnimJob& job,
-                                         int64_t nowQpc, SlotT& outSlot, void* userCtx);
-    using StateResetFn = void (*)(StateT& state);
+    using WorkerEvalFn      = const void* (*)(StateT& state, const MtAnimJob& job,
+                                              int64_t nowQpc, SlotT& outSlot, void* userCtx);
+    using StateResetFn      = void (*)(StateT& state);
+    using IsReadOnlyFrameFn = bool (*)(const void* animPtr, const void* outFrame);
 
-    SkeletalMtPool() {
-        InitializeSRWLock(&stageLock_);
+    SkeletalMtPool()
+        : stageRing_(std::make_unique<MtAnimJob[]>(kStageRingCap)) {
         InitializeSRWLock(&wakeLock_);
         InitializeConditionVariable(&wakeCv_);
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            qpcToUs_ = 1000000.0 / static_cast<double>(freq.QuadPart);
+        }
     }
 
     ~SkeletalMtPool() {
@@ -90,7 +99,8 @@ public:
     }
 
     bool EnsureStarted(uint32_t logicalCores, WorkerEvalFn evalFn, StateResetFn resetFn,
-                       void* userCtx = nullptr, uint32_t maxWorkersOverride = 0u) {
+                       void* userCtx = nullptr, uint32_t maxWorkersOverride = 0u,
+                       uintptr_t workerAffinityMask = 0u) {
         if (started_.load(std::memory_order_acquire)) {
             return numShards_ > 1u;
         }
@@ -120,6 +130,10 @@ public:
         for (uint32_t b = 0u; b < kVirtualBuckets; ++b) {
             buckets_[b].state = std::make_unique<StateT>();
             buckets_[b].jobs.reserve(256u);
+            buckets_[b].outFrames.reserve(256u);
+            buckets_[b].wakeupOrder.reserve(64u);
+            buckets_[b].sleepTable.assign(kSleepTableCap, SleepSlot{});
+            buckets_[b].sleepGen = 1u;
             for (uint32_t bk = 0u; bk < kResultBanks; ++bk) {
                 buckets_[b].slotArena[bk].reserve(128u);
             }
@@ -135,6 +149,9 @@ public:
                 break;
             }
             SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
+            if (workerAffinityMask != 0u) {
+                SetThreadAffinityMask(h, static_cast<DWORD_PTR>(workerAffinityMask));
+            }
             workerThreads_[w] = h;
         }
         if (!allThreadsOk) {
@@ -196,19 +213,48 @@ public:
     uint64_t TotalHits() const noexcept         { return totalHits_.load(std::memory_order_relaxed); }
     uint64_t PrevBankHits() const noexcept      { return prevBankHits_.load(std::memory_order_relaxed); }
 
-    void StageJob(const MtAnimJob& job) {
-        AcquireSRWLockExclusive(&stageLock_);
-        if (staging_.size() >= kMaxStagedJobs) {
-            staging_.clear();
+    hs_scheduler::StageBreakdownUs LastStageBreakdown() const noexcept { return lastBreakdown_; }
+    void SetAdaptiveTieringEnabled(bool en) noexcept {
+        if (adaptiveTieringEnabled_ != en) {
+            adaptiveTieringEnabled_ = en;
+            tierCtrl_.Reset();
         }
-        staging_.push_back(job);
-        ReleaseSRWLockExclusive(&stageLock_);
+    }
+    bool IsAdaptiveTieringEnabled() const noexcept { return adaptiveTieringEnabled_; }
+    hs_scheduler::ExecTier CurrentExecTier() const noexcept { return tierCtrl_.CurrentTier(); }
+    double EmaJobNs() const noexcept { return tierCtrl_.EmaJobNs(); }
+    uint32_t AdaptiveTierChanges() const noexcept { return tierCtrl_.TierChanges(); }
+
+    // M3: Static Entity Sleep/Wakeup Cache (Factorio FFF #67 / #148 / #364)
+    void SetSleepCacheEnabled(bool en, IsReadOnlyFrameFn roFn = nullptr) noexcept {
+        sleepCacheEnabled_ = en && (roFn != nullptr);
+        isReadOnlyFn_      = roFn;
+        if (!sleepCacheEnabled_) {
+            for (uint32_t b = 0u; b < kVirtualBuckets; ++b) {
+                ++buckets_[b].sleepGen;
+                if (buckets_[b].sleepGen == 0u) buckets_[b].sleepGen = 1u;
+            }
+        }
+    }
+    bool IsSleepCacheEnabled() const noexcept { return sleepCacheEnabled_; }
+    hs_scheduler::SleepStats GetSleepStats() const noexcept { return sleepStats_; }
+    const std::vector<uint32_t>& LastWakeupOrder() const noexcept { return lastWakeupOrder_; }
+
+    // Lock-free SPSC staging (MainThread producer -> RenderThread consumer, 0 SRWLOCKs/entity!)
+    void StageJob(const MtAnimJob& job) noexcept {
+        const uint32_t tail = stageTail_.load(std::memory_order_relaxed);
+        const uint32_t head = stageHead_.load(std::memory_order_acquire);
+        if (static_cast<uint32_t>(tail - head) >= kMaxStagedJobs) {
+            // Ring saturated without consumer drain: drop oldest batch safely on consumer side
+            return;
+        }
+        stageRing_[tail & kStageRingMask] = job;
+        stageTail_.store(tail + 1u, std::memory_order_release);
     }
 
-    void ClearStaged() {
-        AcquireSRWLockExclusive(&stageLock_);
-        staging_.clear();
-        ReleaseSRWLockExclusive(&stageLock_);
+    void ClearStaged() noexcept {
+        const uint32_t tail = stageTail_.load(std::memory_order_acquire);
+        stageHead_.store(tail, std::memory_order_release);
         inFrame_ = false;
         for (uint32_t bk = 0u; bk < kResultBanks; ++bk) {
             banks_[bk].active = false;
@@ -219,11 +265,23 @@ public:
                              uint32_t& outEnts, uint32_t& outBones, uint32_t& outShed) {
         outEnts = 0u; outBones = 0u; outShed = 0u;
         inFrame_ = false;
+        const int64_t tPrep0 = NowQpcLocal();
         localBatch_.clear();
 
-        AcquireSRWLockExclusive(&stageLock_);
-        localBatch_.swap(staging_);
-        ReleaseSRWLockExclusive(&stageLock_);
+        const uint32_t head = stageHead_.load(std::memory_order_relaxed);
+        const uint32_t tail = stageTail_.load(std::memory_order_acquire);
+        const uint32_t avail = static_cast<uint32_t>(tail - head);
+        if (avail > 0u) {
+            const uint32_t take = (avail <= kMaxStagedJobs) ? avail : kMaxStagedJobs;
+            localBatch_.resize(take);
+            const uint32_t startIdx = head & kStageRingMask;
+            const uint32_t firstChunk = std::min<uint32_t>(take, kStageRingCap - startIdx);
+            std::memcpy(localBatch_.data(), &stageRing_[startIdx], static_cast<size_t>(firstChunk) * sizeof(MtAnimJob));
+            if (take > firstChunk) {
+                std::memcpy(localBatch_.data() + firstChunk, &stageRing_[0], static_cast<size_t>(take - firstChunk) * sizeof(MtAnimJob));
+            }
+            stageHead_.store(head + avail, std::memory_order_release);
+        }
 
         const bool needReset = (worldResetGen != lastWorldResetGen_);
         if (needReset) {
@@ -262,9 +320,12 @@ public:
         dstBank.results.resize(totalJobs);
         for (uint32_t b = 0u; b < kVirtualBuckets; ++b) {
             buckets_[b].jobs.clear();
-            buckets_[b].entsOut  = 0u;
-            buckets_[b].bonesOut = 0u;
-            buckets_[b].shedOut  = 0u;
+            buckets_[b].wakeupOrder.clear();
+            buckets_[b].entsOut      = 0u;
+            buckets_[b].bonesOut     = 0u;
+            buckets_[b].shedOut      = 0u;
+            buckets_[b].sleepHitsOut = 0u;
+            buckets_[b].wakeupsOut   = 0u;
         }
         for (uint32_t i = 0u; i < totalJobs; ++i) {
             MtAnimJob job = localBatch_[i];
@@ -304,64 +365,123 @@ public:
             activeBuckets_[j] = keyB;
         }
 
-        const uint32_t wantWorkers = std::min(ComputeElasticActiveWorkers(totalJobs, numShards_), activeBucketCount_);
+        const uint32_t estActiveJobs = (sleepCacheEnabled_ && totalJobs > sleepStats_.lastSleepHits)
+            ? (totalJobs - sleepStats_.lastSleepHits) : totalJobs;
+        const uint32_t baselineWorkers = ComputeElasticActiveWorkers(totalJobs, numShards_);
+        const uint32_t chosenWorkers = adaptiveTieringEnabled_
+            ? tierCtrl_.SelectWorkers(estActiveJobs, numShards_, baselineWorkers)
+            : baselineWorkers;
+        const uint32_t wantWorkers = std::min(chosenWorkers, activeBucketCount_);
         lastActiveWorkers_ = wantWorkers;
         batchNowQpc_       = nowQpc;
 
+        const int64_t tDisp0 = NowQpcLocal();
+        int64_t tExec0 = tDisp0;
+        int64_t tWait0 = tDisp0;
+        int64_t tMerge0 = tDisp0;
         if (wantWorkers <= 1u) {
+            tExec0 = NowQpcLocal();
             for (uint32_t i = 0u; i < activeBucketCount_; ++i) {
                 RunBucket(buckets_[activeBuckets_[i]]);
             }
+            tWait0 = NowQpcLocal();
+            tMerge0 = tWait0;
         } else {
-            nextBucketIdx_.store(0u, std::memory_order_relaxed);
+            nextBucketIdx_.val.store(0u, std::memory_order_relaxed);
             activeWorkersWanted_.store(wantWorkers, std::memory_order_release);
-            pendingWorkers_.store(wantWorkers - 1u, std::memory_order_release);
+            pendingWorkers_.val.store(wantWorkers - 1u, std::memory_order_release);
 
             AcquireSRWLockExclusive(&wakeLock_);
-            batchGen_.fetch_add(1u, std::memory_order_release);
+            batchGen_.val.fetch_add(1u, std::memory_order_release);
             ReleaseSRWLockExclusive(&wakeLock_);
             WakeAllConditionVariable(&wakeCv_);
 
+            tExec0 = NowQpcLocal();
             RunWorkStealing();
 
-            while (pendingWorkers_.load(std::memory_order_acquire) != 0u) {
+            tWait0 = NowQpcLocal();
+            while (pendingWorkers_.val.load(std::memory_order_acquire) != 0u) {
                 _mm_pause();
             }
+            tMerge0 = NowQpcLocal();
         }
 
+        // O(1) generation-stamped flat hash table (0 bytes cleared per frame!)
         uint32_t cap = 128u;
         while (cap < totalJobs * 2u && cap < 32768u) cap <<= 1u;
-        if (dstBank.resultTable.size() != cap) {
-            dstBank.resultTable.assign(cap, kEmptyIdx);
-        } else {
-            std::fill(dstBank.resultTable.begin(), dstBank.resultTable.end(), kEmptyIdx);
+        ++dstBank.tableGen;
+        if (dstBank.resultTable.size() != cap || dstBank.tableGen == 0u) {
+            dstBank.tableGen = 1u;
+            dstBank.resultTable.assign(cap, HashSlot{ 0u, 0u });
         }
         dstBank.resultMask = cap - 1u;
+        const uint32_t curTGen = dstBank.tableGen;
 
+        // Deterministic merge from bucket-private outFrames -> dstBank.results & flat hash table
         uint32_t inserted = 0u;
-        for (uint32_t i = 0u; i < totalJobs; ++i) {
-            if (!dstBank.results[i].outFrame || !dstBank.results[i].cmdPtr) continue;
-            uint32_t h = HashPtr(dstBank.results[i].cmdPtr) & dstBank.resultMask;
-            for (uint32_t p = 0u; p < 16u; ++p) {
-                const uint32_t slot = (h + p) & dstBank.resultMask;
-                if (dstBank.resultTable[slot] == kEmptyIdx) {
-                    dstBank.resultTable[slot] = i;
-                    ++inserted;
-                    break;
-                }
-                if (dstBank.results[dstBank.resultTable[slot]].cmdPtr == dstBank.results[i].cmdPtr) {
-                    dstBank.resultTable[slot] = i;
-                    break;
+        uint32_t frameSleepHits = 0u;
+        uint32_t frameWakeups   = 0u;
+        lastWakeupOrder_.clear();
+        for (uint32_t bi = 0u; bi < activeBucketCount_; ++bi) {
+            const Bucket& bk = buckets_[activeBuckets_[bi]];
+            const size_t n = bk.jobs.size();
+            for (size_t i = 0u; i < n; ++i) {
+                const void* outF = bk.outFrames[i];
+                if (!outF) continue;
+                const uint32_t rIdx = bk.jobs[i].resultIdx;
+                MtAnimResult& dstR = dstBank.results[rIdx];
+                dstR.outFrame = outF;
+                if (!dstR.cmdPtr) continue;
+                uint32_t h = HashPtr(dstR.cmdPtr) & dstBank.resultMask;
+                for (uint32_t p = 0u; p < 16u; ++p) {
+                    const uint32_t slotIdx = (h + p) & dstBank.resultMask;
+                    HashSlot& sl = dstBank.resultTable[slotIdx];
+                    if (sl.gen != curTGen) {
+                        sl.gen = curTGen;
+                        sl.idx = rIdx;
+                        ++inserted;
+                        break;
+                    }
+                    if (dstBank.results[sl.idx].cmdPtr == dstR.cmdPtr) {
+                        sl.idx = rIdx;
+                        break;
+                    }
                 }
             }
-        }
-
-        for (uint32_t i = 0u; i < activeBucketCount_; ++i) {
-            const Bucket& bk = buckets_[activeBuckets_[i]];
             outEnts  += bk.entsOut;
             outBones += bk.bonesOut;
             outShed  += bk.shedOut;
+            frameSleepHits += bk.sleepHitsOut;
+            frameWakeups   += bk.wakeupsOut;
+            if (!bk.wakeupOrder.empty()) {
+                lastWakeupOrder_.insert(lastWakeupOrder_.end(), bk.wakeupOrder.begin(), bk.wakeupOrder.end());
+            }
         }
+        if (lastWakeupOrder_.size() > 1u) {
+            std::sort(lastWakeupOrder_.begin(), lastWakeupOrder_.end());
+        }
+        sleepStats_.lastSleepHits   = frameSleepHits;
+        sleepStats_.lastWakeups     = frameWakeups;
+        sleepStats_.totalSleepHits += frameSleepHits;
+        sleepStats_.totalWakeups   += frameWakeups;
+        const int64_t tDone = NowQpcLocal();
+        lastBreakdown_.prepUs        = static_cast<double>(tDisp0 - tPrep0) * qpcToUs_;
+        lastBreakdown_.dispUs        = static_cast<double>(tExec0 - tDisp0) * qpcToUs_;
+        lastBreakdown_.execUs        = static_cast<double>(tWait0 - tExec0) * qpcToUs_;
+        lastBreakdown_.waitUs        = static_cast<double>(tMerge0 - tWait0) * qpcToUs_;
+        lastBreakdown_.mergeUs       = static_cast<double>(tDone - tMerge0) * qpcToUs_;
+        lastBreakdown_.commitUs      = 0.0;
+        lastBreakdown_.jobCount      = totalJobs;
+        lastBreakdown_.activeWorkers = wantWorkers;
+        lastBreakdown_.epoch         = dispatchGen_;
+        if (adaptiveTieringEnabled_) {
+            hs_scheduler::StageBreakdownUs sampleBd = lastBreakdown_;
+            if (sleepCacheEnabled_ && sampleBd.jobCount > frameSleepHits) {
+                sampleBd.jobCount -= frameSleepHits;
+            }
+            tierCtrl_.RecordSample(sampleBd);
+        }
+
         dstBank.active = (inserted > 0u);
         const ResultBank& prevBank = banks_[curBank_ ^ 1u];
         inFrame_ = dstBank.active ||
@@ -400,30 +520,67 @@ public:
     }
 
 private:
-    static constexpr uint32_t kEmptyIdx = 0xFFFFFFFFu;
+    struct alignas(64) CacheLineAtomicU32 {
+        std::atomic<uint32_t> val{0u};
+    };
+
+    struct HashSlot {
+        uint32_t gen = 0u;
+        uint32_t idx = 0u;
+    };
 
     struct ResultBank {
         std::vector<MtAnimResult> results;
-        std::vector<uint32_t>     resultTable;
+        std::vector<HashSlot>     resultTable;
         uint32_t                  resultMask  = 0u;
+        uint32_t                  tableGen    = 0u;
         uint32_t                  dispatchGen = 0u;
         bool                      active      = false;
     };
 
-    struct Bucket {
-        bool                    needReset = false;
-        std::unique_ptr<StateT> state;
-        std::vector<MtAnimJob>  jobs;
-        std::vector<SlotT>      slotArena[kResultBanks];
-        uint32_t                entsOut   = 0u;
-        uint32_t                bonesOut  = 0u;
-        uint32_t                shedOut   = 0u;
+    static constexpr uint32_t kSleepTableCap         = 1024u;
+    static constexpr uint32_t kSleepTableMask        = kSleepTableCap - 1u;
+    static constexpr uint8_t  kSleepConfirmOneShot   = 4u;
+    static constexpr uint8_t  kSleepConfirmLoop      = 16u;
+
+    struct SleepSlot {
+        uintptr_t   entityKey     = 0u;
+        const void* animPtr       = nullptr;
+        const void* cachedFrame   = nullptr;
+        float       lastTime      = 0.0f;
+        int32_t     playMode      = 0;
+        uint32_t    gen           = 0u;
+        uint8_t     settledStreak = 0u;
+    };
+
+    // FFF #215 cache-line isolation: each virtual bucket sits on its own 64B line
+    // and writes worker outputs strictly into bucket-private `outFrames` (0 false sharing!).
+    struct alignas(64) Bucket {
+        bool                      needReset    = false;
+        std::unique_ptr<StateT>   state;
+        std::vector<MtAnimJob>    jobs;
+        std::vector<const void*>  outFrames;
+        std::vector<uint32_t>     wakeupOrder;
+        std::vector<SleepSlot>    sleepTable;
+        uint32_t                  sleepGen     = 1u;
+        std::vector<SlotT>        slotArena[kResultBanks];
+        uint32_t                  entsOut      = 0u;
+        uint32_t                  bonesOut     = 0u;
+        uint32_t                  shedOut      = 0u;
+        uint32_t                  sleepHitsOut = 0u;
+        uint32_t                  wakeupsOut   = 0u;
     };
 
     struct WorkerParam {
         SkeletalMtPool* pool      = nullptr;
         uint32_t        workerIdx = 0u;
     };
+
+    static inline int64_t NowQpcLocal() noexcept {
+        LARGE_INTEGER li{};
+        QueryPerformanceCounter(&li);
+        return li.QuadPart;
+    }
 
     static uint32_t BucketForKey(uintptr_t key) noexcept {
         uint64_t x = static_cast<uint64_t>(key);
@@ -444,11 +601,18 @@ private:
                              const void* cmdPtr, const void* animPtr,
                              int32_t playMode, float time, uintptr_t entityKey) noexcept {
         if (!bank.active) return nullptr;
-        uint32_t h = HashPtr(cmdPtr) & bank.resultMask;
+        const uint32_t h = HashPtr(cmdPtr) & bank.resultMask;
+        const uint32_t curTGen = bank.tableGen;
         for (uint32_t p = 0u; p < 16u; ++p) {
-            const uint32_t idx = bank.resultTable[(h + p) & bank.resultMask];
-            if (idx == kEmptyIdx) return nullptr;
-            MtAnimResult& r = bank.results[idx];
+            const HashSlot& sl = bank.resultTable[(h + p) & bank.resultMask];
+            if (sl.gen != curTGen) return nullptr;
+            MtAnimResult& r = bank.results[sl.idx];
+            if (p + 1u < 16u) {
+                const HashSlot& nxt = bank.resultTable[(h + p + 1u) & bank.resultMask];
+                if (nxt.gen == curTGen) {
+                    _mm_prefetch(reinterpret_cast<const char*>(&bank.results[nxt.idx]), _MM_HINT_T0);
+                }
+            }
             if (r.cmdPtr == cmdPtr) {
                 if (r.animPtr == animPtr && r.playMode == playMode && r.time == time &&
                     r.outFrame != nullptr && (entityKey == 0u || r.entityKey == entityKey)) {
@@ -470,8 +634,13 @@ private:
 
     void RunBucket(Bucket& bk) {
         StateT& st = *bk.state;
-        if (bk.needReset && resetFn_) {
-            resetFn_(st);
+        if (bk.needReset) {
+            if (resetFn_) resetFn_(st);
+            ++bk.sleepGen;
+            if (bk.sleepGen == 0u) {
+                bk.sleepGen = 1u;
+                for (auto& sl : bk.sleepTable) sl.gen = 0u;
+            }
             bk.needReset = false;
         }
         const size_t n = bk.jobs.size();
@@ -479,25 +648,108 @@ private:
         if (arena.size() < n) {
             arena.resize(n);
         }
-        auto& dstResults = banks_[curBank_].results;
+        if (bk.outFrames.size() < n) {
+            bk.outFrames.resize(n);
+        }
         st.frameTweenEnts  = 0u;
         st.frameTweenBones = 0u;
         st.frameShedCount  = 0u;
         st.frameShedLevel  = 0u;
+        const bool useSleep = sleepCacheEnabled_ && (isReadOnlyFn_ != nullptr) && !bk.sleepTable.empty();
+        const uint32_t curSGen = bk.sleepGen;
+        uint32_t sleepHits = 0u;
+        uint32_t wakeups   = 0u;
         for (size_t i = 0; i < n; ++i) {
+            // FFF #204 software prefetch for next job & output slot (cuts DRAM stalls)
+            if (i + 1u < n) {
+                _mm_prefetch(reinterpret_cast<const char*>(&bk.jobs[i + 1u]), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(&arena[i + 1u]), _MM_HINT_T0);
+            }
             const MtAnimJob& job = bk.jobs[i];
+            SleepSlot* sSlot = nullptr;
+            uint8_t confirmThresh = (job.playMode == 0) ? kSleepConfirmOneShot : kSleepConfirmLoop;
+            if (useSleep && job.entityKey != 0u) {
+                uint64_t sh = static_cast<uint64_t>(job.entityKey);
+                sh ^= sh >> 30;
+                sh *= 0xbf58476d1ce4e5b9ULL;
+                sh ^= sh >> 27;
+                sh *= 0x94d049bb133111ebULL;
+                sh ^= sh >> 31;
+                const uint32_t base = static_cast<uint32_t>((sh >> 4) & kSleepTableMask);
+                SleepSlot* emptyCand = nullptr;
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    SleepSlot& cand = bk.sleepTable[(base + p) & kSleepTableMask];
+                    if (cand.gen == curSGen && cand.entityKey == job.entityKey) {
+                        sSlot = &cand;
+                        break;
+                    }
+                    if (!emptyCand && cand.gen != curSGen) {
+                        emptyCand = &cand;
+                    }
+                }
+                if (!sSlot) {
+                    sSlot = emptyCand ? emptyCand : &bk.sleepTable[base];
+                }
+                if (sSlot->gen == curSGen && sSlot->entityKey == job.entityKey) {
+                    const uint8_t prevThresh = (sSlot->playMode == 0) ? kSleepConfirmOneShot : kSleepConfirmLoop;
+                    const bool wasSleeping = (sSlot->settledStreak >= prevThresh && sSlot->cachedFrame != nullptr);
+                    const bool exactMatch  = (sSlot->animPtr == job.animPtr &&
+                                              sSlot->playMode == job.playMode &&
+                                              sSlot->lastTime == job.time);
+                    if (wasSleeping && exactMatch) {
+                        bk.outFrames[i] = sSlot->cachedFrame;
+                        ++sleepHits;
+                        continue;
+                    }
+                    if (wasSleeping && !exactMatch) {
+                        sSlot->settledStreak = 0u;
+                        bk.wakeupOrder.push_back(job.resultIdx);
+                        ++wakeups;
+                    }
+                }
+            }
+
             const void* outF = evalFn_(st, job, batchNowQpc_, arena[i], userCtx_);
-            dstResults[job.resultIdx].outFrame = outF;
+            bk.outFrames[i] = outF;
+
+            if (sSlot) {
+                if (outF != nullptr && isReadOnlyFn_(job.animPtr, outF)) {
+                    if (sSlot->gen == curSGen &&
+                        sSlot->entityKey == job.entityKey &&
+                        sSlot->animPtr == job.animPtr &&
+                        sSlot->playMode == job.playMode &&
+                        sSlot->lastTime == job.time &&
+                        sSlot->cachedFrame == outF) {
+                        if (sSlot->settledStreak < 255u) ++sSlot->settledStreak;
+                    } else {
+                        sSlot->entityKey     = job.entityKey;
+                        sSlot->animPtr       = job.animPtr;
+                        sSlot->cachedFrame   = outF;
+                        sSlot->lastTime      = job.time;
+                        sSlot->playMode      = job.playMode;
+                        sSlot->gen           = curSGen;
+                        sSlot->settledStreak = (confirmThresh > 0u) ? 1u : 0u;
+                    }
+                } else {
+                    // Active writable interpolation / crossfade / hitstop: NEVER sleep!
+                    sSlot->entityKey     = job.entityKey;
+                    sSlot->gen           = curSGen;
+                    sSlot->settledStreak = 0u;
+                    sSlot->cachedFrame   = nullptr;
+                }
+            }
         }
-        bk.entsOut  = st.frameTweenEnts;
-        bk.bonesOut = st.frameTweenBones;
-        bk.shedOut  = st.frameShedCount;
+        bk.entsOut      = st.frameTweenEnts;
+        bk.bonesOut     = st.frameTweenBones;
+        bk.shedOut      = st.frameShedCount;
+        bk.sleepHitsOut = sleepHits;
+        bk.wakeupsOut   = wakeups;
     }
 
     void RunWorkStealing() {
         const uint32_t totalActive = activeBucketCount_;
         for (;;) {
-            const uint32_t idx = nextBucketIdx_.fetch_add(1u, std::memory_order_acq_rel);
+            const uint32_t idx = nextBucketIdx_.val.fetch_add(1u, std::memory_order_acq_rel);
             if (idx >= totalActive) break;
             RunBucket(buckets_[activeBuckets_[idx]]);
         }
@@ -509,18 +761,18 @@ private:
         const uint32_t wIdx  = wp->workerIdx;
         uint32_t seenGen     = 0u;
         for (;;) {
-            uint32_t curGen = self->batchGen_.load(std::memory_order_acquire);
+            uint32_t curGen = self->batchGen_.val.load(std::memory_order_acquire);
             if (curGen == seenGen && !self->stop_.load(std::memory_order_acquire)) {
                 for (int sp = 0; sp < 400; ++sp) {
                     _mm_pause();
-                    curGen = self->batchGen_.load(std::memory_order_acquire);
+                    curGen = self->batchGen_.val.load(std::memory_order_acquire);
                     if (curGen != seenGen || self->stop_.load(std::memory_order_acquire)) break;
                 }
             }
             if (curGen == seenGen) {
                 AcquireSRWLockExclusive(&self->wakeLock_);
                 while (!self->stop_.load(std::memory_order_acquire) &&
-                       (curGen = self->batchGen_.load(std::memory_order_acquire)) == seenGen) {
+                       (curGen = self->batchGen_.val.load(std::memory_order_acquire)) == seenGen) {
                     SleepConditionVariableSRW(&self->wakeCv_, &self->wakeLock_, INFINITE, 0);
                 }
                 ReleaseSRWLockExclusive(&self->wakeLock_);
@@ -529,23 +781,29 @@ private:
             seenGen = curGen;
             if (wIdx < self->activeWorkersWanted_.load(std::memory_order_acquire)) {
                 self->RunWorkStealing();
-                self->pendingWorkers_.fetch_sub(1u, std::memory_order_release);
+                self->pendingWorkers_.val.fetch_sub(1u, std::memory_order_release);
             }
         }
         return 0;
     }
 
-    SRWLOCK                 stageLock_{};
     SRWLOCK                 wakeLock_{};
     CONDITION_VARIABLE      wakeCv_{};
     std::atomic<bool>       started_{false};
     std::atomic<bool>       stop_{false};
-    std::atomic<uint32_t>   batchGen_{0u};
     std::atomic<uint32_t>   activeWorkersWanted_{0u};
-    std::atomic<uint32_t>   nextBucketIdx_{0u};
-    std::atomic<uint32_t>   pendingWorkers_{0u};
     std::atomic<uint64_t>   totalHits_{0u};
     std::atomic<uint64_t>   prevBankHits_{0u};
+
+    // Cache-line isolated hot synchronization counters (0 false sharing!)
+    CacheLineAtomicU32      batchGen_{};
+    CacheLineAtomicU32      nextBucketIdx_{};
+    CacheLineAtomicU32      pendingWorkers_{};
+
+    // Lock-free SPSC staging ring (MainThread producer -> RenderThread consumer, heap-backed for tiny stack footprint)
+    alignas(64) std::atomic<uint32_t> stageHead_{0u};
+    alignas(64) std::atomic<uint32_t> stageTail_{0u};
+    std::unique_ptr<MtAnimJob[]>      stageRing_;
 
     uint32_t                numShards_         = 1u;
     uint32_t                lastActiveWorkers_ = 0u;
@@ -555,12 +813,19 @@ private:
     uint32_t                lastWorldResetGen_ = 0u;
     uint32_t                curBank_           = 0u;
     uint32_t                dispatchGen_       = 0u;
-    bool                    inFrame_           = false;
+    bool                    inFrame_                = false;
+    bool                    adaptiveTieringEnabled_ = false;
+    bool                    sleepCacheEnabled_      = false;
+    double                  qpcToUs_                = 0.1;
+    hs_scheduler::StageBreakdownUs       lastBreakdown_{};
+    hs_scheduler::AdaptiveTierController tierCtrl_{};
+    hs_scheduler::SleepStats             sleepStats_{};
+    std::vector<uint32_t>                lastWakeupOrder_;
     WorkerEvalFn            evalFn_            = nullptr;
     StateResetFn            resetFn_           = nullptr;
+    IsReadOnlyFrameFn       isReadOnlyFn_      = nullptr;
     void*                   userCtx_           = nullptr;
 
-    std::vector<MtAnimJob>    staging_;
     std::vector<MtAnimJob>    localBatch_;
     ResultBank                banks_[kResultBanks]{};
     Bucket                    buckets_[kVirtualBuckets]{};

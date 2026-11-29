@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -795,11 +796,12 @@ public:
     static constexpr uint32_t kMaxEntries   = 32768u;
 
     struct Slot {
-        uint32_t             bufId = 0;
-        uint32_t             prev  = kInvalidSlot;
-        uint32_t             next  = kInvalidSlot;
-        uint32_t             used  = 0;     // active byte length (0 = deleted/invalid, capacity retained)
-        bool                 inLru = false;
+        uint32_t             bufId     = 0;
+        uint32_t             prev      = kInvalidSlot;
+        uint32_t             next      = kInvalidSlot;
+        uint32_t             used      = 0;     // active byte length (0 = deleted/invalid, capacity retained)
+        uint32_t             uploadGen = 0;     // bumped on every upload/fetch/invalidate (M4 ABA guard)
+        bool                 inLru     = false;
         std::vector<uint8_t> bytes;
     };
 
@@ -818,6 +820,7 @@ public:
             if (s.bytes.size() < size) s.bytes.resize(size);
             std::memcpy(s.bytes.data(), data, size);
             s.used = static_cast<uint32_t>(size);
+            if (++s.uploadGen == 0u) ++s.uploadGen;
             totalBytes_ += size;
             TouchLru(idx);
             EvictIfNeeded(idx);
@@ -838,6 +841,7 @@ public:
         if (s.bytes.size() < size) s.bytes.resize(size);
         std::memcpy(s.bytes.data(), data, size);
         s.used = static_cast<uint32_t>(size);
+        if (++s.uploadGen == 0u) ++s.uploadGen;
         totalBytes_ += size;
         BindSlot(bufId, idx);
         TouchLru(idx);
@@ -859,6 +863,7 @@ public:
             totalBytes_ -= std::min(totalBytes_, static_cast<size_t>(s.used));
             s.used = 0u;
         }
+        if (++s.uploadGen == 0u) ++s.uploadGen;
         MoveToTail(idx);
     }
 
@@ -931,6 +936,7 @@ public:
         ops.glUnmapBuffer(target);
         if (curBoundBuf != bufId) ops.glBindBuffer(target, curBoundBuf);
         s.used = static_cast<uint32_t>(size);
+        if (++s.uploadGen == 0u) ++s.uploadGen;
         totalBytes_ += size;
         ++gpuFetches_;
         TouchLru(idx);
@@ -964,18 +970,26 @@ public:
     }
 
     const uint8_t* Find(uint32_t bufId, size_t& outSize) noexcept {
+        uint32_t dummyGen = 0u;
+        return FindWithGen(bufId, outSize, dummyGen);
+    }
+
+    const uint8_t* FindWithGen(uint32_t bufId, size_t& outSize, uint32_t& outUploadGen) noexcept {
         const uint32_t idx = LookupSlot(bufId);
         if (idx == kInvalidSlot) {
             outSize = 0;
+            outUploadGen = 0u;
             return nullptr;
         }
         const Slot& s = pool_[idx];
         if (s.used == 0u || s.bytes.size() < s.used) {
             outSize = 0;
+            outUploadGen = 0u;
             return nullptr;
         }
         TouchLru(idx);
         outSize = static_cast<size_t>(s.used);
+        outUploadGen = s.uploadGen;
         return s.bytes.data();
     }
 
@@ -1115,16 +1129,19 @@ private:
 // =============================================================================
 class SpriteBatcher {
 public:
-    static constexpr uint32_t kBindlessDirectCap        = 65536u;
-    static constexpr uint32_t kMaxBindlessResident      = 4096u;
-    static constexpr uint32_t kMaxFrameGpuModeSwitches  = 4u;
-    static constexpr uint32_t kGpuPingPongCooldownFrames = 120u;
+    static constexpr uint32_t kBindlessDirectCap            = 65536u;
+    static constexpr uint32_t kMaxBindlessResident          = 4096u;
+    static constexpr uint32_t kMaxFrameGpuModeSwitches      = 4u;
+    static constexpr uint32_t kMaxTransientStreamSwitches   = 64u;
+    static constexpr uint32_t kGpuPingPongCooldownFrames    = 120u;
 
     struct BindlessSlot {
-        uint64_t handle     = 0ULL;
-        bool     resident   = false;
-        bool     denied     = false;
-        uint8_t  denyReason = 0u; // 1=mutatedResident, 2=nullAlloc, 3=handleZero
+        uint64_t handle          = 0ULL;
+        uint32_t lastUploadFrame = 0u;
+        bool     uploaded        = false;
+        bool     resident        = false;
+        bool     denied          = false;
+        uint8_t  denyReason      = 0u; // 1=mutatedResident, 2=nullAlloc, 3=handleZero
     };
 
     struct DeniedTexSample {
@@ -1176,6 +1193,10 @@ public:
         }
     }
 
+    void SetRequireUploadedForBindless(bool req) noexcept {
+        requireUploadedForBindless_ = req;
+    }
+
     void SetElasticRingBudget(uint32_t maxVertsPerFrame,
                               uint32_t maxIndicesPerFrame,
                               uint32_t maxInstsPerFrame) noexcept {
@@ -1220,6 +1241,8 @@ public:
         const BindlessSlot* sl = PeekBindlessSlot(texId);
         return sl != nullptr && (sl->handle != 0ULL || sl->resident);
     }
+    uint64_t IboSpanCacheHits() const noexcept   { return iboSpanHits_; }
+    uint64_t IboSpanCacheMisses() const noexcept { return iboSpanMisses_; }
 
     void OnTexImageMutated(uint32_t texId, bool denyIfNew = false) noexcept {
         if (texId == 0u) return;
@@ -1233,7 +1256,15 @@ public:
             BindlessSlot& s = TouchBindlessSlot(texId);
             s.denied = true;
             if (s.denyReason == 0u) s.denyReason = 2u;
+            s.uploaded = false;
+            s.lastUploadFrame = 0u;
             mruBindlessValid_ = false;
+        } else {
+            BindlessSlot& s = TouchBindlessSlot(texId);
+            if (!s.denied) {
+                s.uploaded = true;
+                s.lastUploadFrame = bindlessFrameSeq_;
+            }
         }
     }
 
@@ -1469,6 +1500,8 @@ public:
     void OnEndFrame() noexcept {
         EndStickyBatchSession();
         boundSsboId_ = 0u;
+        ++bindlessFrameSeq_;
+        if (bindlessFrameSeq_ == 0u) bindlessFrameSeq_ = 1u;
         const uint32_t frameV = std::max(gpuVertCursor_, azdoVertCursor_);
         if (frameV > diag_.peakFrameVerts) diag_.peakFrameVerts = frameV;
         if (azdoIdxCursor_ > diag_.peakFrameIndices) diag_.peakFrameIndices = azdoIdxCursor_;
@@ -1502,8 +1535,10 @@ public:
         } else if (!frameGpuLatchedOff_) {
             consecLatchFrames_ = 0u;
         }
-        frameModeSwitches_       = 0u;
-        frameGpuLatchedOff_      = false;
+        frameModeSwitches_           = 0u;
+        frameTransientSwitches_      = 0u;
+        lastBindlessMissTransient_   = false;
+        frameGpuLatchedOff_          = false;
         frameGpuRingFull_        = false;
         frameHadGpuRingOverflow_ = false;
         if (persistentRingActive_ && azdoFrameTouched_) {
@@ -1512,24 +1547,19 @@ public:
                     ops_.glDeleteSync(azdoFrameFences_[azdoFrameIdx_]);
                 }
                 azdoFrameFences_[azdoFrameIdx_] = ops_.glFenceSync(kGlSyncGpuCommandsComplete, 0u);
+                azdoFenceFailed_ |= (azdoFrameFences_[azdoFrameIdx_] == nullptr);
             }
             azdoFrameIdx_     = (azdoFrameIdx_ + 1u) % kAzdoFramesInFlight;
             azdoVertCursor_   = 0u;
             azdoIdxCursor_    = 0u;
             gpuVertCursor_    = 0u;
             gpuInstCursor_    = 0u;
-            azdoFrameWaited_  = (azdoFrameFences_[azdoFrameIdx_] == nullptr);
             azdoFrameTouched_ = false;
         }
-        if (gpuRingResizePending_ && !HasPending() && ops_.glBindBuffer) {
-            if (ops_.glClientWaitSync && ops_.glDeleteSync) {
-                for (uint32_t i = 0; i < kAzdoFramesInFlight; ++i) {
-                    if (azdoFrameFences_[i]) {
-                        ops_.glClientWaitSync(azdoFrameFences_[i], kGlSyncFlushCommandsBit, 50000000ULL);
-                        ops_.glDeleteSync(azdoFrameFences_[i]);
-                        azdoFrameFences_[i] = nullptr;
-                    }
-                }
+        azdoFramePolled_ = false;
+        if (gpuRingResizePending_ && !azdoFenceFailed_ && !HasPending() && ops_.glBindBuffer) {
+            for (void*& fence : azdoFrameFences_) {
+                if (!RetireReadyAzdoFence(fence)) return;
             }
             ReleaseGpuBuffersOnly(true);
             ops_.glBindBuffer(kGlArrayBuffer, boundArrayBuf_);
@@ -1643,7 +1673,8 @@ public:
         azdoIdxCursor_        = 0u;
         gpuVertCursor_        = 0u;
         gpuInstCursor_        = 0u;
-        azdoFrameWaited_      = true;
+        azdoFramePolled_      = false;
+        azdoFenceFailed_      = false;
         azdoFrameTouched_     = false;
         persistentRingActive_ = false;
         gpuDrivenRingActive_  = false;
@@ -1675,8 +1706,10 @@ public:
         azdoFailed_          = false;
         gpuDrivenRingFailed_ = false;
         gpuRingResizePending_ = false;
-        frameModeSwitches_       = 0u;
-        frameGpuLatchedOff_      = false;
+        frameModeSwitches_           = 0u;
+        frameTransientSwitches_      = 0u;
+        lastBindlessMissTransient_   = false;
+        frameGpuLatchedOff_          = false;
         frameGpuRingFull_        = false;
         frameHadGpuRingOverflow_ = false;
         consecLatchFrames_       = 0u;
@@ -1727,6 +1760,7 @@ public:
         for (auto& a : attribs_) a = {};
         for (auto& t : boundTex2D_) t = 0;
         shadowCache_.Clear();
+        if (iboSpanCache_) { for (uint32_t i = 0u; i < kIboSpanCacheCap; ++i) iboSpanCache_[i].bufId = 0u; }
     }
 
     bool HasLazyGpuReadback() const noexcept {
@@ -2142,7 +2176,7 @@ public:
         if (HasPending() && curBatchGpuMode_) {
             FlushFromTryBatch(FlushReason::Other);
             if (!frameGpuRingFull_) {
-                NoteGpuModeSwitch();
+                NoteGpuModeSwitch(lastBindlessMissTransient_);
             }
         }
         CommitDeferredPerEntityUniforms();
@@ -2286,7 +2320,8 @@ public:
         if (rawCount > kMaxSingleDrawIndices) return false;
 
         const int64_t riT0 = ProfNow();
-        const uint16_t* idxSrc = ResolveIndexPtr(indicesPtr, static_cast<size_t>(rawCount) * sizeof(uint16_t));
+        uint32_t iboGen = 0u;
+        const uint16_t* idxSrc = ResolveIndexPtr(indicesPtr, static_cast<size_t>(rawCount) * sizeof(uint16_t), &iboGen);
         if (riT0 != 0) {
             const int64_t riT1 = ops_.nowQpc();
             if (riT1 > riT0) frameProf_.tryResolveQpc += (riT1 - riT0);
@@ -2295,45 +2330,94 @@ public:
 
         uint32_t minIdx = 0xFFFFFFFFu, maxIdx = 0u;
         uint32_t outIdxCount = rawCount;
-        if (!isStrip) {
-            uint32_t k = 0u;
-            if (rawCount >= 8u) {
-                const __m128i kBias = _mm_set1_epi16(static_cast<short>(0x8000u));
-                __m128i vMin = _mm_set1_epi16(0x7FFF);
-                __m128i vMax = _mm_set1_epi16(static_cast<short>(0x8000u));
-                for (; k + 7u < rawCount; k += 8u) {
-                    const __m128i v = _mm_xor_si128(
-                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(idxSrc + k)), kBias);
-                    vMin = _mm_min_epi16(vMin, v);
-                    vMax = _mm_max_epi16(vMax, v);
+        // M4: O(1) Epoch-Guarded Static Index-Span Cache (skips SIMD/strip scan on static IBOs!)
+        const bool canUseSpanCache = (boundElemBuf_ != 0u && iboGen != 0u);
+        const uint32_t spanByteOff = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(indicesPtr));
+        IboSpanEntry* spanSlot = nullptr;
+        bool spanHit = false;
+        if (canUseSpanCache) {
+            if (!iboSpanCache_) {
+                iboSpanCache_ = std::make_unique<IboSpanEntry[]>(kIboSpanCacheCap);
+            }
+            const uint32_t sh = ((boundElemBuf_ * 2654435761u) ^ (spanByteOff >> 1) ^ (rawCount << 5) ^ mode) & (kIboSpanCacheCap - 2u);
+            IboSpanEntry& w0 = iboSpanCache_[sh];
+            IboSpanEntry& w1 = iboSpanCache_[sh + 1u];
+            if (w0.bufId == boundElemBuf_ && w0.uploadGen == iboGen &&
+                w0.byteOffset == spanByteOff && w0.rawCount == rawCount && w0.mode == mode) {
+                minIdx = w0.minIdx; maxIdx = w0.maxIdx; outIdxCount = w0.outIdxCount;
+                spanHit = true;
+                ++iboSpanHits_;
+            } else if (w1.bufId == boundElemBuf_ && w1.uploadGen == iboGen &&
+                       w1.byteOffset == spanByteOff && w1.rawCount == rawCount && w1.mode == mode) {
+                minIdx = w1.minIdx; maxIdx = w1.maxIdx; outIdxCount = w1.outIdxCount;
+                spanHit = true;
+                ++iboSpanHits_;
+            } else {
+                if (w0.bufId == 0u || (w0.bufId == boundElemBuf_ && w0.uploadGen != iboGen)) {
+                    spanSlot = &w0;
+                } else if (w1.bufId == 0u || (w1.bufId == boundElemBuf_ && w1.uploadGen != iboGen)) {
+                    spanSlot = &w1;
+                } else {
+                    w1 = w0;
+                    spanSlot = &w0;
                 }
-                vMin = _mm_min_epi16(vMin, _mm_srli_si128(vMin, 8));
-                vMin = _mm_min_epi16(vMin, _mm_srli_si128(vMin, 4));
-                vMin = _mm_min_epi16(vMin, _mm_srli_si128(vMin, 2));
-                vMax = _mm_max_epi16(vMax, _mm_srli_si128(vMax, 8));
-                vMax = _mm_max_epi16(vMax, _mm_srli_si128(vMax, 4));
-                vMax = _mm_max_epi16(vMax, _mm_srli_si128(vMax, 2));
-                minIdx = static_cast<uint32_t>(static_cast<uint16_t>(_mm_cvtsi128_si32(vMin) ^ 0x8000));
-                maxIdx = static_cast<uint32_t>(static_cast<uint16_t>(_mm_cvtsi128_si32(vMax) ^ 0x8000));
+                ++iboSpanMisses_;
             }
-            for (; k < rawCount; ++k) {
-                const uint32_t ix = idxSrc[k];
-                if (ix < minIdx) minIdx = ix;
-                if (ix > maxIdx) maxIdx = ix;
+        }
+
+        if (!spanHit) {
+            if (!isStrip) {
+                uint32_t k = 0u;
+                if (rawCount >= 8u) {
+                    const __m128i kBias = _mm_set1_epi16(static_cast<short>(0x8000u));
+                    __m128i vMin = _mm_set1_epi16(0x7FFF);
+                    __m128i vMax = _mm_set1_epi16(static_cast<short>(0x8000u));
+                    for (; k + 7u < rawCount; k += 8u) {
+                        const __m128i v = _mm_xor_si128(
+                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(idxSrc + k)), kBias);
+                        vMin = _mm_min_epi16(vMin, v);
+                        vMax = _mm_max_epi16(vMax, v);
+                    }
+                    vMin = _mm_min_epi16(vMin, _mm_srli_si128(vMin, 8));
+                    vMin = _mm_min_epi16(vMin, _mm_srli_si128(vMin, 4));
+                    vMin = _mm_min_epi16(vMin, _mm_srli_si128(vMin, 2));
+                    vMax = _mm_max_epi16(vMax, _mm_srli_si128(vMax, 8));
+                    vMax = _mm_max_epi16(vMax, _mm_srli_si128(vMax, 4));
+                    vMax = _mm_max_epi16(vMax, _mm_srli_si128(vMax, 2));
+                    minIdx = static_cast<uint32_t>(static_cast<uint16_t>(_mm_cvtsi128_si32(vMin) ^ 0x8000));
+                    maxIdx = static_cast<uint32_t>(static_cast<uint16_t>(_mm_cvtsi128_si32(vMax) ^ 0x8000));
+                }
+                for (; k < rawCount; ++k) {
+                    const uint32_t ix = idxSrc[k];
+                    if (ix < minIdx) minIdx = ix;
+                    if (ix > maxIdx) maxIdx = ix;
+                }
+            } else {
+                outIdxCount = 0u;
+                for (uint32_t t = 0; t + 2u < rawCount; ++t) {
+                    const uint32_t a = idxSrc[t], b = idxSrc[t + 1u], c = idxSrc[t + 2u];
+                    if (a == b || b == c || a == c) continue; // skip degenerate stitch triangles!
+                    outIdxCount += 3u;
+                    if (a < minIdx) minIdx = a;
+                    if (b < minIdx) minIdx = b;
+                    if (c < minIdx) minIdx = c;
+                    if (a > maxIdx) maxIdx = a;
+                    if (b > maxIdx) maxIdx = b;
+                    if (c > maxIdx) maxIdx = c;
+                }
             }
-        } else {
-            outIdxCount = 0u;
-            for (uint32_t t = 0; t + 2u < rawCount; ++t) {
-                const uint32_t a = idxSrc[t], b = idxSrc[t + 1u], c = idxSrc[t + 2u];
-                if (a == b || b == c || a == c) continue; // skip degenerate stitch triangles!
-                outIdxCount += 3u;
-                if (a < minIdx) minIdx = a;
-                if (b < minIdx) minIdx = b;
-                if (c < minIdx) minIdx = c;
-                if (a > maxIdx) maxIdx = a;
-                if (b > maxIdx) maxIdx = b;
-                if (c > maxIdx) maxIdx = c;
+            if (spanSlot) {
+                spanSlot->bufId       = boundElemBuf_;
+                spanSlot->uploadGen   = iboGen;
+                spanSlot->byteOffset  = spanByteOff;
+                spanSlot->rawCount    = rawCount;
+                spanSlot->mode        = mode;
+                spanSlot->minIdx      = minIdx;
+                spanSlot->maxIdx      = maxIdx;
+                spanSlot->outIdxCount = outIdxCount;
             }
+        }
+        if (isStrip) {
             if (outIdxCount == 0u) {
                 ++stats_.drawsIn;
                 ++stats_.drawsBatched;
@@ -2369,7 +2453,7 @@ public:
         if (HasPending() && curBatchGpuMode_) {
             FlushFromTryBatch(FlushReason::Other);
             if (!frameGpuRingFull_) {
-                NoteGpuModeSwitch();
+                NoteGpuModeSwitch(lastBindlessMissTransient_);
             }
         }
         CommitDeferredPerEntityUniforms();
@@ -2664,7 +2748,7 @@ public:
                 EndStickyBatchSession();
                 return;
             }
-            WaitForAzdoFrameIfNeeded();
+            // GPU-driven vertices are admitted and written before Flush.
             if ((gpuVertCursor_ + flushVerts) > activeGpuFrameMaxVerts_ ||
                 (azdoIdxCursor_ + flushIndices) > activeAzdoFrameMaxIndices_ ||
                 (gpuInstCursor_ + flushInsts) > activeGpuFrameMaxInsts_) {
@@ -2808,8 +2892,7 @@ public:
         size_t    vBaseVert = 0u;
         bool usedPersistent = false;
 
-        if (persistentRingActive_ && azdoVboMapped_ && azdoIboMapped_) {
-            WaitForAzdoFrameIfNeeded();
+        if (persistentRingActive_ && azdoVboMapped_ && azdoIboMapped_ && TryAcquireAzdoFrame()) {
             if ((azdoVertCursor_ + flushVerts) <= activeAzdoFrameMaxVerts_ &&
                 (azdoIdxCursor_ + flushIndices) <= activeAzdoFrameMaxIndices_) {
                 vBaseVert = static_cast<size_t>(azdoFrameIdx_) * activeAzdoFrameMaxVerts_ + azdoVertCursor_;
@@ -2995,19 +3078,30 @@ public:
     }
 
 private:
-    void WaitForAzdoFrameIfNeeded() noexcept {
-        if (azdoFrameWaited_) return;
-        if (azdoFrameFences_[azdoFrameIdx_] && ops_.glClientWaitSync && ops_.glDeleteSync) {
-            const int64_t wT0 = ProfNow();
-            ops_.glClientWaitSync(azdoFrameFences_[azdoFrameIdx_], kGlSyncFlushCommandsBit, 50000000ULL);
-            ops_.glDeleteSync(azdoFrameFences_[azdoFrameIdx_]);
-            if (wT0 != 0) {
-                const int64_t wT1 = ops_.nowQpc();
-                if (wT1 > wT0) frameProf_.flushWaitQpc += (wT1 - wT0);
-            }
-            azdoFrameFences_[azdoFrameIdx_] = nullptr;
+    bool RetireReadyAzdoFence(void*& fence) noexcept {
+        if (!fence) return true;
+        if (!ops_.glClientWaitSync || !ops_.glDeleteSync) return false;
+        constexpr uint32_t kAlreadySignaled = 0x911Au;
+        constexpr uint32_t kConditionSatisfied = 0x911Cu;
+        const int64_t start = ProfNow();
+        const uint32_t status = ops_.glClientWaitSync(fence, 0u, 0ULL);
+        if (start != 0) {
+            const int64_t end = ops_.nowQpc();
+            if (end > start) frameProf_.flushWaitQpc += (end - start);
         }
-        azdoFrameWaited_ = true;
+        if (status != kAlreadySignaled && status != kConditionSatisfied) return false;
+        ops_.glDeleteSync(fence);
+        fence = nullptr;
+        return true;
+    }
+
+    bool TryAcquireAzdoFrame() noexcept {
+        if (gpuRingResizePending_ || azdoFenceFailed_) return false;
+        auto& fence = azdoFrameFences_[azdoFrameIdx_];
+        if (!fence) return true;
+        if (azdoFramePolled_) return false;
+        azdoFramePolled_ = true;
+        return RetireReadyAzdoFence(fence);
     }
 
     void EnsureCpuStagingReady() {
@@ -3321,7 +3415,8 @@ private:
                 azdoIdxCursor_        = 0u;
                 gpuVertCursor_        = 0u;
                 gpuInstCursor_        = 0u;
-                azdoFrameWaited_      = true;
+                azdoFramePolled_      = false;
+                azdoFenceFailed_      = false;
                 azdoFrameTouched_     = false;
                 persistentRingActive_ = true;
                 ringReady_            = true;
@@ -3373,21 +3468,28 @@ private:
         return base + offset;
     }
 
-    const uint16_t* ResolveIndexPtr(const void* indicesPtr, size_t requiredBytes) {
+    const uint16_t* ResolveIndexPtr(const void* indicesPtr, size_t requiredBytes, uint32_t* outUploadGen = nullptr) {
+        if (outUploadGen) *outUploadGen = 0u;
         const uintptr_t offset = reinterpret_cast<uintptr_t>(indicesPtr);
         if (boundElemBuf_ == 0u) {
             return (indicesPtr != nullptr) ? static_cast<const uint16_t*>(indicesPtr) : nullptr;
         }
         size_t bufSize = 0;
-        const uint8_t* base = shadowCache_.Find(boundElemBuf_, bufSize);
+        uint32_t gen = 0u;
+        const uint8_t* base = shadowCache_.FindWithGen(boundElemBuf_, bufSize, gen);
         if (!base && HasLazyGpuReadback()) {
             base = shadowCache_.FetchFromGpu(kGlElementArrayBuffer, boundElemBuf_, ops_, boundElemBuf_, bufSize);
+            if (base) {
+                size_t dummySz = 0;
+                shadowCache_.FindWithGen(boundElemBuf_, dummySz, gen);
+            }
         }
         if (!base || offset > bufSize || requiredBytes > (bufSize - offset)) {
             ++stats_.shadowMisses;
             return nullptr;
         }
         ++stats_.shadowHits;
+        if (outUploadGen) *outUploadGen = gen;
         return reinterpret_cast<const uint16_t*>(base + offset);
     }
 
@@ -3539,6 +3641,7 @@ private:
     }
 
     uint64_t GetOrMakeResident(uint32_t texId) noexcept {
+        lastBindlessMissTransient_ = false;
         if (texId == 0u || !ops_.glGetTextureHandleARB || !ops_.glMakeTextureHandleResidentARB) {
             return 0ULL;
         }
@@ -3552,6 +3655,13 @@ private:
             return 0ULL;
         }
         if (sl.resident && sl.handle != 0ULL) return sl.handle;
+        if (requireUploadedForBindless_ && (!sl.uploaded || sl.lastUploadFrame == bindlessFrameSeq_)) {
+            // ARB_bindless_texture permanently freezes a texture object on the very first
+            // glGetTextureHandleARB() call (even after MakeNonResident!). Never lock an
+            // un-uploaded or still-streaming AsyncTextureUpload texId; let it settle >=1 frame.
+            lastBindlessMissTransient_ = true;
+            return 0ULL;
+        }
         if (bindlessResidentCnt_ >= kMaxBindlessResident) return 0ULL;
         if (sl.handle == 0ULL) {
             sl.handle = ops_.glGetTextureHandleARB(texId);
@@ -3602,6 +3712,8 @@ private:
         } else {
             sl->denied = false;
             sl->denyReason = 0u;
+            sl->uploaded = false;
+            sl->lastUploadFrame = 0u;
         }
     }
 
@@ -3710,7 +3822,7 @@ private:
                                    uint8_t foliageClass,
                                    float foliageSwayBase,
                                    float foliageWakeBase) {
-        if (!CanUseGpuDrivenDraw()) return false;
+        if (!CanUseGpuDrivenDraw() || !TryAcquireAzdoFrame()) return false;
 
         // O(1) Coherent 1-Entry MRU + Single-Lookup Bindless Sampler Path:
         // skips hash/vector lookups completely on consecutive same-atlas sprites!
@@ -3791,12 +3903,16 @@ private:
         }
 
         if (HasPending() && !curBatchGpuMode_) {
-            if (frameModeSwitches_ >= kMaxFrameGpuModeSwitches) {
-                NoteGpuModeSwitch();
+            const bool isTransientResume = (frameModeSwitches_ == 0u && frameTransientSwitches_ > 0u);
+            if (!isTransientResume && frameModeSwitches_ >= kMaxFrameGpuModeSwitches) {
+                NoteGpuModeSwitch(false);
+                return false;
+            }
+            if (isTransientResume && frameTransientSwitches_ >= kMaxTransientStreamSwitches) {
                 return false;
             }
             FlushFromTryBatch(FlushReason::Other);
-            NoteGpuModeSwitch();
+            NoteGpuModeSwitch(isTransientResume);
             if (frameGpuLatchedOff_) {
                 return false;
             }
@@ -3814,8 +3930,6 @@ private:
             frameHadGpuRingOverflow_ = true;
             return false;
         }
-        WaitForAzdoFrameIfNeeded();
-
         const float* m = curMatrixW_;
         const bool needMeta = shadowPassActive_ || (foliageClass != 0u);
         float rux = 0.0f, ruy = 0.0f, ruz = 0.0f;
@@ -3865,7 +3979,11 @@ private:
             uint32_t k = 0u;
             if (stride == 16u) {
                 const float* __restrict sf = reinterpret_cast<const float*>(srcPtr);
+                _mm_prefetch(reinterpret_cast<const char*>(sf), _MM_HINT_T0);
                 for (; k + 3u < spanVerts; k += 4u) {
+                    if (k + 7u < spanVerts) {
+                        _mm_prefetch(reinterpret_cast<const char*>(sf + 16), _MM_HINT_T0);
+                    }
                     const __m128 v0 = _mm_loadu_ps(sf);
                     const __m128 v1 = _mm_loadu_ps(sf + 4);
                     const __m128 v2 = _mm_loadu_ps(sf + 8);
@@ -4027,9 +4145,13 @@ private:
         }
     }
 
-    void NoteGpuModeSwitch() noexcept {
-        ++frameModeSwitches_;
+    void NoteGpuModeSwitch(bool transientStreaming = false) noexcept {
         ++diag_.gpuModeSwitches;
+        if (transientStreaming) {
+            ++frameTransientSwitches_;
+            return;
+        }
+        ++frameModeSwitches_;
         if (frameModeSwitches_ >= kMaxFrameGpuModeSwitches && !frameGpuLatchedOff_) {
             frameGpuLatchedOff_ = true;
             ++diag_.gpuLatchFrames;
@@ -4048,14 +4170,31 @@ private:
         deniedSamples_[deniedSampleCount_++] = DeniedTexSample{ texId, reason };
     }
 
-    GlBatchOps        ops_{};
-    ShadowBufferCache shadowCache_;
+    static constexpr uint32_t kIboSpanCacheCap = 4096u;
+    struct IboSpanEntry {
+        uint32_t bufId       = 0u;
+        uint32_t uploadGen   = 0u;
+        uint32_t byteOffset  = 0u;
+        uint32_t rawCount    = 0u;
+        uint32_t mode        = 0u;
+        uint32_t minIdx      = 0u;
+        uint32_t maxIdx      = 0u;
+        uint32_t outIdxCount = 0u;
+    };
+
+    GlBatchOps                       ops_{};
+    ShadowBufferCache                shadowCache_;
+    std::unique_ptr<IboSpanEntry[]>  iboSpanCache_;
+    uint64_t                         iboSpanHits_   = 0u;
+    uint64_t                         iboSpanMisses_ = 0u;
 
     static constexpr uint32_t kMaxDeniedSamples = 8u;
-    bool           profEnabled_              = false;
+    bool           profEnabled_               = false;
     FrameProfile   frameProf_{};
     DiagCounters   diag_{};
-    uint32_t       frameModeSwitches_        = 0u;
+    uint32_t       frameModeSwitches_         = 0u;
+    uint32_t       frameTransientSwitches_    = 0u;
+    bool           lastBindlessMissTransient_ = false;
     bool           frameGpuLatchedOff_       = false;
     bool           frameGpuRingFull_         = false;
     bool           frameHadGpuRingOverflow_  = false;
@@ -4106,7 +4245,8 @@ private:
     uint32_t       azdoIdxCursor_            = 0;
     uint32_t       gpuVertCursor_            = 0;
     uint32_t       gpuInstCursor_            = 0;
-    bool           azdoFrameWaited_          = true;
+    bool           azdoFramePolled_          = false;
+    bool           azdoFenceFailed_          = false;
     bool           azdoFrameTouched_         = false;
     uintptr_t      lastFlushIndexByteOffset_ = 0u;
     uintptr_t      lastFlushVertByteOffset_  = 0u;
@@ -4142,7 +4282,9 @@ private:
     uint64_t                       gpuDrivenDraws_  = 0ULL;
     std::vector<BindlessSlot>      bindlessDirect_;
     std::unordered_map<uint32_t, BindlessSlot> bindlessOverflow_;
-    uint32_t                       bindlessResidentCnt_ = 0u;
+    uint32_t                       bindlessResidentCnt_        = 0u;
+    uint32_t                       bindlessFrameSeq_           = 1u;
+    bool                           requireUploadedForBindless_ = false;
     uint32_t                       mruBindlessTex_[3]    = {};
     uint64_t                       mruBindlessHandle_[3] = {};
     bool                           mruBindlessValid_     = false;

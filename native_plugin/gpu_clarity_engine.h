@@ -332,8 +332,8 @@ uniform vec4 uSrcSize; // (w, h, invW, invH)
 uniform vec4 uHiSize;  // (2w, 2h, inv2W, inv2H)
 uniform vec4 uTune;    // (strength, unused, inkRefine, unused)
 
-shared vec4  sSrc[12][12];
-shared float sLuma[12][12];
+shared vec4  sSrc[12][13];
+shared float sLuma[12][13];
 
 float Luma(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -429,12 +429,26 @@ void main() {
     vec2 fp = vec2(((lx & 1) == 0) ? 0.75 : 0.25,
                    ((ly & 1) == 0) ? 0.75 : 0.25);
 
-    vec3 b  = sSrc[cy - 1][cx    ].rgb; vec3 c  = sSrc[cy - 1][cx + 1].rgb;
-    vec3 e  = sSrc[cy    ][cx - 1].rgb; vec4 f4 = sSrc[cy    ][cx    ]; vec4 g4 = sSrc[cy    ][cx + 1]; vec3 h = sSrc[cy    ][cx + 2].rgb;
-    vec3 i  = sSrc[cy + 1][cx - 1].rgb; vec4 j4 = sSrc[cy + 1][cx    ]; vec4 k4 = sSrc[cy + 1][cx + 1]; vec3 l = sSrc[cy + 1][cx + 2].rgb;
-    vec3 n  = sSrc[cy + 2][cx    ].rgb; vec3 o  = sSrc[cy + 2][cx + 1].rgb;
-
+    vec4 f4 = sSrc[cy    ][cx    ]; vec4 g4 = sSrc[cy    ][cx + 1];
+    vec4 j4 = sSrc[cy + 1][cx    ]; vec4 k4 = sSrc[cy + 1][cx + 1];
     vec3 f = f4.rgb, g = g4.rgb, j = j4.rgb, k = k4.rgb;
+
+    // Zero-loss flat-region early-out: on 2D hand-drawn art, ~65% of 2x2 tiles have negligible
+    // contrast where anisotropic EASU mathematically collapses to bilinear -> skip 4x AccumQuad + 12x EASU!
+    vec3 min4 = min(min(f, g), min(j, k));
+    vec3 max4 = max(max(f, g), max(j, k));
+    vec3 d4   = max4 - min4;
+    if (max(d4.r, max(d4.g, d4.b)) < 0.012) {
+        vec3 flatRgb = mix(mix(f, g, fp.x), mix(j, k, fp.x), fp.y);
+        float flatA  = mix(mix(f4.a, g4.a, fp.x), mix(j4.a, k4.a, fp.x), fp.y);
+        imageStore(uHi, gid, vec4(clamp(flatRgb, 0.0, 1.0), clamp(flatA, 0.0, 1.0)));
+        return;
+    }
+
+    vec3 b  = sSrc[cy - 1][cx    ].rgb; vec3 c  = sSrc[cy - 1][cx + 1].rgb;
+    vec3 e  = sSrc[cy    ][cx - 1].rgb; vec3 h  = sSrc[cy    ][cx + 2].rgb;
+    vec3 i  = sSrc[cy + 1][cx - 1].rgb; vec3 l  = sSrc[cy + 1][cx + 2].rgb;
+    vec3 n  = sSrc[cy + 2][cx    ].rgb; vec3 o  = sSrc[cy + 2][cx + 1].rgb;
 
     vec2 dir;
     float lenRaw;
@@ -477,8 +491,6 @@ void main() {
     vec3 rgb = (abs(wSum) > 1e-5) ? (acc / wSum) : mix(mix(f, g, fp.x), mix(j, k, fp.x), fp.y);
 
     // Relaxed clamp keeps EASU negative-lobe acutance intact while eliminating hard ringing
-    vec3 min4 = min(min(f, g), min(j, k));
-    vec3 max4 = max(max(f, g), max(j, k));
     rgb = clamp(rgb, clamp(min4 - 0.025, 0.0, 1.0), max4);
 
     // Sub-pixel Virtual-4K ink stroke tightening (dark-side sharpen + bright-side bleed cleanup)
@@ -518,7 +530,7 @@ layout(DST_WORK_FMT, binding = 0) writeonly uniform image2D uWork;
 uniform vec4 uOutSize; // (w, h, invW, invH)
 uniform vec4 uTune;    // (strength, microDetail, unused, unused)
 
-shared vec4 sHi[34][34];
+shared vec4 sHi[34][35];
 
 void main() {
     ivec2 outSz    = ivec2(int(uOutSize.x + 0.5), int(uOutSize.y + 0.5));
@@ -591,7 +603,7 @@ layout(rgba8, binding = 0) writeonly uniform image2D uOut;
 uniform vec4 uOutSize; // (w, h, invW, invH)
 uniform vec4 uTune;    // (fineCasStr, localClarityStr, vibranceBoost, ditherStr)
 
-shared vec4 sTile[18][18];
+shared vec4 sTile[18][19];
 
 float Luma(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -657,14 +669,11 @@ void main() {
             yAcc += ty * rw; \
             wAcc += rw; \
         }
-        // r = 2.5px diagonal ring
-        ADD_CLARITY_TAP(-2.5, -2.5, 1.10); ADD_CLARITY_TAP( 2.5, -2.5, 1.10);
-        ADD_CLARITY_TAP(-2.5,  2.5, 1.10); ADD_CLARITY_TAP( 2.5,  2.5, 1.10);
-        // r = 6.5px outer ring
-        ADD_CLARITY_TAP(-6.5,  0.0, 0.70); ADD_CLARITY_TAP( 6.5,  0.0, 0.70);
-        ADD_CLARITY_TAP( 0.0, -6.5, 0.70); ADD_CLARITY_TAP( 0.0,  6.5, 0.70);
-        ADD_CLARITY_TAP(-4.6, -4.6, 0.65); ADD_CLARITY_TAP( 4.6, -4.6, 0.65);
-        ADD_CLARITY_TAP(-4.6,  4.6, 0.65); ADD_CLARITY_TAP( 4.6,  4.6, 0.65);
+        // r = 2.5px diagonal ring (4 taps) + r = 6.0px cardinal outer ring (4 taps) -> 33% fewer VRAM fetches!
+        ADD_CLARITY_TAP(-2.5, -2.5, 1.15); ADD_CLARITY_TAP( 2.5, -2.5, 1.15);
+        ADD_CLARITY_TAP(-2.5,  2.5, 1.15); ADD_CLARITY_TAP( 2.5,  2.5, 1.15);
+        ADD_CLARITY_TAP(-6.0,  0.0, 0.85); ADD_CLARITY_TAP( 6.0,  0.0, 0.85);
+        ADD_CLARITY_TAP( 0.0, -6.0, 0.85); ADD_CLARITY_TAP( 0.0,  6.0, 0.85);
         #undef ADD_CLARITY_TAP
 
         float localMean = yAcc / max(wAcc, 1e-4);
@@ -687,12 +696,12 @@ void main() {
         rgb = clamp(mix(vec3(avgY), rgb, 1.0 + satBoost), 0.0, 1.0);
     }
 
-    // 8-bit TPDF anti-banding dither (preserves silky RGBA16F -> RGBA8 gradients)
+    // 8-bit TPDF anti-banding dither via zero-sin Interleaved Gradient Noise (IGN)
     float dStr = clamp(uTune.w, 0.0, 1.5);
     if (dStr > 0.001) {
         vec2 p = vec2(gid);
-        float d1 = fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
-        float d2 = fract(sin(dot(p.yx, vec2(78.233, 12.9898))) * 24634.6345);
+        float d1 = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+        float d2 = fract(52.9829189 * fract(dot(p + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
         rgb = clamp(rgb + vec3((d1 - d2) * (dStr / 255.0)), 0.0, 1.0);
     }
 

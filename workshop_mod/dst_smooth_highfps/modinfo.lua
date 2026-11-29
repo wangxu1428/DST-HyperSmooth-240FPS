@@ -10,6 +10,11 @@ name = L("HyperShade · 饥荒超帧与视觉引擎（原 HyperSmooth）", "DST 
 description = L([[
 纯客户端 240 帧骨骼/位移/影子/粒子/动态光源/镜头全场景补帧、Native OpenGL 硬件加速（完整兼容 Steam 社区界面）、世界空间独立 ShadowMask FBO 流体阴影与 360° 多光源篝火/提灯动态投影 + 沿岸实景平面水面倒影 + 真·白名单植被风动与穿行拨草、原生崩溃侦探与双屏防甩出鼠标锁、全参数实时画质光影工坊、视觉风格闭环（任意截图吸色拟合自有管线参数 → HS1 分享码）与 HS_EXT_V1 标准 Shader 扩展管线（全自动识别官方中英文语言并支持局内热切换）。
 
+【v2.9.7-beta3 测试版热更新】
+1. 沙尘暴/暴风雪透明方块与沙漠刷新波浪修复：补全 `sand_over` / `moonstorm_over` 的 `blind_loop` 拦截，升级多帧跨屏回绕检测并覆盖 `UI` + `Overlay` 双通道，修复原版沙尘暴与永不妥协暴风雪飘过透明方块及进沙漠波浪。
+2. 窗口化流畅度与走路微卡顿修复：`dxgi_flip_present` 默认改为 `auto`（窗口/无边框自动启用独立翻转绕过 DWM 抖动），实体位移平滑新增有界阻尼微外推，解决高帧率下走路一顿一顿。
+3. 调度与滤镜优化：新增混合架构核心调度遥测、可逆月岛/风暴遮罩滤镜与静止实体短路优化，请同步更新 `bin64/dinput8.dll` 至 `v2.9.7-beta3`（测试版）。
+
 【v2.9.7-beta2 测试版热更新】
 1. 通用 GPU 驱动兼容与 ColourCube 自适配：新增 4 层兼容保护与启动 Canary 自检，修复部分显卡/滤镜下人物与建筑黑体、串色问题。
 2. 智能中文输入法防抢键（IME Shield）：局内自动屏蔽输入法防 WASD 失灵，打开聊天/控制台/木牌秒恢复，切屏粘键自动复位。
@@ -45,6 +50,11 @@ description = L([[
 ]], [[
 Pure client-side 240Hz full-scene interpolation, Native OpenGL (ES2 + Steam Overlay compatibility), World-Space ShadowMask FBO fluid shadows with 360-deg Top-3 campfire/lantern dynamic point shadows, coastal-only true planar water reflections, strict tag-whitelisted GPU foliage wind-sway & player parting wake, zero-heap Crash Detective + safe Dual-Monitor Cursor Lock, real-time Visual & Lighting Studio with 6 built-in curated presets, Visual Closed-Loop (any reference screenshot -> HyperShade owned capability whitelist -> transactional HS1 share code), and the HS_EXT_V1 Shader Extension Platform.
 
+[v2.9.7-beta3 Beta Hotfix]
+1. Storm Transparent Squares & Desert Refresh Wave Fix: added blind_loop guard and upgraded 16-frame wrap-around detection across both UI and Overlay channels, fixing drifting transparent squares in vanilla sandstorms / Uncompromising Mode blizzards and desert entry waves.
+2. Windowed Smoothness & Walking Stutter Fix: dxgi_flip_present now defaults to auto (DXGI Independent Flip bypasses DWM stutter in windowed/borderless mode), plus bounded damped micro-extrapolation in world-position smoothing to eliminate high-FPS walking hitches.
+3. Scheduler & Filter Polish: hybrid CPU scheduler telemetry, reversible lunacy/storm overlay filter, and stationary entity short-circuit; please update bin64/dinput8.dll to v2.9.7-beta3 (Beta).
+
 [v2.9.7-beta2 Beta Hotfix]
 1. Generic GPU Driver Compat & ColourCube Self-Adapter: 4-layer driver compatibility guard + startup Canary check fixing dark/corrupted sprites and colour filter glitches on sensitive drivers.
 2. Smart CJK IME Shield & Focus Self-Heal: suppresses IME during gameplay so WASD never locks up, restores immediately in chat/console/signs, and flushes stuck modifiers on Alt-Tab.
@@ -79,7 +89,7 @@ Pure client-side 240Hz full-scene interpolation, Native OpenGL (ES2 + Steam Over
    - 1-click "Presets" gallery panel (Vanilla Pure / Eye-Care HD / Cinematic Storybook / Crisp Daylight / Cozy Firelight / Misty Canopy — 100% original HyperShade looks, editable & 1-click Undo); Vanilla Pure strictly keeps stock 0.25x BloomSampler & Magiluminescence brightness with zero added visual effects.
 ]])
 author = "Hakimi Tech Lab"
-version = "2.9.7-beta2"
+version = "2.9.7-beta3"
 dnh_github = "wangxu1428/DST-HyperSmooth-240FPS"
 dnh_github_asset = "dinput8.dll"
 

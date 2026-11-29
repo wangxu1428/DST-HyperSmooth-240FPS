@@ -391,16 +391,16 @@ public:
             return false;
         }
 
-        // Smoothly slewed interpolation delay (1.15x tick + online jitter cushion + half-frame quant margin)
+        // Smoothly slewed interpolation delay (1.22x tick + online jitter cushion + half-frame quant margin)
         double jitPad = 0.0;
-        if (optDeJitter && tr.jitter > 0.0015) {
-            jitPad = std::min((tr.jitter - 0.0015) * 2.0, tr.period * 0.85);
+        if (optDeJitter && tr.jitter > 0.0008) {
+            jitPad = std::min((tr.jitter - 0.0008) * 2.2, tr.period * 0.90);
             if (outStats) {
                 outStats->deJittered = true;
                 outStats->jitterUs   = static_cast<uint32_t>(tr.jitter * 1000000.0);
             }
         }
-        const double targetDelay = std::clamp(tr.period * 1.15 + jitPad + dt * 0.5, std::max(0.006, dt * 1.15), 0.150);
+        const double targetDelay = std::clamp(tr.period * 1.22 + jitPad + dt * 0.5, std::max(0.006, dt * 1.15), 0.150);
         const double maxSlew     = dt * ((tr.warmupTicks < 6u) ? 0.35 : 0.08);
         tr.curDelay += std::clamp(targetDelay - tr.curDelay, -maxSlew, maxSlew);
 
@@ -425,16 +425,41 @@ public:
             tr.rendY = front.y;
             tr.rendZ = front.z;
         } else if (playT >= back.t) {
-            tr.rendX = back.x;
-            tr.rendY = back.y;
-            tr.rendZ = back.z;
             if ((nowSec - tr.lastArrSec) > tr.period * 1.8) {
+                tr.rendX = back.x;
+                tr.rendY = back.y;
+                tr.rendZ = back.z;
                 tr.settled = 1u;
                 outX = tr.rendX;
                 outY = tr.rendY;
                 outZ = tr.rendZ;
                 return false; // Exact resting coordinate reached -> zero drift!
             }
+            // Bounded damped micro-extrapolation across late snapshots (prevents 1-4 frame walking freezes
+            // while FPS remains high; smoothly asymptotes and never overshoots teleports or stops).
+            float exX = back.x, exY = back.y, exZ = back.z;
+            if (tr.count >= 2u) {
+                const SnapPoint& prev = tr.At(static_cast<uint8_t>(tr.count - 2u));
+                const double segDt = back.t - prev.t;
+                const double over  = playT - back.t;
+                if (segDt >= 0.004 && segDt <= 0.16 && over > 0.0) {
+                    const float vx = static_cast<float>((back.x - prev.x) / segDt);
+                    const float vy = static_cast<float>((back.y - prev.y) / segDt);
+                    const float vz = static_cast<float>((back.z - prev.z) / segDt);
+                    const float speedSq = vx * vx + vy * vy + vz * vz;
+                    if (speedSq > 1e-4f && speedSq <= 625.0f) { // <= 25 u/s normal movement
+                        const double tau = std::max(0.008, tr.period * 0.45);
+                        const double effOver = std::min(over, tr.period * 0.65);
+                        const float dampT = static_cast<float>(tau * (1.0 - std::exp(-effOver / tau)));
+                        exX = back.x + vx * dampT;
+                        exY = back.y + vy * dampT;
+                        exZ = back.z + vz * dampT;
+                    }
+                }
+            }
+            tr.rendX = exX;
+            tr.rendY = exY;
+            tr.rendZ = exZ;
         } else {
             // Find bracketing snapshot segment [s0, s1]
             for (uint8_t i = 0u; i + 1u < tr.count; ++i) {

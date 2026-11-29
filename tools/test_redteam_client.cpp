@@ -738,6 +738,54 @@ int main() {
         std::sort(fastIds.begin(), fastIds.end());
         CHECK(bruteIds == fastIds && !fastIds.empty());
 
+        hs_scheduler::ShadowUpdateCadence cadence;
+        constexpr double shadowDeadlineUs = 4800.0;
+        for (int frame = 0; frame < 11; ++frame) cadence.Observe(5000.0, shadowDeadlineUs);
+        CHECK(cadence.Stride() == 1);
+        cadence.Observe(4600.0, shadowDeadlineUs);
+        for (int frame = 0; frame < 11; ++frame) cadence.Observe(5000.0, shadowDeadlineUs);
+        CHECK(cadence.Stride() == 1);
+        cadence.Observe(5000.0, shadowDeadlineUs);
+        CHECK(cadence.Stride() == 2);
+        for (int frame = 0; frame < 120; ++frame) cadence.Observe(4000.0, shadowDeadlineUs);
+        CHECK(cadence.Stride() == 2);
+        for (int frame = 0; frame < 119; ++frame) cadence.Observe(3400.0, shadowDeadlineUs);
+        CHECK(cadence.Stride() == 2);
+        cadence.Observe(3400.0, shadowDeadlineUs);
+        CHECK(cadence.Stride() == 1);
+        for (int frame = 0; frame < 12; ++frame) cadence.Observe(5000.0, shadowDeadlineUs);
+        CHECK(cadence.Stride() == 2);
+        cadence = {};
+        CHECK(cadence.Stride() == 1);
+
+        hs_scheduler::TextureUploadBudget budget;
+        const double deadlineUs = hs_scheduler::FrameWorkDeadlineUs(165);
+        CHECK(deadlineUs > 4800.0 && deadlineUs < 4900.0);
+        CHECK(hs_scheduler::FrameWorkDeadlineUs(0) == deadlineUs);
+        CHECK(hs_scheduler::FrameWorkDeadlineUs(240) < deadlineUs);
+
+        auto& first = budget.queues[0];
+        auto& second = budget.queues[1];
+        budget.BeginFrame(8, 1);
+        CHECK(budget.Admit(first, 900.0, deadlineUs, 1200.0));
+        budget.Finish(first, 1400.0, true);
+        CHECK(!budget.Admit(second, 2400.0, deadlineUs, 1200.0));
+        for (uint32_t frame = 9; frame < 12; ++frame) {
+            budget.BeginFrame(frame, 1);
+            CHECK(budget.usedUs == 0.0);
+            CHECK(!budget.Admit(first, deadlineUs, deadlineUs, 1200.0));
+            CHECK(!budget.Admit(second, deadlineUs, deadlineUs, 1200.0));
+        }
+        budget.BeginFrame(12, 1);
+        CHECK(budget.Admit(first, deadlineUs, deadlineUs, 1200.0));
+        budget.Finish(first, 2000.0, true);
+        CHECK(!budget.Admit(second, deadlineUs, deadlineUs, 1200.0));
+        budget.BeginFrame(13, 1);
+        CHECK(!budget.Admit(first, deadlineUs, deadlineUs, 1200.0));
+        CHECK(budget.Admit(second, deadlineUs, deadlineUs, 1200.0));
+        budget.BeginFrame(13, 2);
+        CHECK(budget.usedUs == 0.0 && !budget.forced && !first.pending && !second.pending);
+
         // Time-sliced texture queue shift verification (10 jobs, 3 jobs/slice -> 4 slices, exact FIFO order, 0 drops)
         std::vector<int> q = { 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
         std::vector<int> out;
@@ -9319,6 +9367,475 @@ int main() {
         std::printf("[PASS] 44. GPU Driver Compatibility 4-Layer Pipeline (Legal GLSL, All 5 CC Shaders, Strict RGB24->RGBA8 Scope, Gap-Free Canary, Source Contracts) verified!\n");
     }
 
-    std::printf("ALL 44 CLIENT RED-TEAM, RTSS PACER, VFX240, SHADOW240, D3D9EX, GL-UNIFORM, FS-NEG, FASTJSON, NATIVE-GL, VBPOOL, RPC-QOS, ASYNC-SAVE, SPRITE-BATCH, UI-BATCH, STENCIL-CACHE, PLL-WORLD-POS, FLUID-SKELETAL, COMBAT-IMPACT, LOOK-MATCH, HW-TIER, LAZY-STENCIL, AZDO-BUMP, F16C, 16-SLOT-BATCH, MT-SKELETAL, SPEC-STENCIL, STICKY-AZDO-16UI, ELASTIC-POOL, GPU-DRIVEN-BINDLESS, PBO-TEX-RING, PHASE2-SIMD-TEXPOOL, PHASE3-ADAPTIVE-ZEROWAIT, PHASE4-KLEI-FASTPATH-GPU-LADDER, PHASE4.5-VBPOOL-ORPHAN-INPUT-GC-DIAG, PHASE5-ZERO-MAP-FBO-STENCIL-DECL-CACHE, PHASE6-ANIMPRECOMP-STBYP-IME-4KHYST, TRACKS1-3-COMPAT-IME, GPU-COMPAT-4LAYER & ASTAR TESTS PASSED!\n");
+    // [45] ARB_bindless_texture Premature-Lock Guard (AsyncTextureUpload black-texture regression)
+    {
+        struct BindlessGateMock {
+            uint32_t nextBuf = 1u;
+            uint32_t bound[3] = { 0u, 0u, 0u };
+            int32_t  sz[32]{};
+            std::vector<uint8_t> bufs[32];
+            uint32_t getHandleCalls = 0u;
+            uint32_t makeResCalls   = 0u;
+            uint32_t makeNonResCalls = 0u;
+            uint32_t drawCalls      = 0u;
+        };
+        static BindlessGateMock* s_bgm = nullptr;
+        BindlessGateMock bgm{};
+        s_bgm = &bgm;
+
+        hs_sprite_batch::GlBatchOps ops{};
+        ops.glGenBuffers    = [](int32_t n, uint32_t* b) { for (int32_t i = 0; i < n; ++i) b[i] = s_bgm->nextBuf++; };
+        ops.glDeleteBuffers = [](int32_t, const uint32_t*) {};
+        ops.glBindBuffer    = [](uint32_t tgt, uint32_t id) {
+            const uint32_t idx = (tgt == hs_sprite_batch::kGlArrayBuffer) ? 0u
+                : ((tgt == hs_sprite_batch::kGlElementArrayBuffer) ? 1u : 2u);
+            s_bgm->bound[idx] = id;
+        };
+        ops.glBufferData    = [](uint32_t tgt, ptrdiff_t sz, const void*, uint32_t) {
+            const uint32_t idx = (tgt == hs_sprite_batch::kGlArrayBuffer) ? 0u
+                : ((tgt == hs_sprite_batch::kGlElementArrayBuffer) ? 1u : 2u);
+            const uint32_t id = s_bgm->bound[idx];
+            if (id < 32u && sz > 0) { s_bgm->sz[id] = static_cast<int32_t>(sz); s_bgm->bufs[id].assign(static_cast<size_t>(sz), 0u); }
+        };
+        ops.glBufferSubData = [](uint32_t, ptrdiff_t, ptrdiff_t, const void*) {};
+        ops.glBufferStorage = [](uint32_t tgt, ptrdiff_t sz, const void*, uint32_t) {
+            const uint32_t idx = (tgt == hs_sprite_batch::kGlArrayBuffer) ? 0u
+                : ((tgt == hs_sprite_batch::kGlElementArrayBuffer) ? 1u : 2u);
+            const uint32_t id = s_bgm->bound[idx];
+            if (id < 32u && sz > 0) { s_bgm->sz[id] = static_cast<int32_t>(sz); s_bgm->bufs[id].assign(static_cast<size_t>(sz), 0u); }
+        };
+        ops.glGetBufferParameteriv = [](uint32_t tgt, uint32_t pname, int32_t* p) {
+            const uint32_t idx = (tgt == hs_sprite_batch::kGlArrayBuffer) ? 0u
+                : ((tgt == hs_sprite_batch::kGlElementArrayBuffer) ? 1u : 2u);
+            const uint32_t id = s_bgm->bound[idx];
+            if (pname == hs_sprite_batch::kGlBufferSize && p && id < 32u) *p = s_bgm->sz[id];
+        };
+        ops.glMapBufferRange = [](uint32_t tgt, ptrdiff_t, ptrdiff_t, uint32_t) -> void* {
+            const uint32_t idx = (tgt == hs_sprite_batch::kGlArrayBuffer) ? 0u
+                : ((tgt == hs_sprite_batch::kGlElementArrayBuffer) ? 1u : 2u);
+            const uint32_t id = s_bgm->bound[idx];
+            return (id < 32u && !s_bgm->bufs[id].empty()) ? s_bgm->bufs[id].data() : nullptr;
+        };
+        ops.glGetIntegerv = [](uint32_t pname, int32_t* p) {
+            if (pname == hs_sprite_batch::kGlMaxTextureImageUnits && p) *p = 32;
+        };
+        ops.glUnmapBuffer   = [](uint32_t) -> uint8_t { return 1u; };
+        ops.glFenceSync     = [](uint32_t, uint32_t) -> void* { return reinterpret_cast<void*>(0x1234); };
+        ops.glClientWaitSync = [](void*, uint32_t, uint64_t) -> uint32_t { return 0x911Au; };
+        ops.glDeleteSync    = [](void*) {};
+        ops.glActiveTexture = [](uint32_t) {};
+        ops.glBindTexture   = [](uint32_t, uint32_t) {};
+        ops.glUniform1f     = [](int32_t, float) {};
+        ops.glUniform1i     = [](int32_t, int32_t) {};
+        ops.glUniform3fv    = [](int32_t, int32_t, const float*) {};
+        ops.glUniform4fv    = [](int32_t, int32_t, const float*) {};
+        ops.glUniformMatrix4fv = [](int32_t, int32_t, uint8_t, const float*) {};
+        ops.glVertexAttribPointer = [](uint32_t, int32_t, uint32_t, uint8_t, int32_t, const void*) {};
+        ops.glEnableVertexAttribArray  = [](uint32_t) {};
+        ops.glDisableVertexAttribArray = [](uint32_t) {};
+        ops.glDrawElements  = [](uint32_t, int32_t, uint32_t, const void*) { ++s_bgm->drawCalls; };
+        ops.glDrawElementsBaseVertex = [](uint32_t, int32_t, uint32_t, const void*, int32_t) { ++s_bgm->drawCalls; };
+        ops.glBindBufferBase = [](uint32_t, uint32_t, uint32_t) {};
+        ops.glGetTextureHandleARB = [](uint32_t tid) -> uint64_t {
+            ++s_bgm->getHandleCalls;
+            return 0xA0000000ULL | static_cast<uint64_t>(tid);
+        };
+        ops.glMakeTextureHandleResidentARB    = [](uint64_t) { ++s_bgm->makeResCalls; };
+        ops.glMakeTextureHandleNonResidentARB = [](uint64_t) { ++s_bgm->makeNonResCalls; };
+
+        hs_sprite_batch::SpriteBatcher sb{};
+        sb.SetOps(ops);
+        sb.SetPersistentRingPreferred(true);
+        sb.SetGpuDrivenPreferred(true);
+        sb.SetRequireUploadedForBindless(true);
+        sb.SetEnabled(true);
+
+        hs_sprite_batch::BatchProgInfo prog{};
+        prog.checked             = true;
+        prog.eligible            = true;
+        prog.hasGpuDriven        = true;
+        prog.locBatchActive      = 2;
+        prog.locMatrixW          = 3;
+        prog.locColourXform      = 4;
+        prog.locPos2dUv          = 0;
+        prog.locBatchWpos        = 7;
+        prog.locBatchCMult       = 5;
+        prog.locBatchCAdd        = 6;
+        prog.locSampler0         = 10;
+        prog.samplerUnit0        = 0;
+        prog.progMaxTexSlots     = 16u;
+        for (int i = 0; i < 16; ++i) prog.locBatchTex[i] = 20 + i;
+
+        sb.OnUseProgram(28u, &prog);
+        const float idMtx[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        const float quadVerts[16] = {
+            0.0f, 0.0f, 0.0f, 0.0f,
+            1.0f, 0.0f, 1.0f, 0.0f,
+            1.0f, 1.0f, 1.0f, 1.0f,
+            0.0f, 1.0f, 0.0f, 1.0f
+        };
+        const uint16_t quadIdx[6] = { 0, 1, 2, 0, 2, 3 };
+        sb.OnEnableDisableVertexAttribArray(0u, true);
+        sb.OnBindBuffer(0x8892u, 0u);
+        sb.OnBindBuffer(0x8893u, 0u);
+        sb.OnVertexAttribPointer(0u, 4, 0x1406u, 0, 16, quadVerts);
+        sb.OnActiveTexture(0x84C0u);
+        sb.TryAbsorbMatrixW(3, 1, 0, idMtx);
+        sb.TryAbsorbColourXform(4, 1, 0, idMtx);
+
+        // 1) Un-uploaded texture 555 (still queued in AsyncTextureUpload): MUST NOT call glGetTextureHandleARB!
+        sb.OnBindTexture(0x0DE1u, 555u);
+        CHECK(sb.TryBatchDrawElements(0x0004u, 6, 0x1403u, quadIdx) == true);
+        sb.Flush();
+        CHECK(bgm.getHandleCalls == 0u);
+        CHECK(sb.IsTextureBindless(555u) == false);
+        CHECK(sb.BindlessResidentCount() == 0u);
+
+        // 2) Texture 555 uploads on current frame (mip 0..N): MUST still wait 1 frame boundary!
+        sb.OnTexImageMutated(555u, false);
+        sb.OnBindTexture(0x0DE1u, 555u);
+        CHECK(sb.TryBatchDrawElements(0x0004u, 6, 0x1403u, quadIdx) == true);
+        sb.Flush();
+        CHECK(bgm.getHandleCalls == 0u);
+        CHECK(sb.IsTextureBindless(555u) == false);
+
+        // 3) Next frame after OnEndFrame(): texture 555 has settled -> promotes cleanly to Bindless!
+        sb.OnEndFrame();
+        sb.OnBindTexture(0x0DE1u, 555u);
+        CHECK(sb.TryBatchDrawElements(0x0004u, 6, 0x1403u, quadIdx) == true);
+        sb.Flush();
+        CHECK(bgm.getHandleCalls == 1u);
+        CHECK(bgm.makeResCalls == 1u);
+        CHECK(sb.IsTextureBindless(555u) == true);
+        CHECK(sb.BindlessResidentCount() == 1u);
+
+        // 4) Deleting & recycling texId 555 MUST clear uploaded state so recycled ID waits for fresh upload!
+        const uint32_t delId = 555u;
+        sb.OnDeleteTextures(1, &delId);
+        CHECK(bgm.makeNonResCalls == 1u);
+        CHECK(sb.IsTextureBindless(555u) == false);
+        sb.OnBindTexture(0x0DE1u, 555u);
+        CHECK(sb.TryBatchDrawElements(0x0004u, 6, 0x1403u, quadIdx) == true);
+        sb.Flush();
+        CHECK(bgm.getHandleCalls == 1u); // Still 1 — NOT prematurely locked again!
+
+        sb.ReleaseGpuResources();
+        s_bgm = nullptr;
+        std::printf("[PASS] 45. ARB_bindless_texture Premature-Lock Guard (un-uploaded / same-frame / settled / recycled texId) verified!\n");
+    }
+
+    // [46] HyperScheduler M0+M1: Lock-Free SPSC Staging Ring Wrap, 64B Cache-Line Isolation, O(1) Gen Hash, Prefetch & 6-Stage Breakdown
+    {
+        const auto pplan = hs_scheduler::DetectActivePowerPlan();
+        CHECK(hs_scheduler::PowerPlanName(pplan) != nullptr);
+
+        struct M1State {
+            uint32_t frameTweenEnts  = 0u;
+            uint32_t frameTweenBones = 0u;
+            uint32_t frameShedCount  = 0u;
+            uint32_t frameShedLevel  = 0u;
+        };
+        struct M1Slot {
+            uintptr_t key = 0u;
+            uint32_t  seq = 0u;
+        };
+        auto evalFn = [](M1State& st, const hs_skeletal_mt::MtAnimJob& job,
+                         int64_t, M1Slot& outSlot, void*) -> const void* {
+            outSlot.key = job.entityKey;
+            outSlot.seq = static_cast<uint32_t>(job.playMode);
+            ++st.frameTweenEnts;
+            st.frameTweenBones += 8u;
+            return &outSlot;
+        };
+
+        // Heap-allocate because SPSC ring is 16384 slots (~768KB)
+        auto pool = std::make_unique<hs_skeletal_mt::SkeletalMtPool<M1State, M1Slot>>();
+        CHECK(pool->EnsureStarted(20u, evalFn, nullptr));
+        CHECK(pool->NumShards() == 12u);
+
+        constexpr uint32_t kBatchN = 2000u;
+        std::vector<uint8_t> cmdMem(kBatchN * 32u, 0u);
+        const void* animPtr = reinterpret_cast<const void*>(0x770000ULL);
+
+        // Run 10 batches x 2000 jobs = 20,000 staged jobs -> forces full wraparound across kStageRingCap (16384)!
+        for (uint32_t fr = 0u; fr < 10u; ++fr) {
+            for (uint32_t i = 0u; i < kBatchN; ++i) {
+                hs_skeletal_mt::MtAnimJob j{};
+                j.cmdPtr    = &cmdMem[i * 32u];
+                j.entityKey = 0xC00000ULL + i * 32ULL;
+                j.animPtr   = animPtr;
+                j.playMode  = static_cast<int32_t>(fr);
+                j.time      = static_cast<float>(fr) * 0.033f;
+                pool->StageJob(j);
+            }
+            uint32_t ents = 0u, bones = 0u, shed = 0u;
+            CHECK(pool->DispatchAndJoin(10000 + fr, 1u, ents, bones, shed) == kBatchN);
+            CHECK(ents == kBatchN && bones == kBatchN * 8u && shed == 0u);
+
+            const auto bd = pool->LastStageBreakdown();
+            CHECK(bd.jobCount == kBatchN && bd.activeWorkers == 12u && bd.epoch == fr + 1u);
+            CHECK(bd.prepUs >= 0.0 && bd.dispUs >= 0.0 && bd.execUs >= 0.0 && bd.waitUs >= 0.0 && bd.mergeUs >= 0.0);
+
+            for (uint32_t i = 0u; i < kBatchN; ++i) {
+                const auto* r = static_cast<const M1Slot*>(
+                    pool->LookupResult(&cmdMem[i * 32u], animPtr, static_cast<int32_t>(fr),
+                                       static_cast<float>(fr) * 0.033f, 0xC00000ULL + i * 32ULL));
+                CHECK(r != nullptr && r->key == 0xC00000ULL + i * 32ULL && r->seq == fr);
+            }
+            pool->EndFrame();
+        }
+
+        // Verify ClearStaged drains SPSC ring cleanly
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            hs_skeletal_mt::MtAnimJob j{};
+            j.cmdPtr = &cmdMem[i * 32u]; j.entityKey = i + 1u; j.animPtr = animPtr;
+            pool->StageJob(j);
+        }
+        pool->ClearStaged();
+        uint32_t e0 = 0u, b0 = 0u, s0 = 0u;
+        CHECK(pool->DispatchAndJoin(99999, 1u, e0, b0, s0) == 0u);
+        CHECK(e0 == 0u);
+        pool->Shutdown(false);
+
+        std::printf("[PASS] 46. HyperScheduler M0+M1 (PowerPlan=%s, Lock-Free SPSC 20k-Wrap, 64B Isolation, O(1) Gen Hash, Prefetch & 6-Stage Breakdown) verified!\n",
+                    hs_scheduler::PowerPlanName(pplan));
+    }
+
+    // [47] HyperScheduler M2: JIT-Style Adaptive Tier Controller (Light->Inline, Heavy->Immediate Full, Downgrade Hysteresis)
+    {
+        hs_scheduler::AdaptiveTierController ctrl{};
+        ctrl.Reset();
+
+        // Warmup with light 64-job frames (~20ns/job, ~20us dispatch overhead) -> converges to T0_Inline!
+        for (uint32_t i = 0u; i < hs_scheduler::AdaptiveTierController::kWarmupFrames; ++i) {
+            const uint32_t w = ctrl.SelectWorkers(64u, 12u, 4u);
+            CHECK(w == 4u);
+            hs_scheduler::StageBreakdownUs bd{};
+            bd.jobCount = 64u; bd.activeWorkers = w;
+            bd.dispUs = 12.0; bd.execUs = 0.5; bd.waitUs = 1.0; bd.mergeUs = 5.0;
+            ctrl.RecordSample(bd);
+        }
+        // Hold light frames through downgrade hysteresis -> MUST step down to T0_Inline (1T, 0 wakeup tax!)
+        uint32_t lightW = 4u;
+        for (uint32_t i = 0u; i < hs_scheduler::AdaptiveTierController::kDowngradeHoldFrames + 2u; ++i) {
+            lightW = ctrl.SelectWorkers(64u, 12u, 4u);
+            hs_scheduler::StageBreakdownUs bd{};
+            bd.jobCount = 64u; bd.activeWorkers = lightW;
+            bd.execUs = 1.5;
+            ctrl.RecordSample(bd);
+        }
+        CHECK(ctrl.CurrentTier() == hs_scheduler::ExecTier::Inline);
+        CHECK(lightW == 1u);
+
+        // Sudden mega-base arrival (1500 jobs, ~800ns/job) -> MUST promote immediately to T2_Full (12T)!
+        hs_scheduler::StageBreakdownUs heavyBd{};
+        heavyBd.jobCount = 1500u; heavyBd.activeWorkers = 1u; heavyBd.execUs = 1200.0;
+        for (uint32_t i = 0u; i < 6u; ++i) ctrl.RecordSample(heavyBd);
+        const uint32_t heavyW = ctrl.SelectWorkers(1500u, 12u, 12u);
+        CHECK(ctrl.CurrentTier() == hs_scheduler::ExecTier::Full);
+        CHECK(heavyW == 12u);
+
+        // Single light frame MUST NOT immediately downgrade (hysteresis anti-ping-pong!)
+        const uint32_t holdW = ctrl.SelectWorkers(64u, 12u, 4u);
+        CHECK(ctrl.CurrentTier() == hs_scheduler::ExecTier::Full);
+        CHECK(holdW == 12u);
+
+        // 30 consecutive light frames -> steps down cleanly Full -> Compact
+        for (uint32_t i = 0u; i < hs_scheduler::AdaptiveTierController::kDowngradeHoldFrames; ++i) {
+            ctrl.SelectWorkers(64u, 12u, 4u);
+        }
+        CHECK(ctrl.CurrentTier() == hs_scheduler::ExecTier::Compact);
+        CHECK(ctrl.TierChanges() >= 3u);
+
+        std::printf("[PASS] 47. HyperScheduler M2 JIT Adaptive Tiering (Light->T0_Inline 1T, Heavy->Immediate T2_Full 12T, 30f Hysteresis) verified!\n");
+    }
+
+    // [48] HyperScheduler M3: Static Entity Sleep/Wakeup Cache + Deterministic Wakeup Lists (FFF #67 / #364)
+    {
+        struct SleepTestState {
+            uint32_t frameTweenEnts  = 0u;
+            uint32_t frameTweenBones = 0u;
+            uint32_t frameShedCount  = 0u;
+            uint32_t frameShedLevel  = 0u;
+        };
+        struct SleepTestSlot { uint64_t tag = 0u; };
+        struct SleepEvalCtx {
+            std::atomic<uint32_t> evalCalls{0u};
+            const void* roFrameBase = nullptr;
+            const void* roFrameEnd  = nullptr;
+        };
+
+        alignas(16) uint8_t fakeFrames[64 * 4]{};
+        SleepEvalCtx ctx{};
+        ctx.roFrameBase = &fakeFrames[0];
+        ctx.roFrameEnd  = &fakeFrames[sizeof(fakeFrames)];
+
+        auto evalFn = [](SleepTestState& st, const hs_skeletal_mt::MtAnimJob& job,
+                         int64_t, SleepTestSlot& slot, void* uctx) -> const void* {
+            auto* c = static_cast<SleepEvalCtx*>(uctx);
+            c->evalCalls.fetch_add(1u, std::memory_order_relaxed);
+            ++st.frameTweenEnts;
+            if (job.playMode == 0) {
+                // Static settled one-shot returns read-only frame inside fakeFrames
+                return c->roFrameBase;
+            }
+            // Active interpolated entity returns writable slot address (outside fakeFrames) -> MUST NEVER sleep!
+            slot.tag = job.entityKey;
+            return &slot;
+        };
+        auto roFn = [](const void* animPtr, const void* outFrame) -> bool {
+            const auto* base = static_cast<const uint8_t*>(animPtr);
+            const auto* p    = static_cast<const uint8_t*>(outFrame);
+            return (p >= base && p < base + 256);
+        };
+
+        auto pool = std::make_unique<hs_skeletal_mt::SkeletalMtPool<SleepTestState, SleepTestSlot>>();
+        CHECK(pool->EnsureStarted(16u, evalFn, nullptr, &ctx, 4u));
+        pool->SetSleepCacheEnabled(true, roFn);
+
+        constexpr uint32_t kN = 80u; // 60 static one-shot (playMode=0) + 20 active writable (playMode=1)
+        std::vector<uint8_t> cmdMem(kN * 32u, 0u);
+        auto runFrame = [&](float staticTime, uint32_t resetGen) {
+            for (uint32_t i = 0u; i < kN; ++i) {
+                hs_skeletal_mt::MtAnimJob j{};
+                j.cmdPtr    = &cmdMem[i * 32u];
+                j.entityKey = 10000u + i;
+                j.animPtr   = &fakeFrames[0];
+                j.playMode  = (i < 60u) ? 0 : 1;
+                j.time      = (i < 60u) ? staticTime : 0.25f;
+                pool->StageJob(j);
+            }
+            uint32_t e = 0u, b = 0u, s = 0u;
+            CHECK(pool->DispatchAndJoin(1000, resetGen, e, b, s) == kN);
+        };
+
+        // Frames 1..4: settle static one-shot entities into Sleep
+        for (uint32_t f = 0u; f < 4u; ++f) runFrame(5.0f, 1u);
+
+        // Frame 5: all 60 static entities MUST hit Sleep (evalCalls increases by ONLY the 20 active entities!)
+        ctx.evalCalls.store(0u, std::memory_order_relaxed);
+        runFrame(5.0f, 1u);
+        CHECK(ctx.evalCalls.load(std::memory_order_relaxed) == 20u);
+        CHECK(pool->GetSleepStats().lastSleepHits == 60u);
+        CHECK(pool->GetSleepStats().lastWakeups == 0u);
+        for (uint32_t i = 0u; i < 60u; ++i) {
+            const void* r = pool->LookupResult(&cmdMem[i * 32u], &fakeFrames[0], 0, 5.0f, 10000u + i);
+            CHECK(r == &fakeFrames[0]);
+        }
+
+        // Frame 6: wake up 10 static entities by changing time -> deterministic sorted wakeupOrder!
+        ctx.evalCalls.store(0u, std::memory_order_relaxed);
+        for (uint32_t i = 0u; i < kN; ++i) {
+            hs_skeletal_mt::MtAnimJob j{};
+            j.cmdPtr    = &cmdMem[i * 32u];
+            j.entityKey = 10000u + i;
+            j.animPtr   = &fakeFrames[0];
+            j.playMode  = (i < 60u) ? 0 : 1;
+            j.time      = (i < 10u) ? 6.0f : ((i < 60u) ? 5.0f : 0.25f);
+            pool->StageJob(j);
+        }
+        uint32_t ew = 0u, bw = 0u, sw = 0u;
+        CHECK(pool->DispatchAndJoin(2000, 1u, ew, bw, sw) == kN);
+        CHECK(pool->GetSleepStats().lastSleepHits == 50u);
+        CHECK(pool->GetSleepStats().lastWakeups == 10u);
+        CHECK(ctx.evalCalls.load(std::memory_order_relaxed) == 30u); // 20 active + 10 woken
+        const auto& wOrd = pool->LastWakeupOrder();
+        CHECK(wOrd.size() == 10u);
+        for (uint32_t k = 0u; k < 10u; ++k) CHECK(wOrd[k] == k); // strictly deterministic origOrder!
+
+        // Frame 7: worldResetGen bump invalidates all sleep slots in O(1)
+        ctx.evalCalls.store(0u, std::memory_order_relaxed);
+        runFrame(5.0f, 2u);
+        CHECK(ctx.evalCalls.load(std::memory_order_relaxed) == kN);
+        CHECK(pool->GetSleepStats().lastSleepHits == 0u);
+        pool->Shutdown(false);
+
+        std::printf("[PASS] 48. HyperScheduler M3 Sleep/Wakeup Cache (60/60 Sleep Hits, 0 Active False-Sleep, Deterministic WakeupOrder & O(1) Reset) verified!\n");
+    }
+
+    // [49] HyperScheduler M4: Unified FrameOrchestrator Epoch ABA Guard + SpriteBatcher Static IBO Span Cache
+    {
+        hs_scheduler::FrameOrchestrator orch{};
+        orch.RegisterTask(hs_scheduler::TaskId::SkeletalEval, "SkeletalMtPool", hs_scheduler::CommitPhase::RenderThreadPreDraw);
+        orch.RegisterTask(hs_scheduler::TaskId::StaticRenderCache, "SpriteBatcher", hs_scheduler::CommitPhase::RenderThreadPreDraw);
+        const uint32_t ep1 = orch.BeginFrame();
+        hs_scheduler::StageBreakdownUs bd1{};
+        bd1.prepUs = 3.0; bd1.dispUs = 4.0; bd1.execUs = 50.0; bd1.waitUs = 2.0; bd1.mergeUs = 3.0;
+        bd1.jobCount = 400u; bd1.activeWorkers = 8u; bd1.epoch = ep1;
+        orch.RecordTaskBreakdown(hs_scheduler::TaskId::SkeletalEval, bd1);
+        CHECK(orch.ValidateCommit(hs_scheduler::TaskId::SkeletalEval, ep1, hs_scheduler::CommitPhase::RenderThreadPreDraw));
+        CHECK(!orch.GetSlot(hs_scheduler::TaskId::SkeletalEval).contract.fallbackActive);
+        // Wrong phase or stale epoch MUST fail closed and raise fallbackActive!
+        CHECK(!orch.ValidateCommit(hs_scheduler::TaskId::SkeletalEval, ep1, hs_scheduler::CommitPhase::MainThreadPreRender));
+        CHECK(orch.GetSlot(hs_scheduler::TaskId::SkeletalEval).contract.fallbackActive);
+        const uint32_t ep2 = orch.BeginFrame();
+        CHECK(!orch.ValidateCommit(hs_scheduler::TaskId::SkeletalEval, ep1, hs_scheduler::CommitPhase::RenderThreadPreDraw));
+        CHECK(orch.GetSlot(hs_scheduler::TaskId::SkeletalEval).contract.fallbackActive);
+        CHECK(orch.ValidateCommit(hs_scheduler::TaskId::SkeletalEval, ep2, hs_scheduler::CommitPhase::RenderThreadPreDraw));
+        CHECK(orch.GetSlot(hs_scheduler::TaskId::SkeletalEval).commitOk == 2u);
+        CHECK(orch.GetSlot(hs_scheduler::TaskId::SkeletalEval).commitRejected == 2u);
+
+        // Verify SpriteBatcher Static IBO Span Cache hit/miss & ABA invalidation on re-upload
+        hs_sprite_batch::SpriteBatcher sb{};
+        hs_sprite_batch::GlBatchOps ops{};
+        ops.glGenBuffers = [](int32_t n, uint32_t* ids) { for (int32_t i = 0; i < n; ++i) ids[i] = 900u + static_cast<uint32_t>(i); };
+        ops.glDeleteBuffers = [](int32_t, const uint32_t*) {};
+        ops.glBindBuffer = [](uint32_t, uint32_t) {};
+        ops.glBufferData = [](uint32_t, ptrdiff_t, const void*, uint32_t) {};
+        ops.glBufferSubData = [](uint32_t, ptrdiff_t, ptrdiff_t, const void*) {};
+        ops.glGetBufferParameteriv = [](uint32_t, uint32_t, int32_t* p) { if (p) *p = 64 * 1024 * 1024; };
+        ops.glGetIntegerv = [](uint32_t pname, int32_t* p) { if (p) *p = (pname == 0x8872u) ? 32 : 0; };
+        ops.glActiveTexture = [](uint32_t) {};
+        ops.glBindTexture = [](uint32_t, uint32_t) {};
+        ops.glUniform1f = [](int32_t, float) {};
+        ops.glUniform1i = [](int32_t, int32_t) {};
+        ops.glUniform4fv = [](int32_t, int32_t, const float*) {};
+        ops.glUniformMatrix4fv = [](int32_t, int32_t, uint8_t, const float*) {};
+        ops.glVertexAttribPointer = [](uint32_t, int32_t, uint32_t, uint8_t, int32_t, const void*) {};
+        ops.glEnableVertexAttribArray = [](uint32_t) {};
+        ops.glDisableVertexAttribArray = [](uint32_t) {};
+        ops.glDrawElements = [](uint32_t, int32_t, uint32_t, const void*) {};
+        sb.SetOps(ops);
+        sb.SetEnabled(true);
+        sb.SetGpuDrivenPreferred(false);
+
+        hs_sprite_batch::BatchProgInfo prog{};
+        prog.checked = true; prog.eligible = true;
+        prog.locPos2dUv = 0; prog.locBatchWpos = 7;
+        prog.locBatchActive = 2; prog.locMatrixW = 3;
+        prog.locColourXform = 4; prog.locBatchCMult = 5; prog.locBatchCAdd = 6;
+        prog.locSampler0 = 10; prog.samplerUnit0 = 0; prog.progMaxTexSlots = 8u;
+        for (int i = 0; i < 8; ++i) prog.locBatchTex[i] = 20 + i;
+        sb.OnUseProgram(10u, &prog);
+        sb.OnActiveTexture(0x84C0u);
+        sb.OnBindTexture(0x0DE1u, 50u);
+        const float idMtx[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        sb.TryAbsorbMatrixW(3, 1, 0, idMtx);
+        sb.TryAbsorbColourXform(4, 1, 0, idMtx);
+        const float verts[16] = { 0,0,0,0, 1,0,1,0, 1,1,1,1, 0,1,0,1 };
+        const uint16_t idxA[6] = { 0, 1, 2, 0, 2, 3 };
+        sb.OnBufferUpload(11u, verts, sizeof(verts), false);
+        sb.OnBufferUpload(12u, idxA, sizeof(idxA), false);
+        sb.OnBindBuffer(0x8892u, 11u);
+        sb.OnBindBuffer(0x8893u, 12u);
+        sb.OnEnableDisableVertexAttribArray(0u, true);
+        sb.OnVertexAttribPointer(0u, 4, 0x1406u, 0, 16, nullptr);
+
+        CHECK(sb.TryBatchDrawElements(0x0004u, 6, 0x1403u, nullptr)); // 1st draw: miss + populate
+        CHECK(sb.IboSpanCacheMisses() == 1u && sb.IboSpanCacheHits() == 0u);
+        CHECK(sb.TryBatchDrawElements(0x0004u, 6, 0x1403u, nullptr)); // 2nd draw: O(1) hit!
+        CHECK(sb.IboSpanCacheHits() == 1u);
+        // Re-upload same IBO id (12) -> uploadGen bumps -> MUST miss (ABA-safe!)
+        sb.OnBufferUpload(12u, idxA, sizeof(idxA), false);
+        CHECK(sb.TryBatchDrawElements(0x0004u, 6, 0x1403u, nullptr));
+        CHECK(sb.IboSpanCacheMisses() == 2u);
+        CHECK(sb.TryBatchDrawElements(0x0004u, 6, 0x1403u, nullptr));
+        CHECK(sb.IboSpanCacheHits() == 2u);
+        sb.Flush(hs_sprite_batch::FlushReason::End);
+
+        std::printf("[PASS] 49. HyperScheduler M4 FrameOrchestrator (Epoch ABA Guard) + SpriteBatcher Static IBO Span Cache verified!\n");
+    }
+
+    std::printf("ALL 49 CLIENT RED-TEAM, RTSS PACER, VFX240, SHADOW240, D3D9EX, GL-UNIFORM, FS-NEG, FASTJSON, NATIVE-GL, VBPOOL, RPC-QOS, ASYNC-SAVE, SPRITE-BATCH, UI-BATCH, STENCIL-CACHE, PLL-WORLD-POS, FLUID-SKELETAL, COMBAT-IMPACT, LOOK-MATCH, HW-TIER, LAZY-STENCIL, AZDO-BUMP, F16C, 16-SLOT-BATCH, MT-SKELETAL, SPEC-STENCIL, STICKY-AZDO-16UI, ELASTIC-POOL, GPU-DRIVEN-BINDLESS, PBO-TEX-RING, PHASE2-SIMD-TEXPOOL, PHASE3-ADAPTIVE-ZEROWAIT, PHASE4-KLEI-FASTPATH-GPU-LADDER, PHASE4.5-VBPOOL-ORPHAN-INPUT-GC-DIAG, PHASE5-ZERO-MAP-FBO-STENCIL-DECL-CACHE, PHASE6-ANIMPRECOMP-STBYP-IME-4KHYST, TRACKS1-3-COMPAT-IME, GPU-COMPAT-4LAYER, BINDLESS-UPLOAD-GATE, HYPERSCHEDULER-M0M1M2M3M4 & ASTAR TESTS PASSED!\n");
     return 0;
 }
