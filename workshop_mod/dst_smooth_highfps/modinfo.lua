@@ -10,6 +10,11 @@ name = L("HyperShade · 饥荒超帧与视觉引擎（原 HyperSmooth）", "DST 
 description = L([[
 纯客户端 240 帧骨骼/位移/影子/粒子/动态光源/镜头全场景补帧、Native OpenGL 硬件加速（完整兼容 Steam 社区界面）、世界空间独立 ShadowMask FBO 流体阴影与 360° 多光源篝火/提灯动态投影 + 沿岸实景平面水面倒影 + 真·白名单植被风动与穿行拨草、原生崩溃侦探与双屏防甩出鼠标锁、全参数实时画质光影工坊、视觉风格闭环（任意截图吸色拟合自有管线参数 → HS1 分享码）与 HS_EXT_V1 标准 Shader 扩展管线（全自动识别官方中英文语言并支持局内热切换）。
 
+【v2.9.7-beta5 测试版热更新 · 60~165Hz 极致丝滑专项】
+1. 原版热路径零负担旁路 & PBO 异步贴图回归直传：默认原版纯净模式下直接跳过渲染期重型特效检查，并默认关闭激进 PBO 异步压缩纹理环（彻底修复部分显卡人物/树木丢失贴图变深灰方块的问题），大幅提升水中木与大基地 1% Low 稳帧表现。
+2. 智能匹配显示器刷新率（默认推荐）：新增 `Auto Match Display Hz` 选项（60/75Hz 屏自动对齐 2× 整数倍 120/150 FPS，120/144/165/240Hz 屏精确 1:1 锁定），消除非整数倍微撕裂并减少无效空转。
+3. 骨骼动画防闪跳升级：新增跨 `layer_hash` 换装/转身最近元素匹配兜底，消除快速转向或切换手持工具时偶发的 1 帧闪跳。请同步更新 `bin64/dinput8.dll` 至 `v2.9.7-beta5`。
+
 【v2.9.7-beta4 测试版热更新】
 1. 渲染直通回归与虚影/地图图标修复：默认关闭实验性 2D/UI 合批与 Klei FastPath 缓存（保留 2.6 稳健渲染直通路径），彻底修复装 DLL 后批量预种植/预放置虚影消失、女工藏宝箱地图不显示以及水中木区域树冠重绘卡顿问题。
 2. 沙漠风暴滚动大白块修复：`IsStormScrollOverlayAnim` 改为扫描前 16 帧首个非空帧，解决 `sand_over.zip` `dust_loop` 第 0 帧为空导致漏检撕裂成白色矩形块滚动的问题。
@@ -55,6 +60,11 @@ description = L([[
 ]], [[
 Pure client-side 240Hz full-scene interpolation, Native OpenGL (ES2 + Steam Overlay compatibility), World-Space ShadowMask FBO fluid shadows with 360-deg Top-3 campfire/lantern dynamic point shadows, coastal-only true planar water reflections, strict tag-whitelisted GPU foliage wind-sway & player parting wake, zero-heap Crash Detective + safe Dual-Monitor Cursor Lock, real-time Visual & Lighting Studio with 6 built-in curated presets, Visual Closed-Loop (any reference screenshot -> HyperShade owned capability whitelist -> transactional HS1 share code), and the HS_EXT_V1 Shader Extension Platform.
 
+[v2.9.7-beta5 Beta Hotfix]
+1. Zero-Overhead Vanilla Draw Bypass & Direct Texture Upload: skips heavy per-draw checks in Vanilla Pure mode and disables aggressive PBO compressed-texture ring by default (fixing missing/grey-block trees and character models on sensitive GPUs).
+2. Auto Match Display Hz (Default): matches 60/75Hz displays at 2x (120/150 FPS) and locks 120/144/165/240Hz displays 1:1 to eliminate tearing and wasted heat.
+3. Anti-Flicker Bone Match & Stability Guard: added cross-layer symbol_hash bone fallback; restored dxgi_flip_present default to off to eliminate screen flicker; added replica.inventory nil-guard on PlayerController:OnControl. Update bin64/dinput8.dll to v2.9.7-beta5.
+
 [v2.9.7-beta4 Beta Hotfix]
 1. 2.6-Parity Direct Render Path (Placement Ghosts / Map Icons / Watertree Canopy Fix): disabled experimental SpriteBatch/UiBatch and Klei FastPath by default to eliminate uniform state desync and canopy flush stalls, restoring placement ghosts, Winona stash map icons, and smooth watertree performance.
 2. Sandstorm White Rectangular Blocks Fix: IsStormScrollOverlayAnim now scans up to 16 frames to catch sand_over.zip `dust_loop` (whose frame 0 is empty).
@@ -99,7 +109,7 @@ Pure client-side 240Hz full-scene interpolation, Native OpenGL (ES2 + Steam Over
    - 1-click "Presets" gallery panel (Vanilla Pure / Eye-Care HD / Cinematic Storybook / Crisp Daylight / Cozy Firelight / Misty Canopy — 100% original HyperShade looks, editable & 1-click Undo); Vanilla Pure strictly keeps stock 0.25x BloomSampler & Magiluminescence brightness with zero added visual effects.
 ]])
 author = "Hakimi Tech Lab"
-version = "2.9.7-beta4"
+version = "2.9.7-beta5"
 dnh_github = "wangxu1428/DST-HyperSmooth-240FPS"
 dnh_github_asset = "dinput8.dll"
 
@@ -162,15 +172,16 @@ configuration_options = {
         hover = L("需配合 bin64/dinput8.dll 突破官方 60 帧上限；进游戏后也可直接在 ESC -> 设置 -> 画面 -> 刷新率 随时调整",
                   "Requires bin64/dinput8.dll to unlock >60 FPS; can also be adjusted live in ESC -> Settings -> Graphics -> Refresh Rate"),
         options = {
+            { description = L("智能匹配显示器 (推荐)", "Auto Match Display Hz (Recommended)"), data = -1 },
             { description = L("60 FPS (原版)", "60 FPS (Vanilla)"), data = 60 },
             { description = "120 FPS", data = 120 },
             { description = "144 FPS", data = 144 },
             { description = "165 FPS", data = 165 },
-            { description = L("240 FPS (推荐)", "240 FPS (Recommended)"), data = 240 },
+            { description = "240 FPS", data = 240 },
             { description = "360 FPS", data = 360 },
             { description = L("无限制", "Unlimited"), data = 0 },
         },
-        default = 240,
+        default = -1,
     },
     {
         name = "visual_preset",

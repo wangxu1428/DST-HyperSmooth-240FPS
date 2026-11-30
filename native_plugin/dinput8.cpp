@@ -319,6 +319,7 @@ std::atomic<bool> g_optAdaptiveShadowReuse{true};
 std::atomic<bool> g_optGlStateCache{true};
 std::atomic<bool> g_optGlUniformCache{true};
 std::atomic<bool> g_optSpriteBatch{false};
+std::atomic<bool> g_optPboTexRing{false};
 std::atomic<bool> g_spriteBatchActive{false};
 std::atomic<uint32_t> g_sbShadersInjected{0};
 std::atomic<uint32_t> g_sbProgsLinked{0};
@@ -2769,6 +2770,29 @@ static bool BuildFramePairMatches(const AnimFrame& f0, const AnimFrame& f1, bool
             }
         }
         if (cnt1LS == 0) {
+            // Fallback: facing flips or equipment swaps can reorder layer_hash while keeping the same symbol_hash!
+            // Match the closest unused element in f1 with identical symbol_hash within 48px (2304 sq-px).
+            int32_t crossJ = -1;
+            float bestD2 = 2304.0f;
+            const float x0 = HalfToFloat(e0.m[4]);
+            const float y0 = HalfToFloat(e0.m[5]);
+            for (uint32_t j = 0; j < n1; ++j) {
+                if (isUsedF1(j)) continue;
+                const AnimElement& e1 = f1.elements[j];
+                if (e1.symbol_hash != shash) continue;
+                const float dx = HalfToFloat(e1.m[4]) - x0;
+                const float dy = HalfToFloat(e1.m[5]) - y0;
+                const float d2 = dx * dx + dy * dy;
+                if (d2 <= bestD2) {
+                    bestD2 = d2;
+                    crossJ = static_cast<int32_t>(j);
+                }
+            }
+            if (crossJ >= 0) {
+                matchedF1[i] = static_cast<int16_t>(crossJ);
+                markUsedF1(static_cast<uint32_t>(crossJ));
+                ++matchedCount;
+            }
             f0Processed[i] = 1;
             continue;
         }
@@ -5162,16 +5186,27 @@ extern "C" void HookFrameLimiterWait(FrameLimiterObj* fl, uint8_t /*bSleep*/) {
     tls.lastEndQpc = nowQpc;
 }
 
+static inline int ResolveEffectiveTargetFps(int rawFps) noexcept {
+    if (rawFps < 0) {
+        const uint32_t hz = g_displayRefreshHz.load(std::memory_order_relaxed);
+        if (hz == 0u) return 120;
+        if (hz <= 75u) return static_cast<int>(hz * 2u);
+        return static_cast<int>(std::clamp(hz, 60u, 480u));
+    }
+    return std::clamp(rawFps, 0, 1000);
+}
+
 bool ApplyFpsPatch(int fps) {
     if (!g_frameLimiterHooked.load(std::memory_order_acquire)) return false;
-    if (fps < 0) fps = 0;
-    if (fps > 1000) fps = 1000;
-    LONG prev = g_currentFps.exchange(fps, std::memory_order_relaxed);
-    if (prev == fps) return true;
+    const int resolvedFps = ResolveEffectiveTargetFps(fps);
+    LONG prev = g_currentFps.exchange(resolvedFps, std::memory_order_relaxed);
+    if (prev == resolvedFps) return true;
 
-    if (fps == 60) LogMsg("FPS -> 60 (RTSS Waitable-Timer Pacer, 0 .text writes)");
-    else if (fps == 0) LogMsg("FPS -> UNLIMITED (0 .text writes)");
-    else LogMsg("FPS -> %d (dt=%.6fs, RTSS Pacer, 0 .text writes)", fps, 1.0f / static_cast<float>(fps));
+    if (fps < 0) LogMsg("FPS -> AUTO(%d) matched to %luHz display (RTSS Pacer, 0 .text writes)",
+                        resolvedFps, static_cast<unsigned long>(g_displayRefreshHz.load(std::memory_order_relaxed)));
+    else if (resolvedFps == 60) LogMsg("FPS -> 60 (RTSS Waitable-Timer Pacer, 0 .text writes)");
+    else if (resolvedFps == 0) LogMsg("FPS -> UNLIMITED (0 .text writes)");
+    else LogMsg("FPS -> %d (dt=%.6fs, RTSS Pacer, 0 .text writes)", resolvedFps, 1.0f / static_cast<float>(resolvedFps));
     return true;
 }
 
@@ -10057,7 +10092,8 @@ static inline void SyncPboTexRing() noexcept {
         tl_pboTexRing.SetOps(ops);
         tl_pboOpsGen = gen;
     }
-    const bool want = g_nativeGlActive.load(std::memory_order_acquire) && g_hwCaps.hasBufferStorage;
+    const bool want = g_optPboTexRing.load(std::memory_order_acquire) &&
+                      g_nativeGlActive.load(std::memory_order_acquire) && g_hwCaps.hasBufferStorage;
     const int tier = g_cfgHardwareTier.load(std::memory_order_relaxed);
     const uint8_t pres = g_elasticPressureLevel.load(std::memory_order_relaxed);
     const size_t slotBytes = (tier <= 0 || pres >= 2u)
@@ -12034,7 +12070,21 @@ static inline void PromoteConfirmedColourCubeSamplers(const hs_gpu_compat::CcPro
     }
 }
 
+static inline bool ShouldBypassHeavyDrawHooks() noexcept {
+    return !g_optSpriteBatch.load(std::memory_order_relaxed) &&
+           g_visualClarityGrade.load(std::memory_order_relaxed) < 2 &&
+           g_hd2dMasterStr.load(std::memory_order_relaxed) <= 0.001f &&
+           !g_lookMatcher.IsCaptureArmed() &&
+           tl_ccRgbTracker.ShadowBytes() == 0u &&
+           !tl_spriteBatcher.HasPending() &&
+           !tl_uiBatcher.HasPending();
+}
+
 static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count) {
+    if (ShouldBypassHeavyDrawHooks()) {
+        if (g_origGlDrawArrays) g_origGlDrawArrays(mode, first, count);
+        return;
+    }
     if (tl_curLookProgRole == 2u && tl_curBoundFbo == 0u && tl_worldPostSeenThisFrame && !tl_gpuClarityAppliedThisFrame) {
         RunGpuClarityPreUiIfNeeded(false);
     }
@@ -12189,6 +12239,10 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
 }
 
 static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t type, const void* indices) {
+    if (ShouldBypassHeavyDrawHooks()) {
+        if (g_origGlDrawElements) g_origGlDrawElements(mode, count, type, indices);
+        return;
+    }
     if (tl_curLookProgRole == 2u && tl_curBoundFbo == 0u && tl_worldPostSeenThisFrame && !tl_gpuClarityAppliedThisFrame) {
         RunGpuClarityPreUiIfNeeded(false);
     }
@@ -19192,7 +19246,7 @@ void EnsureDefaultIni() {
         "enable_rpc_qos=1\n"
         "enable_async_save=0\n"
         "render_backend=auto\n"
-        "dxgi_flip_present=auto\n"
+        "dxgi_flip_present=off\n"
         "enable_vb_pool=1\n"
         "enable_sprite_batch=1\n"
         "enable_ime_shield=1\n"
@@ -19422,10 +19476,12 @@ DWORD WINAPI WorkerProc(LPVOID) {
     bool optAsyncSave = ReadIniInt(L"OPTIMIZE", L"enable_async_save", 0) != 0;
     wchar_t optBackendBuf[32] = L"auto";
     GetPrivateProfileStringW(L"OPTIMIZE", L"render_backend", L"auto", optBackendBuf, 32, g_iniPath.c_str());
-    wchar_t optDxgiFlipBuf[32] = L"auto";
-    GetPrivateProfileStringW(L"OPTIMIZE", L"dxgi_flip_present", L"auto", optDxgiFlipBuf, 32, g_iniPath.c_str());
+    wchar_t optDxgiFlipBuf[32] = L"off";
+    GetPrivateProfileStringW(L"OPTIMIZE", L"dxgi_flip_present", L"off", optDxgiFlipBuf, 32, g_iniPath.c_str());
     bool optVbPool = ReadIniInt(L"OPTIMIZE", L"enable_vb_pool", 1) != 0;
     bool optSpriteBatch = ReadIniInt(L"OPTIMIZE", L"enable_sprite_batch", 0) != 0;
+    bool optPboTexRing  = ReadIniInt(L"OPTIMIZE", L"enable_pbo_tex_ring", 0) != 0;
+    g_optPboTexRing.store(optPboTexRing, std::memory_order_release);
     bool optKleiFastPath = ReadIniInt(L"OPTIMIZE", L"enable_klei_fastpath", 0) != 0;
     g_optKleiFastPath.store(optKleiFastPath, std::memory_order_release);
     bool optImeShield = ReadIniInt(L"OPTIMIZE", L"enable_ime_shield", 1) != 0;
@@ -19449,9 +19505,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
     bool optCompatCanary     = ReadIniInt(L"COMPAT", L"enable_gl_canary_probe", 1) != 0;
     bool optBlackbox = ReadIniInt(L"TELEMETRY", L"enable_blackbox", 1) != 0;
     int  bbThreshMs = std::clamp(ReadIniInt(L"TELEMETRY", L"blackbox_threshold_ms", 25), 5, 500);
-    int initFps = ReadIniInt(L"FPS", L"target_fps", 240);
-    if (initFps < 0) initFps = 0;
-    if (initFps > 1000) initFps = 1000;
+    int initFps = ResolveEffectiveTargetFps(ReadIniInt(L"FPS", L"target_fps", -1));
     g_currentFps.store(initFps, std::memory_order_relaxed);
     g_skeletalTweenEnabled.store(optSkeletal ? 1 : 0, std::memory_order_relaxed);
     g_vfxSmoothEnabled.store(optVfxSmooth ? 1 : 0, std::memory_order_relaxed);

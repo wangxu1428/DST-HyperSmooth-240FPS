@@ -150,7 +150,7 @@ if not HS_CFG._crash_tb_hooked and type(GLOBAL.debug) == "table" and type(GLOBAL
 end
 
 local CFG_FILENAME = "dst_smooth_highfps_cfg"
-local FPS_PRESETS = { 60, 120, 144, 165, 240, 360, 0 }
+local FPS_PRESETS = { -1, 60, 120, 144, 165, 240, 360, 0 }
 local current_target_fps = HS_CFG.TARGET_FPS
 local current_visual_preset = HS_CFG.VISUAL_PRESET
 local custom_vis_flags = {
@@ -7962,7 +7962,14 @@ if type(AddComponentPostInit) == "function" then
 
         local orig_OnControl = pc.OnControl
         pc.OnControl = function(self, control, down, analog, ...)
-            local ret = orig_OnControl(self, control, down, analog, ...)
+            local ret
+            -- Guard against vanilla playercontroller.lua:677 crash (`self.inst.replica.inventory` nil during shard hop / mod transforms)
+            if self ~= nil and self.inst ~= nil and self.inst.replica ~= nil and self.inst.replica.inventory ~= nil then
+                ret = orig_OnControl(self, control, down, analog, ...)
+            elseif self ~= nil and self.inst ~= nil then
+                local ok, r = GLOBAL.pcall(orig_OnControl, self, control, down, analog, ...)
+                if ok then ret = r end
+            end
             if ret == true or not current_low_latency then
                 return ret
             end
