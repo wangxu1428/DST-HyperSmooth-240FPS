@@ -19248,9 +19248,10 @@ void EnsureDefaultIni() {
         "enable_async_save=0\n"
         "render_backend=auto\n"
         "dxgi_flip_present=off\n"
-        "enable_vb_pool=1\n"
-        "enable_sprite_batch=1\n"
+        "enable_vb_pool=0\n"
+        "enable_sprite_batch=0\n"
         "enable_ime_shield=1\n"
+        "ini_schema=2975\n"
         "hardware_tier=auto\n"
         "\n"
         "[VISUAL]\n"
@@ -19469,6 +19470,18 @@ DWORD WINAPI WorkerProc(LPVOID) {
     bool optSmoothGc = ReadIniInt(L"OPTIMIZE", L"smooth_lua_gc", 1) != 0;
     bool optFastSpatial = ReadIniInt(L"OPTIMIZE", L"fast_spatial_query", 1) != 0;
     bool optTexTimeSlice = ReadIniInt(L"OPTIMIZE", L"timeslice_tex_upload", 1) != 0;
+    const int iniSchema = ReadIniInt(L"OPTIMIZE", L"ini_schema", 0);
+    if (iniSchema < 2975) {
+        WritePrivateProfileStringW(L"OPTIMIZE", L"gl_state_cache", L"0", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"gl_uniform_cache", L"0", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"dxgi_flip_present", L"off", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"enable_vb_pool", L"0", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"enable_sprite_batch", L"0", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"enable_pbo_tex_ring", L"0", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"enable_klei_fastpath", L"0", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"ini_schema", L"2975", g_iniPath.c_str());
+        LogMsg("[COMPAT] Migrated legacy hypersmooth_plugin.ini (schema %d -> 2975) to 2.6-parity safe defaults.", iniSchema);
+    }
     bool optGlStateCache = ReadIniInt(L"OPTIMIZE", L"gl_state_cache", 0) != 0;
     bool optGlUniformCache = ReadIniInt(L"OPTIMIZE", L"gl_uniform_cache", 0) != 0;
     bool optFsNegCache = ReadIniInt(L"OPTIMIZE", L"enable_fs_neg_cache", 1) != 0;
