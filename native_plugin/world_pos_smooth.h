@@ -435,31 +435,11 @@ public:
                 outZ = tr.rendZ;
                 return false; // Exact resting coordinate reached -> zero drift!
             }
-            // Bounded damped micro-extrapolation across late snapshots (prevents 1-4 frame walking freezes
-            // while FPS remains high; smoothly asymptotes and never overshoots teleports or stops).
-            float exX = back.x, exY = back.y, exZ = back.z;
-            if (tr.count >= 2u) {
-                const SnapPoint& prev = tr.At(static_cast<uint8_t>(tr.count - 2u));
-                const double segDt = back.t - prev.t;
-                const double over  = playT - back.t;
-                if (segDt >= 0.004 && segDt <= 0.16 && over > 0.0) {
-                    const float vx = static_cast<float>((back.x - prev.x) / segDt);
-                    const float vy = static_cast<float>((back.y - prev.y) / segDt);
-                    const float vz = static_cast<float>((back.z - prev.z) / segDt);
-                    const float speedSq = vx * vx + vy * vy + vz * vz;
-                    if (speedSq > 1e-4f && speedSq <= 625.0f) { // <= 25 u/s normal movement
-                        const double tau = std::max(0.008, tr.period * 0.45);
-                        const double effOver = std::min(over, tr.period * 0.65);
-                        const float dampT = static_cast<float>(tau * (1.0 - std::exp(-effOver / tau)));
-                        exX = back.x + vx * dampT;
-                        exY = back.y + vy * dampT;
-                        exZ = back.z + vz * dampT;
-                    }
-                }
-            }
-            tr.rendX = exX;
-            tr.rendY = exY;
-            tr.rendZ = exZ;
+            // Converge directly to the exact latest snapshot when playT >= back.t
+            // (matches v2.6.0 stability; avoids boat/player/camera phase jitter from extrapolation).
+            tr.rendX = back.x;
+            tr.rendY = back.y;
+            tr.rendZ = back.z;
         } else {
             // Find bracketing snapshot segment [s0, s1]
             for (uint8_t i = 0u; i + 1u < tr.count; ++i) {

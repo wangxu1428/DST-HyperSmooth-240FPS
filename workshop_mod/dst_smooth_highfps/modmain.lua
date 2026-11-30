@@ -391,18 +391,18 @@ local PRESET_TUNE = {
         vignette = 0.00, grain = 0.00,
         vanilla_cc = 1.00, snow_cap = 1.00, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
     }),
-    -- Preset 1: Eye-Care HD (crisp BCAS + 1.0x LM + gentle bloom + High-DPI Detail, vanilla colors)
+    -- Preset 1: Eye-Care HD (crisp BCAS + 1.0x LM + gentle non-glaring bloom, vanilla brightness)
     [1] = MakePresetTune({
         sharp = 0.85, ink = 0.85, anti_ring = 0.90, dither = 1.00, mip_bias = -0.45,
-        bloom_str = 0.68, bloom_thresh = 0.04, bloom_knee = 0.55, bloom_chr = 0.10, bloom_prot = 0.85,
-        bloom_warmth = 0.15, bloom_spread = 0.50, bloom_compress = 0.10, glow_tail = 0.25,
+        bloom_str = 0.28, bloom_thresh = 0.55, bloom_knee = 0.35, bloom_chr = 0.06, bloom_prot = 0.90,
+        bloom_warmth = 0.10, bloom_spread = 0.40, bloom_compress = 0.25, glow_tail = 0.15,
         ao_str = 1.00, env_str = 0.00, dark_str = 0.00,
         surface_light = 0.00, shadow_density = 0.00, shadow_point_lights = 0, glint_str = 0.00,
         water_refl_str = 0.00, wind_sway_enabled = 0,
         anim_spline = 0.75, anim_crossfade = 55.00, sprite_detail = 0.65, ground_detail = 0.55,
         hitfeel_enabled = 1, hitfeel_hitstop = 0.85, hitfeel_recoil = 0.90, hitfeel_flash = 0.85, hitfeel_campunch = 0.75, hitfeel_vfx = 0.85,
         vfx_fire_embers = 0.85, vfx_ambient_motes = 0.70, vfx_footsteps = 0.80,
-        vol_lightrays = 0.70, vol_cloud_shade = 0.65, vol_canopy_shade = 0.55,
+        vol_lightrays = 0.00, vol_cloud_shade = 0.45, vol_canopy_shade = 0.45,
         vanilla_cc = 1.00, snow_cap = 1.00, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
     }),
     -- Preset 2: Cinematic Storybook Studio (BCAS + Warm ACES + 3D Relief Lighting + Velvety Ground Shadows + Ocean Caustics!)

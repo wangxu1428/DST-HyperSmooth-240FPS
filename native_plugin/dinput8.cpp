@@ -318,7 +318,7 @@ std::atomic<bool> g_optTexTimeSlice{true};
 std::atomic<bool> g_optAdaptiveShadowReuse{true};
 std::atomic<bool> g_optGlStateCache{true};
 std::atomic<bool> g_optGlUniformCache{true};
-std::atomic<bool> g_optSpriteBatch{true};
+std::atomic<bool> g_optSpriteBatch{false};
 std::atomic<bool> g_spriteBatchActive{false};
 std::atomic<uint32_t> g_sbShadersInjected{0};
 std::atomic<uint32_t> g_sbProgsLinked{0};
@@ -396,6 +396,7 @@ std::atomic<bool>         g_worldShadowFastRecv1Tap{false};
 std::atomic<uint64_t>                 g_kleiRenderCacheEpoch{1ULL};
 std::atomic<uint32_t>                 g_kleiFastOpsGen{0u};
 std::atomic<bool>                     g_kleiEpochHooksReady{false};
+std::atomic<bool>                     g_optKleiFastPath{false};
 std::atomic<bool>                     g_kleiApplyUniHooked{false};
 std::atomic<bool>                     g_kleiDrawPrimHooked{false};
 std::atomic<bool>                     g_kleiDrawIdxHooked{false};
@@ -2462,17 +2463,23 @@ static inline bool IsGridPlacerAnim(uint32_t layer, uint32_t orientMode, const v
 
 static inline bool IsStormScrollOverlayAnim(const Animation* anim) noexcept {
     if (anim == nullptr || anim->num_frames == 0u || anim->frames == nullptr) return false;
-    const AnimFrame& f0 = anim->frames[0];
-    if (f0.num_elements < 2u || f0.elements == nullptr) return false;
-    if (f0.elements[0].layer_hash != 0xE97E2A8Du) return false;
-    const uint32_t sh0 = f0.elements[0].symbol_hash;
-    // Full-screen scrolling tiled storm sheets (verified unique across all DST anim zips):
-    //   sand_over.zip      `dust_loop` (sym=0x95B3FF72, layer=0xE97E2A8D, 8 tiles)
-    //   moonstorm_over.zip `dust_loop` (sym=0xFB87AC44, layer=0xE97E2A8D, 8 tiles)
-    //   sand_over.zip / moonstorm_over.zip `blind_loop` (sym=0xCA990DE2, layer=0xE97E2A8D)
-    // Tiles move 33..110px/frame (> 48px dup-particle cap), tearing into wave seams / drifting
-    // transparent squares if partially interpolated -> pass through untouched to vanilla discrete frames.
-    return (sh0 == 0x95B3FF72u || sh0 == 0xFB87AC44u || sh0 == 0xCA990DE2u);
+    // NOTE: sand_over.zip `dust_loop` has num_elements == 0 on frame 0!
+    // Scan up to 16 frames to locate the first populated frame before checking layer/symbol hashes.
+    const uint32_t scanLimit = std::min<uint32_t>(anim->num_frames, 16u);
+    for (uint32_t fi = 0u; fi < scanLimit; ++fi) {
+        const AnimFrame& f = anim->frames[fi];
+        if (f.num_elements == 0u || f.elements == nullptr) continue;
+        if (f.elements[0].layer_hash != 0xE97E2A8Du) return false;
+        const uint32_t sh0 = f.elements[0].symbol_hash;
+        // Full-screen scrolling tiled storm sheets (verified unique across all DST anim zips):
+        //   sand_over.zip      `dust_loop` (sym=0x95B3FF72, layer=0xE97E2A8D, 8 tiles)
+        //   moonstorm_over.zip `dust_loop` (sym=0xFB87AC44, layer=0xE97E2A8D, 8 tiles)
+        //   sand_over.zip / moonstorm_over.zip `blind_loop` (sym=0xCA990DE2, layer=0xE97E2A8D)
+        // Tiles move 33..110px/frame (> 48px dup-particle cap), tearing into wave seams / drifting
+        // transparent/white rectangular blocks if partially interpolated -> pass through untouched to vanilla discrete frames.
+        return (sh0 == 0x95B3FF72u || sh0 == 0xFB87AC44u || sh0 == 0xCA990DE2u);
+    }
+    return false;
 }
 
 // General geometric detector for any mod/vanilla multi-tile scrolling UI/Overlay storm sheet
@@ -14530,7 +14537,8 @@ static inline void SyncKleiFastPath() noexcept {
     if (tl_kleiFastOpsGen == gen && gen != 0u) return;
     tl_kleiFastOpsGen = gen;
 
-    const bool epochReady = g_kleiEpochHooksReady.load(std::memory_order_acquire);
+    const bool epochReady = g_optKleiFastPath.load(std::memory_order_acquire) &&
+                            g_kleiEpochHooksReady.load(std::memory_order_acquire);
     tl_kleiFastPath.SetEnabled(epochReady);
 
     hs_klei_fastpath::GlUniformDispatchOps uops{};
@@ -19417,7 +19425,9 @@ DWORD WINAPI WorkerProc(LPVOID) {
     wchar_t optDxgiFlipBuf[32] = L"auto";
     GetPrivateProfileStringW(L"OPTIMIZE", L"dxgi_flip_present", L"auto", optDxgiFlipBuf, 32, g_iniPath.c_str());
     bool optVbPool = ReadIniInt(L"OPTIMIZE", L"enable_vb_pool", 1) != 0;
-    bool optSpriteBatch = ReadIniInt(L"OPTIMIZE", L"enable_sprite_batch", 1) != 0;
+    bool optSpriteBatch = ReadIniInt(L"OPTIMIZE", L"enable_sprite_batch", 0) != 0;
+    bool optKleiFastPath = ReadIniInt(L"OPTIMIZE", L"enable_klei_fastpath", 0) != 0;
+    g_optKleiFastPath.store(optKleiFastPath, std::memory_order_release);
     bool optImeShield = ReadIniInt(L"OPTIMIZE", L"enable_ime_shield", 1) != 0;
     {
         DEVMODEW dm{};

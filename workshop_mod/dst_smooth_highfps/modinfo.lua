@@ -10,6 +10,11 @@ name = L("HyperShade · 饥荒超帧与视觉引擎（原 HyperSmooth）", "DST 
 description = L([[
 纯客户端 240 帧骨骼/位移/影子/粒子/动态光源/镜头全场景补帧、Native OpenGL 硬件加速（完整兼容 Steam 社区界面）、世界空间独立 ShadowMask FBO 流体阴影与 360° 多光源篝火/提灯动态投影 + 沿岸实景平面水面倒影 + 真·白名单植被风动与穿行拨草、原生崩溃侦探与双屏防甩出鼠标锁、全参数实时画质光影工坊、视觉风格闭环（任意截图吸色拟合自有管线参数 → HS1 分享码）与 HS_EXT_V1 标准 Shader 扩展管线（全自动识别官方中英文语言并支持局内热切换）。
 
+【v2.9.7-beta4 测试版热更新】
+1. 渲染直通回归与虚影/地图图标修复：默认关闭实验性 2D/UI 合批与 Klei FastPath 缓存（保留 2.6 稳健渲染直通路径），彻底修复装 DLL 后批量预种植/预放置虚影消失、女工藏宝箱地图不显示以及水中木区域树冠重绘卡顿问题。
+2. 沙漠风暴滚动大白块修复：`IsStormScrollOverlayAnim` 改为扫描前 16 帧首个非空帧，解决 `sand_over.zip` `dust_loop` 第 0 帧为空导致漏检撕裂成白色矩形块滚动的问题。
+3. 划船与光照优化：移除位移微外推恢复 2.6 顺滑划船手感；收敛护眼预设过亮泛光，保持默认 100% 原版光照。请同步更新 `bin64/dinput8.dll` 至 `v2.9.7-beta4`（测试版）。
+
 【v2.9.7-beta3 测试版热更新】
 1. 沙尘暴/暴风雪透明方块与沙漠刷新波浪修复：补全 `sand_over` / `moonstorm_over` 的 `blind_loop` 拦截，升级多帧跨屏回绕检测并覆盖 `UI` + `Overlay` 双通道，修复原版沙尘暴与永不妥协暴风雪飘过透明方块及进沙漠波浪。
 2. 窗口化流畅度与走路微卡顿修复：`dxgi_flip_present` 默认改为 `auto`（窗口/无边框自动启用独立翻转绕过 DWM 抖动），实体位移平滑新增有界阻尼微外推，解决高帧率下走路一顿一顿。
@@ -50,6 +55,11 @@ description = L([[
 ]], [[
 Pure client-side 240Hz full-scene interpolation, Native OpenGL (ES2 + Steam Overlay compatibility), World-Space ShadowMask FBO fluid shadows with 360-deg Top-3 campfire/lantern dynamic point shadows, coastal-only true planar water reflections, strict tag-whitelisted GPU foliage wind-sway & player parting wake, zero-heap Crash Detective + safe Dual-Monitor Cursor Lock, real-time Visual & Lighting Studio with 6 built-in curated presets, Visual Closed-Loop (any reference screenshot -> HyperShade owned capability whitelist -> transactional HS1 share code), and the HS_EXT_V1 Shader Extension Platform.
 
+[v2.9.7-beta4 Beta Hotfix]
+1. 2.6-Parity Direct Render Path (Placement Ghosts / Map Icons / Watertree Canopy Fix): disabled experimental SpriteBatch/UiBatch and Klei FastPath by default to eliminate uniform state desync and canopy flush stalls, restoring placement ghosts, Winona stash map icons, and smooth watertree performance.
+2. Sandstorm White Rectangular Blocks Fix: IsStormScrollOverlayAnim now scans up to 16 frames to catch sand_over.zip `dust_loop` (whose frame 0 is empty).
+3. Smooth Boating & Lighting Parity: removed world-pos micro-extrapolation for jitter-free boating and toned down Eye-Care HD bloom glare while keeping Vanilla Pure default; please update bin64/dinput8.dll to v2.9.7-beta4 (Beta).
+
 [v2.9.7-beta3 Beta Hotfix]
 1. Storm Transparent Squares & Desert Refresh Wave Fix: added blind_loop guard and upgraded 16-frame wrap-around detection across both UI and Overlay channels, fixing drifting transparent squares in vanilla sandstorms / Uncompromising Mode blizzards and desert entry waves.
 2. Windowed Smoothness & Walking Stutter Fix: dxgi_flip_present now defaults to auto (DXGI Independent Flip bypasses DWM stutter in windowed/borderless mode), plus bounded damped micro-extrapolation in world-position smoothing to eliminate high-FPS walking hitches.
@@ -89,7 +99,7 @@ Pure client-side 240Hz full-scene interpolation, Native OpenGL (ES2 + Steam Over
    - 1-click "Presets" gallery panel (Vanilla Pure / Eye-Care HD / Cinematic Storybook / Crisp Daylight / Cozy Firelight / Misty Canopy — 100% original HyperShade looks, editable & 1-click Undo); Vanilla Pure strictly keeps stock 0.25x BloomSampler & Magiluminescence brightness with zero added visual effects.
 ]])
 author = "Hakimi Tech Lab"
-version = "2.9.7-beta3"
+version = "2.9.7-beta4"
 dnh_github = "wangxu1428/DST-HyperSmooth-240FPS"
 dnh_github_asset = "dinput8.dll"
 
