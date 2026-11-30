@@ -6,110 +6,26 @@ local function L(zh, en)
     return en
 end
 
-name = L("HyperShade · 饥荒超帧与视觉引擎（原 HyperSmooth）", "DST HyperShade — 240FPS & Visual Engine (formerly HyperSmooth)")
+name = L("HyperSmooth · 饥荒超帧丝滑纯净引擎", "DST HyperSmooth — Pure FPS & Motion Engine")
 description = L([[
-纯客户端 240 帧骨骼/位移/影子/粒子/动态光源/镜头全场景补帧、Native OpenGL 硬件加速（完整兼容 Steam 社区界面）、世界空间独立 ShadowMask FBO 流体阴影与 360° 多光源篝火/提灯动态投影 + 沿岸实景平面水面倒影 + 真·白名单植被风动与穿行拨草、原生崩溃侦探与双屏防甩出鼠标锁、全参数实时画质光影工坊、视觉风格闭环（任意截图吸色拟合自有管线参数 → HS1 分享码）与 HS_EXT_V1 标准 Shader 扩展管线（全自动识别官方中英文语言并支持局内热切换）。
+《饥荒联机版》纯客户端零玩法分歧 · 纯净超帧与流畅度引擎（Pure Performance Edition · 零画质修改 / 零着色器接管）。
+QQ 交流与反馈群：978808336
 
-【v2.9.7-beta5 测试版热更新 · 60~165Hz 极致丝滑专项】
-1. 原版热路径零负担旁路 & PBO 异步贴图回归直传：默认原版纯净模式下直接跳过渲染期重型特效检查，并默认关闭激进 PBO 异步压缩纹理环（彻底修复部分显卡人物/树木丢失贴图变深灰方块的问题），大幅提升水中木与大基地 1% Low 稳帧表现。
-2. 智能匹配显示器刷新率（默认推荐）：新增 `Auto Match Display Hz` 选项（60/75Hz 屏自动对齐 2× 整数倍 120/150 FPS，120/144/165/240Hz 屏精确 1:1 锁定），消除非整数倍微撕裂并减少无效空转。
-3. 骨骼动画防闪跳升级：新增跨 `layer_hash` 换装/转身最近元素匹配兜底，消除快速转向或切换手持工具时偶发的 1 帧闪跳。请同步更新 `bin64/dinput8.dll` 至 `v2.9.7-beta5`。
-
-【v2.9.7-beta4 测试版热更新】
-1. 渲染直通回归与虚影/地图图标修复：默认关闭实验性 2D/UI 合批与 Klei FastPath 缓存（保留 2.6 稳健渲染直通路径），彻底修复装 DLL 后批量预种植/预放置虚影消失、女工藏宝箱地图不显示以及水中木区域树冠重绘卡顿问题。
-2. 沙漠风暴滚动大白块修复：`IsStormScrollOverlayAnim` 改为扫描前 16 帧首个非空帧，解决 `sand_over.zip` `dust_loop` 第 0 帧为空导致漏检撕裂成白色矩形块滚动的问题。
-3. 划船与光照优化：移除位移微外推恢复 2.6 顺滑划船手感；收敛护眼预设过亮泛光，保持默认 100% 原版光照。请同步更新 `bin64/dinput8.dll` 至 `v2.9.7-beta4`（测试版）。
-
-【v2.9.7-beta3 测试版热更新】
-1. 沙尘暴/暴风雪透明方块与沙漠刷新波浪修复：补全 `sand_over` / `moonstorm_over` 的 `blind_loop` 拦截，升级多帧跨屏回绕检测并覆盖 `UI` + `Overlay` 双通道，修复原版沙尘暴与永不妥协暴风雪飘过透明方块及进沙漠波浪。
-2. 窗口化流畅度与走路微卡顿修复：`dxgi_flip_present` 默认改为 `auto`（窗口/无边框自动启用独立翻转绕过 DWM 抖动），实体位移平滑新增有界阻尼微外推，解决高帧率下走路一顿一顿。
-3. 调度与滤镜优化：新增混合架构核心调度遥测、可逆月岛/风暴遮罩滤镜与静止实体短路优化，请同步更新 `bin64/dinput8.dll` 至 `v2.9.7-beta3`（测试版）。
-
-【v2.9.7-beta2 测试版热更新】
-1. 通用 GPU 驱动兼容与 ColourCube 自适配：新增 4 层兼容保护与启动 Canary 自检，修复部分显卡/滤镜下人物与建筑黑体、串色问题。
-2. 智能中文输入法防抢键（IME Shield）：局内自动屏蔽输入法防 WASD 失灵，打开聊天/控制台/木牌秒恢复，切屏粘键自动复位。
-3. LuaJIT2 冲突自动退让：检测到外源 LuaJIT2 时自动退让原生 GC 钩子，避免双开启动存档崩溃。
-4. 新增英文版一键安装脚本（OneClick_Install_Update.bat），请同步更新 `bin64/dinput8.dll` 至 `v2.9.7-beta2`（测试版）。
-
-【v2.9.7-beta1 测试版热更新】
-1. v4.0 Phase 1–5 原生渲染与流送引擎：新增同上下文 3 帧持久一致 PBO 异步贴图上传环、双线程无锁卡顿栈采样、无阻塞 `glGetError`/`glGenTextures` 预分配池、SSE2 向量化与 65520 顶点上限精灵合批、Mode-4 零阻塞环形上传、Klei 64 槽 `VertexDecl::Apply` 硬件直连与 `UiBatcher` 零回读优化，大幅降低大基地转动视角与跑图卡顿。
-2. GPU Compute 清晰度分级 & 三档硬件性能档位：支持原版 / 1080P 清晰 / UltraHD 计算锐化 / BluRay 虚拟 4K 四档切换（附 360 帧 / 2.0ms 滞回防抖与实时 GPU 遥测），配合低配 / 均衡 / 狂暴三档硬件策略一键调度。
-3. 行为学（ActionQueuer）兼容与 Lua 热路径减负：框选操作期间自动避让低延迟点击刷新，消除行为学框选引发的输入与键盘异常；体积光雾（hs_vollight）改为三相交错流式扫描、`distancefade` 零分配防闪烁、隐藏制作栏延迟重构、`FastDataDumper` 客户端/本地建房加速，并升级 `c_hsprof()` 支持按模组耗时归因。
-4. DNH 伴侣支持与 DLL 升级提示：已声明 `dnh_github` 托管元数据；完整体验本版本 Phase 1–5 原生引擎加速与 Compute 清晰度请同步更新 `bin64/dinput8.dll` 至 `v2.9.7-beta1`（旧版 `2.9.6` DLL 会自动降级运行但无新增原生优化）。
-
-【v2.9.6 紧急热修】
-1. 修复部分显卡环境下贴图槽位越界导致的整屏异常发红（类似强行戴鼹鼠帽），并修复鼹鼠帽/夜视/启迪冠升级月亮滤镜与画质预设冲突串色的问题。
-2. 修复全局帧率偏低回退：默认关闭实验性 DXGI 翻转模式、恢复现代 A 卡（OpenGL 4.5+）走原生 OpenGL、消除原版纯净档位每帧冗余同步与着色彩蛋开销。
-3. 修复复杂高密度场景（如神话青竹洲）动作补帧静默失效问题：动作过渡池扩容至 512、修复单帧毛刺误降级并提升密集场景补帧预算。
-4. 修复耕地水分变化时的画面频闪：自动直通进度驱动的世界叠加动画（如耕地湿度/养分覆盖层）。
-5. 修复基地种植时拉网格对齐辅助导致严重掉帧的问题。
-
-【v2.9.5 全栈演进更新（HyperShade 视觉闭环 + M1 性能 + M2 工具 + M3 水面倒影 + M4 白名单风动 + 多光源动态投影）】
-1. 视觉风格闭环（零外部部件 · 内置原生特征分析）：
-   - 玩家只需 Win+Shift+S 截图或复制任意参考图片（ReShade、其他游戏、参考画面），在分享卡片点击「吸取剪贴板截图」或控制台输入 c_hslook()，即可在后台线程自动解码缩放并提取 Oklab 视觉特征，严格映射至 HyperShade 自有可控管线参数白名单，一键生成可复现参数状态、可滑块微调、可一键撤销的 HS1- 分享码（仅基于用户提供图片提取视觉统计特征，不读取/复制任何第三方模组着色器、素材或代码）。
-2. 360° 多光源近场动态投影（最多 3 盏篝火/火坑/提灯/星杖/火把）：
-   - 夜晚/洞穴绕火源移动时，合批建筑与蒙皮树木/生物的影子同步 360° 实时背离火源旋转并随距离自然拉长衰减；黄昏与满月自动平滑交接日/月平行影，零额外 FBO 显存占用。
-3. 沿岸真·平面水面倒影（M3 · 内陆/洞穴 0 开销）：
-   - 独立 512×512 RGBA8+DEPTH16 双缓冲透视精确平面倒影 FBO，仅当帧内出现海洋绘制时按需激活（内陆与洞穴 0 Draw / 0.00ms），与原生海浪噪声波纹同步扭曲并自动接入原版光照图；默认 0% 纯净原版。
-4. 真·白名单植被微风摇曳 & 玩家穿行分浪拨草（M4 · 100% 刚体建筑防果冻）：
-   - 严格通过官方植物/树木标签白名单 + L1 缓存 16KB 量化空间哈希在 GPU 顶点阶段驱动草丛/树苗/浆果丛/芦苇微风与穿行拨草、树木仅树冠随风摇曳且与树影同相位锁步，建筑/墙体/玩家 100% 刚体不动。
-5. 渲染状态去重加速 + 崩溃侦探 + 双屏防甩出鼠标锁（M1 + M2）：
-   - Stencil/PolygonOffset 纳入 GL 状态缓存消除多余合批打断，崩溃自动生成中英双语 hypersmooth_crash_report.txt；Tab 1 与 c_hsclip() 支持双屏防甩出鼠标锁（ESC/控制台/切屏/崩溃 100% 自动解锁）。
-6. 内置 6 套官方实调预设面板 + 100% 原版纯净保障：
-   - 面板顶部与简易模式一键打开「预设面板」（原版纯净 / 护眼高清 / 电影绘本 / 清透日系 / 篝火暖夜 / 林间晨雾，全套原创调试档位，支持一键撤销与滑块微调）；选择「原版纯净」时严格保持原版 0.25× 泛光采样与魔光护符/火光原生亮度，不附加任何画面改动。
+■ 为什么选择纯净版？
+彻底剥离一切 OpenGL/Shader/合批/后处理修改，100% 保持游戏原版原生渲染管线，从根源上杜绝任何贴图消失、黑灰块、色块或屏闪，全心全意专注“极致流畅与顺滑”：
+1. 全场景高刷补帧：突破官方 60 帧上限，默认智能匹配显示器刷新率（60/75Hz 屏自动对齐 2× 120/150 FPS，120/144/165/240Hz 屏精确 1:1 锁定），骨骼/位移/影子/动态光源/粒子/镜头同步插值。
+2. 低延迟与防卡顿：1 帧硬件低延迟 + 240Hz 急甩点击防漏 + WASD 即时响应 + libdeflate 极速加载 + 树冠/制作栏/输入采样零冗余减负 + 上下洞穴免重加载。
+3. 重要提示：完整体验超帧与补帧加速需将最新版纯净版 `bin64/dinput8.dll` 放入游戏根目录 `bin64` 文件夹内。
 ]], [[
-Pure client-side 240Hz full-scene interpolation, Native OpenGL (ES2 + Steam Overlay compatibility), World-Space ShadowMask FBO fluid shadows with 360-deg Top-3 campfire/lantern dynamic point shadows, coastal-only true planar water reflections, strict tag-whitelisted GPU foliage wind-sway & player parting wake, zero-heap Crash Detective + safe Dual-Monitor Cursor Lock, real-time Visual & Lighting Studio with 6 built-in curated presets, Visual Closed-Loop (any reference screenshot -> HyperShade owned capability whitelist -> transactional HS1 share code), and the HS_EXT_V1 Shader Extension Platform.
+Pure client-side, 100% gameplay-safe FPS & Smooth Motion Engine for Don't Starve Together (Pure Performance Edition — zero shader/visual overrides).
+QQ Community & Support: 978808336
 
-[v2.9.7-beta5 Beta Hotfix]
-1. Zero-Overhead Vanilla Draw Bypass & Direct Texture Upload: skips heavy per-draw checks in Vanilla Pure mode and disables aggressive PBO compressed-texture ring by default (fixing missing/grey-block trees and character models on sensitive GPUs).
-2. Auto Match Display Hz (Default): matches 60/75Hz displays at 2x (120/150 FPS) and locks 120/144/165/240Hz displays 1:1 to eliminate tearing and wasted heat.
-3. Anti-Flicker Bone Match & Stability Guard: added cross-layer symbol_hash bone fallback; restored dxgi_flip_present default to off to eliminate screen flicker; added replica.inventory nil-guard on PlayerController:OnControl. Update bin64/dinput8.dll to v2.9.7-beta5.
-
-[v2.9.7-beta4 Beta Hotfix]
-1. 2.6-Parity Direct Render Path (Placement Ghosts / Map Icons / Watertree Canopy Fix): disabled experimental SpriteBatch/UiBatch and Klei FastPath by default to eliminate uniform state desync and canopy flush stalls, restoring placement ghosts, Winona stash map icons, and smooth watertree performance.
-2. Sandstorm White Rectangular Blocks Fix: IsStormScrollOverlayAnim now scans up to 16 frames to catch sand_over.zip `dust_loop` (whose frame 0 is empty).
-3. Smooth Boating & Lighting Parity: removed world-pos micro-extrapolation for jitter-free boating and toned down Eye-Care HD bloom glare while keeping Vanilla Pure default; please update bin64/dinput8.dll to v2.9.7-beta4 (Beta).
-
-[v2.9.7-beta3 Beta Hotfix]
-1. Storm Transparent Squares & Desert Refresh Wave Fix: added blind_loop guard and upgraded 16-frame wrap-around detection across both UI and Overlay channels, fixing drifting transparent squares in vanilla sandstorms / Uncompromising Mode blizzards and desert entry waves.
-2. Windowed Smoothness & Walking Stutter Fix: dxgi_flip_present now defaults to auto (DXGI Independent Flip bypasses DWM stutter in windowed/borderless mode), plus bounded damped micro-extrapolation in world-position smoothing to eliminate high-FPS walking hitches.
-3. Scheduler & Filter Polish: hybrid CPU scheduler telemetry, reversible lunacy/storm overlay filter, and stationary entity short-circuit; please update bin64/dinput8.dll to v2.9.7-beta3 (Beta).
-
-[v2.9.7-beta2 Beta Hotfix]
-1. Generic GPU Driver Compat & ColourCube Self-Adapter: 4-layer driver compatibility guard + startup Canary check fixing dark/corrupted sprites and colour filter glitches on sensitive drivers.
-2. Smart CJK IME Shield & Focus Self-Heal: suppresses IME during gameplay so WASD never locks up, restores immediately in chat/console/signs, and flushes stuck modifiers on Alt-Tab.
-3. Foreign LuaJIT2 Auto-Yield: detects LuaJIT2 and safely yields native GC hooks to prevent world-load crashes.
-4. Added English OneClick_Install_Update.bat; please update bin64/dinput8.dll to v2.9.7-beta2 (Beta).
-
-[v2.9.7-beta1 Beta Hotfix]
-1. v4.0 Phase 1-5 Native Rendering & Streaming Engine: 3-frame in-context persistent-coherent PBO async texture upload ring, lockless dual-thread hitch stack sampler, non-blocking glGetError & PreallocTexIdPool, SSE2-vectorized SpriteBatcher with 65520-vertex ceiling, Mode-4 non-blocking ring uploads, direct Klei 64-slot VertexDecl::Apply fastpath, and zero-readback UiBatcher optimization to slash mega-base camera rotation and movement hitches.
-2. GPU Compute Clarity Grades & 3 Hardware Performance Tiers: Vanilla / 1080p Clarity / UltraHD Compute / BluRay Virtual-4K grades (with 360-frame / 2.0ms hysteresis and live GPU telemetry) paired with Low / Balanced / Unleashed hardware tiers.
-3. ActionQueuer Compatibility & Lua Hot-Path Savings: Automatically defers low-latency click refresh during ActionQueuer box selection (fixing input/keyboard glitches), 3-phase staggered hs_vollight spatial streaming, zero-alloc distancefade, deferred hidden crafting rebuilds, client/host FastDataDumper acceleration, and per-mod attribution in c_hsprof().
-4. DNH Companion Support: Declared dnh_github metadata; update bin64/dinput8.dll to v2.9.7-beta1 for full Phase 1-5 native acceleration and GPU Compute Clarity (older 2.9.6 DLL degrades safely without the new native features).
-
-[v2.9.6 Hotfix]
-1. Fixed abnormal red-screen tint (texture unit bounds guard for ShadowMask/WaterRefl) and preserved special vision / upgraded Enlightened Crown lunacy ColourCube filters.
-2. Fixed baseline FPS regression: DXGI flip-present now defaults to off, modern AMD GPUs (OpenGL 4.5+) stay on Native OpenGL, and Preset 0 steady-state per-frame sync overhead is eliminated.
-3. Fixed silent animation interpolation fallback in dense scenes (e.g., Myth Words Bamboo Island): 4x pose crossfade pool (512), spike-clamped sampler, and raised shedding thresholds.
-4. Fixed farm soil moisture overlay flicker by bypassing SetPercent-driven world overlays and settling finished tracks.
-5. Fixed severe FPS drop during base planting grid-helper sweeps in Placer:UpdateAxisAlignedHelpers.
-
-[v2.9.5 Full-Stack Milestone (HyperShade Visual Closed-Loop + Built-In Preset Gallery + M1-M4 + Multi-Light Shadows)]
-1. Visual Closed-Loop (Zero External Tools - Built into dinput8.dll):
-   - Copy any screenshot or image file (Win+Shift+S / Ctrl+C / ReShade / other games / reference art) and click "Match Clipboard" (or run c_hslook()) to analyze Oklab tonal/color features on a background thread and fit ONLY HyperShade's owned controllable pipeline parameters into a transactional HS1- share code (reproducible parameter state, editable sliders, 1-click Undo; never reads or copies third-party mod shaders, assets, or code).
-2. 360-Degree Top-3 Near-Field Point-Light Shadows (Campfires, Firepits, Lanterns, Starcallers, Torches):
-   - Radial 360-deg shadows for batched & skinned entities with smooth dusk/full-moon cross-fade, GL_MAX on Native GL & strength-prioritized DEPTH16 on ANGLE D3D9, and zero extra FBO VRAM.
-3. True Planar Water Reflections (M3 - 0.00ms Inland & in Caves):
-   - Dedicated 512x512 RGBA8+DEPTH16 ping-pong perspective-exact planar reflection FBO active ONLY on coastal ocean frames, wave-distorted via native ocean noise and lit by the game lightmap (default 0% in Vanilla Pure).
-4. Strict Tag-Whitelist Foliage Wind-Sway & Player Parting Wake (M4 - 100% Rigid Buildings):
-   - 16KB L1-cache O(1) spatial hash fed by official plant/tree tags (strictly excluding structures/walls/chests/players) driving GPU vertex sway & grass wake phase-locked to tree shadows; instant 0ms zero-out on Preset 0.
-5. State-Cache Stencil/PolyOff Dedup + Crash Detective + Dual-Monitor Cursor Lock (M1 + M2):
-   - Eliminates redundant Stencil/PolygonOffset batch flushes; writes bilingual hypersmooth_crash_report.txt with module+RVA stack & Lua Mod blame; opt-in ClipCursor in Tab 1 / c_hsclip() with guaranteed auto-unlock on Pause/Console/Alt+Tab/Crash.
-6. Built-In 6-Preset Curated Gallery + 100% Untouched Vanilla Pure:
-   - 1-click "Presets" gallery panel (Vanilla Pure / Eye-Care HD / Cinematic Storybook / Crisp Daylight / Cozy Firelight / Misty Canopy — 100% original HyperShade looks, editable & 1-click Undo); Vanilla Pure strictly keeps stock 0.25x BloomSampler & Magiluminescence brightness with zero added visual effects.
+1. Full-Scene High-Refresh Interpolation: Unlocks the 60 FPS cap and auto-matches your display refresh rate (2x on 60/75Hz, 1:1 on 120/144/165/240Hz), co-interpolating 2D skeletons, world positions, shadows, dynamic lights, particles, and camera.
+2. Zero Visual / Shader Hooks: Keeps 100% stock DST rendering with zero texture, shader, or batching overrides for maximum compatibility on all GPUs and laptops.
+3. Low-Latency & Anti-Hitch: 1-frame reflex, 240Hz click rescue, instant WASD movement, fast libdeflate loading, and zero-churn Lua optimizations. Place the latest Pure `dinput8.dll` into `bin64/` for full native acceleration.
 ]])
 author = "Hakimi Tech Lab"
-version = "2.9.7-beta5"
+version = "2.9.7-pure"
 dnh_github = "wangxu1428/DST-HyperSmooth-240FPS"
 dnh_github_asset = "dinput8.dll"
 

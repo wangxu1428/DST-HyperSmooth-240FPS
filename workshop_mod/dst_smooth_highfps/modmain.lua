@@ -42,35 +42,20 @@ end
 
 local HS_CFG = {}
 HS_CFG.TARGET_FPS = GetModConfigData("target_fps")
-if type(HS_CFG.TARGET_FPS) ~= "number" then HS_CFG.TARGET_FPS = 240 end
-HS_CFG.VISUAL_PRESET = GetModConfigData("visual_preset")
-if type(HS_CFG.VISUAL_PRESET) ~= "number" then HS_CFG.VISUAL_PRESET = 0 end
-if HS_CFG.VISUAL_PRESET < 0 or HS_CFG.VISUAL_PRESET > 3 then HS_CFG.VISUAL_PRESET = 0 end
-
--- Player-First: 10 independent per-effect toggles (ALL default OFF -> 100% Vanilla Pure out of the box!)
-HS_CFG.CFG_VIS_AF16         = GetModConfigData("visual_af16") == true
-HS_CFG.CFG_VIS_LIGHTMAP     = GetModConfigData("visual_full_lightmap") == true
-HS_CFG.CFG_VIS_CAS          = GetModConfigData("visual_cas") == true
-HS_CFG.CFG_VIS_AO           = GetModConfigData("visual_contact_ao") == true
-HS_CFG.CFG_VIS_ENV          = GetModConfigData("visual_calm_env") == true
-HS_CFG.CFG_VIS_SOFT_BLOOM   = GetModConfigData("visual_soft_bloom") == true
-HS_CFG.CFG_VIS_TONE         = GetModConfigData("visual_storybook_tone") == true
-HS_CFG.CFG_VIS_MIP_SHARP    = GetModConfigData("visual_mip_sharp") == true
-HS_CFG.CFG_VIS_DARK         = GetModConfigData("visual_dark_clarity") == true
-HS_CFG.CFG_VIS_CLEAN_FILTER = GetModConfigData("visual_clean_filter") == true
-HS_CFG.CFG_VIS_MASK = (HS_CFG.CFG_VIS_AF16 and 1 or 0)
-    + (HS_CFG.CFG_VIS_LIGHTMAP and 2 or 0)
-    + (HS_CFG.CFG_VIS_CAS and 4 or 0)
-    + (HS_CFG.CFG_VIS_AO and 8 or 0)
-    + (HS_CFG.CFG_VIS_ENV and 16 or 0)
-    + (HS_CFG.CFG_VIS_SOFT_BLOOM and 32 or 0)
-    + (HS_CFG.CFG_VIS_TONE and 64 or 0)
-    + (HS_CFG.CFG_VIS_MIP_SHARP and 128 or 0)
-    + (HS_CFG.CFG_VIS_DARK and 256 or 0)
-    + (HS_CFG.CFG_VIS_CLEAN_FILTER and 512 or 0)
-if HS_CFG.VISUAL_PRESET == 0 and HS_CFG.CFG_VIS_MASK > 0 then
-    HS_CFG.VISUAL_PRESET = 3 -- User enabled individual switches in Mod Config -> honor Custom mode directly!
-end
+if type(HS_CFG.TARGET_FPS) ~= "number" then HS_CFG.TARGET_FPS = -1 end
+-- Pure Performance Edition: all visual overrides permanently locked to Vanilla (0 / false).
+HS_CFG.VISUAL_PRESET = 0
+HS_CFG.CFG_VIS_AF16         = false
+HS_CFG.CFG_VIS_LIGHTMAP     = false
+HS_CFG.CFG_VIS_CAS          = false
+HS_CFG.CFG_VIS_AO           = false
+HS_CFG.CFG_VIS_ENV          = false
+HS_CFG.CFG_VIS_SOFT_BLOOM   = false
+HS_CFG.CFG_VIS_TONE         = false
+HS_CFG.CFG_VIS_MIP_SHARP    = false
+HS_CFG.CFG_VIS_DARK         = false
+HS_CFG.CFG_VIS_CLEAN_FILTER = false
+HS_CFG.CFG_VIS_MASK         = 0
 
 HS_CFG.SKELETAL_TWEEN = GetModConfigData("skeletal_tween")
 if HS_CFG.SKELETAL_TWEEN == nil then HS_CFG.SKELETAL_TWEEN = true end
@@ -2603,162 +2588,7 @@ end
 --    - Every effect is independently toggleable (Mod Config or live c_hsopt)
 --    - Disabling restores 100% vanilla rendering cleanly
 --------------------------------------------------------------------------------
-if type(modimport) == "function" then
-    pcall(modimport, "hs_ext")
-    pcall(modimport, "hs_vfx")
-    pcall(modimport, "hs_vollight")
-end
-
-local function ResolveModShaderPath(rel)
-    local rfp = rawget(GLOBAL, "resolvefilepath")
-    if type(rfp) == "function" then
-        local ok, resolved = pcall(rfp, rel)
-        if ok and type(resolved) == "string" and #resolved > 0 then
-            return resolved
-        end
-    end
-    return (MODROOT or "") .. rel
-end
-
-if type(AddModShadersInit) == "function" and type(AddModShadersSortAndEnable) == "function" then
-    AddModShadersInit(function()
-        local net = rawget(GLOBAL, "TheNet")
-        if net and net.IsDedicated and net:IsDedicated() then return end
-        local pp = rawget(GLOBAL, "PostProcessor")
-        local ppe = rawget(GLOBAL, "PostProcessorEffects")
-        local se = rawget(GLOBAL, "SamplerEffects")
-        local uv = rawget(GLOBAL, "UniformVariables")
-        local SS = rawget(GLOBAL, "SamplerSizes")
-        local SCM = rawget(GLOBAL, "SamplerColourMode")
-        local SEB = rawget(GLOBAL, "SamplerEffectBase")
-        local FM = rawget(GLOBAL, "FILTER_MODE")
-        local MFM = rawget(GLOBAL, "MIP_FILTER_MODE")
-        local WM = rawget(GLOBAL, "WRAP_MODE")
-        if not (pp and ppe and se and uv and SS and SCM and SEB and FM and MFM and WM) then
-            return
-        end
-
-        local ok_build = pcall(function()
-            local sh_down  = ResolveModShaderPath("shaders/hs_kawase_down.ksh")
-            local sh_up    = ResolveModShaderPath("shaders/hs_kawase_up.ksh")
-            local sh_bloom = ResolveModShaderPath("shaders/hs_postprocess_bloom.ksh")
-            local sh_final = ResolveModShaderPath("shaders/hs_visual_final.ksh")
-
-            -- Fluid Shadow Engine v2: upgrade BloomSampler from Klei's coarse 0.25x (480x270 = 4x4 texel stepping)
-            -- to crisp 1.0x (16x pixel density) or 0.5x so sun drift & foliage sway slide smoothly with zero stutter!
-            -- Costs 0.00ms when Preset 0 + Bloom OFF (BloomSampler pass is skipped by engine).
-            SyncBloomSamplerResolution(pp)
-
-            uv.HS_BLOOM_PARAMS  = pp:AddUniformVariable("HS_BLOOM_PARAMS", 4)
-            uv.HS_BLOOM_EX      = pp:AddUniformVariable("HS_BLOOM_EX", 4)
-            uv.HS_BLOOM_FX      = pp:AddUniformVariable("HS_BLOOM_FX", 4)
-            uv.HS_BLOOM_SUN     = pp:AddUniformVariable("HS_BLOOM_SUN", 4)
-            uv.HS_VISUAL_PARAMS = pp:AddUniformVariable("HS_VISUAL_PARAMS", 4)
-            uv.HS_SHARP_EX      = pp:AddUniformVariable("HS_SHARP_EX", 4)
-            uv.HS_SHARP_PRO     = pp:AddUniformVariable("HS_SHARP_PRO", 4)
-            uv.HS_AURA_EX       = pp:AddUniformVariable("HS_AURA_EX", 4)
-            uv.HS_GRADE_A       = pp:AddUniformVariable("HS_GRADE_A", 4)
-            uv.HS_GRADE_B       = pp:AddUniformVariable("HS_GRADE_B", 4)
-            uv.HS_GRADE_C       = pp:AddUniformVariable("HS_GRADE_C", 4)
-            uv.HS_CDL_S         = pp:AddUniformVariable("HS_CDL_S", 4)
-            uv.HS_CDL_O         = pp:AddUniformVariable("HS_CDL_O", 4)
-            uv.HS_CDL_P         = pp:AddUniformVariable("HS_CDL_P", 4)
-            uv.HS_SHADOW_CFG    = pp:AddUniformVariable("HS_SHADOW_CFG", 4)
-
-            se.HS_KawaseDown1 = pp:AddSamplerEffect(sh_down, SS.Relative, 0.5, 0.5, SCM.RGB, SEB.BloomSampler)
-            pp:SetEffectUniformVariables(se.HS_KawaseDown1, uv.SAMPLER_PARAMS)
-            pp:SetSamplerEffectState(se.HS_KawaseDown1, WM.CLAMP_TO_EDGE)
-            pp:SetSamplerEffectFilter(se.HS_KawaseDown1, FM.LINEAR, FM.LINEAR, MFM.NONE)
-
-            se.HS_KawaseDown2 = pp:AddSamplerEffect(sh_down, SS.Relative, 0.25, 0.25, SCM.RGB, SEB.Shader, se.HS_KawaseDown1)
-            pp:SetEffectUniformVariables(se.HS_KawaseDown2, uv.SAMPLER_PARAMS)
-            pp:SetSamplerEffectState(se.HS_KawaseDown2, WM.CLAMP_TO_EDGE)
-            pp:SetSamplerEffectFilter(se.HS_KawaseDown2, FM.LINEAR, FM.LINEAR, MFM.NONE)
-
-            se.HS_KawaseDown3 = pp:AddSamplerEffect(sh_down, SS.Relative, 0.125, 0.125, SCM.RGB, SEB.Shader, se.HS_KawaseDown2)
-            pp:SetEffectUniformVariables(se.HS_KawaseDown3, uv.SAMPLER_PARAMS)
-            pp:SetSamplerEffectState(se.HS_KawaseDown3, WM.CLAMP_TO_EDGE)
-            pp:SetSamplerEffectFilter(se.HS_KawaseDown3, FM.LINEAR, FM.LINEAR, MFM.NONE)
-
-            se.HS_KawaseUp = pp:AddSamplerEffect(sh_up, SS.Relative, 0.5, 0.5, SCM.RGB, SEB.Shader, se.HS_KawaseDown1)
-            pp:AddSampler(se.HS_KawaseUp, SEB.Shader, se.HS_KawaseDown2)
-            pp:AddSampler(se.HS_KawaseUp, SEB.Shader, se.HS_KawaseDown3)
-            pp:SetEffectUniformVariables(se.HS_KawaseUp, uv.SAMPLER_PARAMS)
-            pp:SetSamplerEffectState(se.HS_KawaseUp, WM.CLAMP_TO_EDGE)
-            pp:SetSamplerEffectFilter(se.HS_KawaseUp, FM.LINEAR, FM.LINEAR, MFM.NONE)
-
-            ppe.HS_Bloom = pp:AddPostProcessEffect(sh_bloom)
-            pp:AddSampler(ppe.HS_Bloom, SEB.Shader, se.HS_KawaseDown1)
-            pp:AddSampler(ppe.HS_Bloom, SEB.Shader, se.HS_KawaseDown2)
-            pp:AddSampler(ppe.HS_Bloom, SEB.Shader, se.HS_KawaseUp)
-            pp:SetEffectUniformVariables(ppe.HS_Bloom, uv.HS_BLOOM_PARAMS, uv.HS_BLOOM_EX, uv.HS_BLOOM_FX, uv.HS_BLOOM_SUN)
-
-            ppe.HS_VisualFinal = pp:AddPostProcessEffect(sh_final)
-            pp:AddSampler(ppe.HS_VisualFinal, SEB.BloomSampler)
-            pp:SetEffectUniformVariables(ppe.HS_VisualFinal,
-                uv.HS_VISUAL_PARAMS, uv.HS_SHARP_EX, uv.HS_SHARP_PRO, uv.HS_AURA_EX,
-                uv.HS_GRADE_A, uv.HS_GRADE_B, uv.HS_GRADE_C,
-                uv.HS_CDL_S, uv.HS_CDL_O, uv.HS_CDL_P, uv.HS_SHADOW_CFG)
-
-            visual_shaders_ready = true
-        end)
-
-        if not ok_build then
-            visual_shaders_ready = false
-        end
-        if type(HS_ExtRuntime) == "table" and type(HS_ExtRuntime.BuildShaders) == "function" then
-            HS_ExtRuntime.BuildShaders()
-        end
-    end)
-
-    AddModShadersSortAndEnable(function()
-        if not visual_shaders_ready then return end
-        local pp = rawget(GLOBAL, "PostProcessor")
-        local ppe = rawget(GLOBAL, "PostProcessorEffects")
-        if not (pp and ppe) then return end
-
-        pcall(function()
-            if ppe.HS_Bloom and ppe.Bloom then
-                pp:SetPostProcessEffectAfter(ppe.HS_Bloom, ppe.Bloom)
-            end
-            local tail_anchor = ppe.MoonPulseGrading or ppe.MoonPulse or ppe.Lunacy or ppe.ColourCube
-            if ppe.HS_VisualFinal and tail_anchor then
-                pp:SetPostProcessEffectAfter(ppe.HS_VisualFinal, tail_anchor)
-            end
-
-            HS_VF.InstallVanillaFilterHooks()
-
-            -- Sync with vanilla Graphics -> Bloom toggle so both stay strictly mutually exclusive
-            local mt = getmetatable(pp)
-            local idx = mt and mt.__index
-            if type(idx) == "table" and type(idx.SetBloomEnabled) == "function" and not idx._hs_bloom_hooked then
-                idx._hs_bloom_hooked = true
-                orig_SetBloomEnabled = idx.SetBloomEnabled
-                if type(idx.IsBloomEnabled) == "function" then
-                    local ok_b, cur_b = pcall(idx.IsBloomEnabled, pp)
-                    if ok_b and cur_b ~= nil then
-                        user_bloom_enabled = cur_b and true or false
-                        studio_engine_bloom_rt = user_bloom_enabled
-                    end
-                end
-                idx.SetBloomEnabled = function(self, enabled)
-                    user_bloom_enabled = enabled and true or false
-                    studio_engine_bloom_rt = nil
-                    if IsExternalBcasActive() and orig_SetBloomEnabled then
-                        studio_engine_bloom_rt = user_bloom_enabled
-                        pcall(orig_SetBloomEnabled, self, user_bloom_enabled)
-                    end
-                    ApplyVisualPostProcess()
-                end
-            end
-
-            ApplyVisualPostProcess()
-            if type(HS_ExtRuntime) == "table" and type(HS_ExtRuntime.SortAndEnable) == "function" then
-                HS_ExtRuntime.SortAndEnable()
-            end
-        end)
-    end)
-end
+-- Pure Performance Edition: zero mod shader imports, zero PostProcessor shader injection.
 
 if type(AddPrefabPostInit) == "function" then
     AddPrefabPostInit("world", function(inst)

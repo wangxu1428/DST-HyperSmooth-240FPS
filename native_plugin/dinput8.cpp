@@ -534,7 +534,7 @@ std::atomic<bool>              g_optImeShield{true};
 hs_ime::SmartImeShield         g_imeShield;
 std::atomic<bool>              g_foreignLuaVmDetected{false};
 std::atomic<uint32_t> g_hd2dStateGen{1};
-std::atomic<bool>     g_optHd2dWorldShaders{true};
+std::atomic<bool>     g_optHd2dWorldShaders{false};
 std::atomic<float>    g_hd2dMasterStr{0.0f};
 std::atomic<uint32_t> g_hd2dShadersInjected{0};
 std::atomic<uint32_t> g_ccAntiAnisoShadersPatched{0};
@@ -19251,7 +19251,7 @@ void EnsureDefaultIni() {
         "enable_vb_pool=0\n"
         "enable_sprite_batch=0\n"
         "enable_ime_shield=1\n"
-        "ini_schema=2975\n"
+        "ini_schema=2976\n"
         "hardware_tier=auto\n"
         "\n"
         "[VISUAL]\n"
@@ -19259,7 +19259,7 @@ void EnsureDefaultIni() {
         "anisotropic_filter=1\n"
         "fullres_lightmap=0\n"
         "mip_lod_sharp=0\n"
-        "hd2d_world_shaders=1\n"
+        "hd2d_world_shaders=0\n"
         "\n"
         "[COMPAT]\n"
         "enable_cc_texelfetch=1\n"
@@ -19471,7 +19471,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
     bool optFastSpatial = ReadIniInt(L"OPTIMIZE", L"fast_spatial_query", 1) != 0;
     bool optTexTimeSlice = ReadIniInt(L"OPTIMIZE", L"timeslice_tex_upload", 1) != 0;
     const int iniSchema = ReadIniInt(L"OPTIMIZE", L"ini_schema", 0);
-    if (iniSchema < 2975) {
+    if (iniSchema < 2976) {
         WritePrivateProfileStringW(L"OPTIMIZE", L"gl_state_cache", L"0", g_iniPath.c_str());
         WritePrivateProfileStringW(L"OPTIMIZE", L"gl_uniform_cache", L"0", g_iniPath.c_str());
         WritePrivateProfileStringW(L"OPTIMIZE", L"dxgi_flip_present", L"off", g_iniPath.c_str());
@@ -19479,8 +19479,9 @@ DWORD WINAPI WorkerProc(LPVOID) {
         WritePrivateProfileStringW(L"OPTIMIZE", L"enable_sprite_batch", L"0", g_iniPath.c_str());
         WritePrivateProfileStringW(L"OPTIMIZE", L"enable_pbo_tex_ring", L"0", g_iniPath.c_str());
         WritePrivateProfileStringW(L"OPTIMIZE", L"enable_klei_fastpath", L"0", g_iniPath.c_str());
-        WritePrivateProfileStringW(L"OPTIMIZE", L"ini_schema", L"2975", g_iniPath.c_str());
-        LogMsg("[COMPAT] Migrated legacy hypersmooth_plugin.ini (schema %d -> 2975) to 2.6-parity safe defaults.", iniSchema);
+        WritePrivateProfileStringW(L"VISUAL", L"hd2d_world_shaders", L"0", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"ini_schema", L"2976", g_iniPath.c_str());
+        LogMsg("[COMPAT] Migrated legacy hypersmooth_plugin.ini (schema %d -> 2976) to 2.6-parity safe defaults.", iniSchema);
     }
     bool optGlStateCache = ReadIniInt(L"OPTIMIZE", L"gl_state_cache", 0) != 0;
     bool optGlUniformCache = ReadIniInt(L"OPTIMIZE", L"gl_uniform_cache", 0) != 0;
@@ -19512,7 +19513,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
     if (optAniso > 16) optAniso = 16;
     bool optFullresLm = ReadIniInt(L"VISUAL", L"fullres_lightmap", 0) != 0;
     bool optMipSharp = ReadIniInt(L"VISUAL", L"mip_lod_sharp", 0) != 0;
-    bool optHd2dWorld = ReadIniInt(L"VISUAL", L"hd2d_world_shaders", 1) != 0;
+    bool optHd2dWorld = ReadIniInt(L"VISUAL", L"hd2d_world_shaders", 0) != 0;
     bool optCompatTexelFetch = ReadIniInt(L"COMPAT", L"enable_cc_texelfetch", 1) != 0;
     bool optCompatRgbNorm    = ReadIniInt(L"COMPAT", L"enable_cc_rgb_normalize", 1) != 0;
     bool optCompatExactPfd   = ReadIniInt(L"COMPAT", L"enable_wgl_exact_pfd", 1) != 0;
@@ -19561,7 +19562,11 @@ DWORD WINAPI WorkerProc(LPVOID) {
 
     // Install libGLESv2 + KERNEL32 PE IAT hooks FIRST (at ~t=+1ms, BEFORE AOB scan) so glShaderSource
     // / glLinkProgram / glUseProgram and Mod Negative Stat Cache are live before DST loads bundles/shaders!
+#ifndef HS_PURE_EDITION
     InstallGlIatHooks();
+#else
+    LogMsg("[PURE] Pure Performance Edition active: ALL GL/EGL/Shader/DXGI hooks bypassed (100%% vanilla rendering).");
+#endif
     InstallFsNegCacheHooks();
     InstallDiagnosticsAndUtilityIatHooks();
 
@@ -19591,10 +19596,14 @@ DWORD WINAPI WorkerProc(LPVOID) {
         std::vector<PendingCodePatch> patches;
         patches.reserve(48);
 
+#ifndef HS_PURE_EDITION
         PrepareVisualFidelityHooks(patches, textStart, textSize);
+#endif
         PrepareRenderPerfHooks(patches, textStart, textSize);
         PrepareLightMap240AndHotSwapHooks(patches, textStart, textSize);
+#ifndef HS_PURE_EDITION
         PrepareKleiRenderFastPathHooks(patches, textStart, textSize);
+#endif
         PrepareDynamicShadow240Hook(patches, textStart, textSize);
         PrepareAnimCmdMainThreadPosHook(patches, textStart, textSize);
         PrepareLuaAndNetTelemetryHooks(patches, textStart, textSize);
@@ -19602,7 +19611,9 @@ DWORD WINAPI WorkerProc(LPVOID) {
         if (optAsyncSave && g_asyncBarriersReady.load(std::memory_order_acquire)) {
             PrepareAsyncSaveHooks(patches, textStart, textSize);
         }
+#ifndef HS_PURE_EDITION
         if (optVbPool) PrepareVbPoolHook(patches, textStart, textSize);
+#endif
         if (optMimallocLua) PrepareClientMimallocHook(patches, textStart, textSize);
         if (optFastVec) PrepareVectorMemsetPatch(patches, textStart, textSize);
         if (optLibdeflate) {
@@ -19614,7 +19625,9 @@ DWORD WINAPI WorkerProc(LPVOID) {
         if (optSmoothGc) PrepareSmoothLuaGcHook(patches, textStart, textSize);
         if (optRakZeroStall) PrepareRakNetZeroStallPatch(patches, textStart, textSize);
         if (optFastSpatial) PrepareClientSpatialZeroCopyHooks(patches, textStart, textSize);
+#ifndef HS_PURE_EDITION
         if (optTexTimeSlice) PrepareTexStreamTimeSliceHook(patches, textStart, textSize);
+#endif
         PrepareClientFastAStarHooks(patches, textStart, textSize);
         PrepareVfxParticleSmoothHooks(patches, textStart, textSize);
         PrepareSkeletalAnimTweenHooks(patches, textStart, textSize);
@@ -20113,7 +20126,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
                     int vbp = ReadIniInt(L"OPTIMIZE", L"enable_vb_pool", 1);
                     int sbat = ReadIniInt(L"OPTIMIZE", L"enable_sprite_batch", 1);
                     int imes = ReadIniInt(L"OPTIMIZE", L"enable_ime_shield", 1);
-                    int hd2d = ReadIniInt(L"VISUAL", L"hd2d_world_shaders", 1);
+                    int hd2d = ReadIniInt(L"VISUAL", L"hd2d_world_shaders", 0);
                     int bbOn = ReadIniInt(L"TELEMETRY", L"enable_blackbox", 1);
                     int bbMs = std::clamp(ReadIniInt(L"TELEMETRY", L"blackbox_threshold_ms", 25), 5, 500);
                     g_optBlackbox.store(bbOn != 0, std::memory_order_relaxed);

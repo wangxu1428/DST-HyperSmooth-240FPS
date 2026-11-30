@@ -48,7 +48,7 @@ if (-not (Test-Path $miObj)) {
 
 Write-Host "[3/3] Compiling & linking dinput8.dll (DST HyperSmooth Client Native Engine v2.9.7-beta1)..."
 $mainObj = "$obj\dinput8.o"
-& $zig c++ -target $target -std=c++20 -O3 -march=x86_64 -DNDEBUG `
+& $zig c++ -target $target -std=c++20 -O3 -march=x86_64 -DNDEBUG -DHS_PURE_EDITION=1 `
     -Wall -Wextra -Wno-unused-parameter `
     "-I$np" "-I$ld" "-I$mi\include" `
     -fno-exceptions -fno-rtti `
