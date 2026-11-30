@@ -7776,6 +7776,29 @@ end)
 --     edge cuts 8-33ms of input wait with ZERO duplicate RPCs (self.remote_vector
 --     deduplicates) and 100% vanilla-server compatibility.
 --------------------------------------------------------------------------------
+-- Guard against vanilla colourcube.lua:496 crash (`_activatedplayer.replica.sanity` nil during high-FPS world join / shard hop)
+if type(AddComponentPostInit) == "function" then
+    AddComponentPostInit("colourcube", function(self)
+        if type(self.OnUpdate) == "function" and not self._hs_cc_sanity_guard then
+            self._hs_cc_sanity_guard = true
+            local orig_OnUpdate = self.OnUpdate
+            self.OnUpdate = function(cmp, dt, ...)
+                local p = GLOBAL.ThePlayer
+                if p ~= nil and (p.replica == nil or p.replica.sanity == nil) then
+                    return
+                end
+                local ok, err = GLOBAL.pcall(orig_OnUpdate, cmp, dt, ...)
+                if not ok then
+                    if type(err) == "string" and (err:find("sanity", 1, true) or err:find("replica", 1, true)) then
+                        return
+                    end
+                    GLOBAL.error(err)
+                end
+            end
+        end
+    end)
+end
+
 if type(AddComponentPostInit) == "function" then
     AddComponentPostInit("playercontroller", function(pc)
         if type(pc) ~= "table" or type(pc.OnControl) ~= "function" then
