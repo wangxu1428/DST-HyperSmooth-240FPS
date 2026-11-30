@@ -858,14 +858,39 @@ inline ProbeResult ProbeNativeEs2Support(BackendMode mode,
     out.isNvidiaVendor = ContainsAsciiInsensitive(out.vendor.c_str(), "NVIDIA");
 
     if (mode == BackendMode::Auto) {
-        // Auto mode enables Native OpenGL Compat on verified NVIDIA drivers AND modern AMD Radeon
-        // drivers (OpenGL >= 4.5). Legacy AMD (<4.5) and Intel iGPUs default to ANGLE D3D9
-        // (users may still opt in via `render_backend=opengl` in dst_hypersmooth.ini).
-        const bool isModernAmd =
-            (ContainsAsciiInsensitive(out.vendor.c_str(), "ATI") ||
-             ContainsAsciiInsensitive(out.vendor.c_str(), "AMD")) &&
-            (glMaj > 4 || (glMaj == 4 && glMin >= 5));
-        if (!out.isNvidiaVendor && !isModernAmd) {
+        // Auto mode enables Native OpenGL ONLY on single-GPU desktop NVIDIA / discrete AMD cards.
+        // Dual-GPU laptops (Intel/AMD iGPU + NVIDIA/AMD dGPU, or "Laptop GPU") and AMD APUs
+        // ("Radeon Graphics") automatically stay on ANGLE D3D9 (matching v2.6.0 stability) to prevent
+        // hybrid-GPU OpenGL context / compressed-texture glitches without requiring user settings.
+        bool hasIntelOrAmd = false;
+        bool hasNvidia     = false;
+        DISPLAY_DEVICEW dd{};
+        dd.cb = sizeof(dd);
+        for (DWORD di = 0; di < 16 && EnumDisplayDevicesW(nullptr, di, &dd, 0); ++di) {
+            if ((dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0) continue;
+            if (wcsstr(dd.DeviceString, L"Intel") != nullptr || wcsstr(dd.DeviceString, L"AMD") != nullptr || wcsstr(dd.DeviceString, L"ATI") != nullptr) {
+                hasIntelOrAmd = true;
+            }
+            if (wcsstr(dd.DeviceString, L"NVIDIA") != nullptr) {
+                hasNvidia = true;
+            }
+        }
+        const bool isHybridLaptop = (hasIntelOrAmd && hasNvidia) ||
+                                    ContainsAsciiInsensitive(out.renderer.c_str(), "Laptop");
+        if (isHybridLaptop) {
+            out.reason = "auto_prefer_d3d9_for_hybrid_laptop";
+            cleanup();
+            return out;
+        }
+        const bool isAmdVendor = ContainsAsciiInsensitive(out.vendor.c_str(), "ATI") ||
+                                 ContainsAsciiInsensitive(out.vendor.c_str(), "AMD");
+        const bool isDiscreteAmd = isAmdVendor &&
+                                   (glMaj > 4 || (glMaj == 4 && glMin >= 5)) &&
+                                   (ContainsAsciiInsensitive(out.renderer.c_str(), "RX ") ||
+                                    ContainsAsciiInsensitive(out.renderer.c_str(), "FirePro") ||
+                                    ContainsAsciiInsensitive(out.renderer.c_str(), "PRO W") ||
+                                    ContainsAsciiInsensitive(out.renderer.c_str(), "R9 "));
+        if (!out.isNvidiaVendor && !isDiscreteAmd) {
             out.reason = "auto_prefer_d3d9_for_gpu_vendor";
             cleanup();
             return out;
