@@ -18,27 +18,12 @@ local string = GLOBAL.string
 local table = GLOBAL.table
 local tonumber = GLOBAL.tonumber
 local tostring = GLOBAL.tostring
+local select = GLOBAL.select
 
-if type(Asset) == "function" then
-    Assets = {
-        Asset("SHADER", "shaders/hs_kawase_down.ksh"),
-        Asset("SHADER", "shaders/hs_kawase_up.ksh"),
-        Asset("SHADER", "shaders/hs_postprocess_bloom.ksh"),
-        Asset("SHADER", "shaders/hs_visual_final.ksh"),
-        Asset("SHADER", "shaders/vfx_particle.ksh"),
-        Asset("SHADER", "shaders/vfx_particle_add.ksh"),
-        Asset("IMAGE", "fx/snow.tex"),
-        Asset("IMAGE", "fx/smoke.tex"),
-        Asset("IMAGE", "fx/spark.tex"),
-        Asset("IMAGE", "fx/sparkle.tex"),
-        Asset("IMAGE", "fx/petal.tex"),
-        Asset("IMAGE", "fx/debris_rock.tex"),
-        Asset("ANIM",  "anim/lightrays.zip"),
-        Asset("IMAGE", "images/tree.tex"),
-        Asset("IMAGE", "images/hs_cloud_shade.tex"),
-        Asset("IMAGE", "levels/textures/ds_fog1.tex"),
-    }
-end
+-- Pure Performance Edition: zero custom shaders or visual override assets.
+HS_TogglePanel = false
+HS_PanelTickTelemetry = false
+HS_PanelNotifySync = false
 
 local HS_CFG = {}
 HS_CFG.TARGET_FPS = GetModConfigData("target_fps")
@@ -944,61 +929,7 @@ do
         slots[#slots + 1] = { wx = wx, wz = wz, radius = rad, peak_str = pk, elapsed = 0.0, duration = dur }
         return true
     end
-    if type(AddPrefabPostInit) == "function" then
-        AddPrefabPostInit("lightning", function(inst)
-            if not studio_nl_cache.flash_enabled or not inst or not inst.Transform then return end
-            local function emit_bolt(e)
-                if not studio_nl_cache.flash_enabled or not e or not e.Transform then return end
-                if e.IsValid and not e:IsValid() then return end
-                local ok_p, wx, _, wz = pcall(e.Transform.GetWorldPosition, e.Transform)
-                if ok_p and IsFiniteNum(wx) and IsFiniteNum(wz) then
-                    studio_nl_cache.PushFlashLight(wx, wz, 28.0, 0.95, 1.0)
-                end
-            end
-            if type(inst.DoTaskInTime) == "function" then
-                inst:DoTaskInTime(0, emit_bolt)
-            else
-                emit_bolt(inst)
-            end
-        end)
-    end
-    if type(AddPrefabPostInitAny) == "function" then
-        AddPrefabPostInitAny(function(inst)
-            if not studio_nl_cache.flash_enabled then return end
-            if not inst or not inst.Light or not inst.Transform then return end
-            local is_fx = false
-            if type(inst.HasTag) == "function" then
-                is_fx = inst:HasTag("FX") or inst:HasTag("projectile") or inst:HasTag("NOCLICK")
-            end
-            if not is_fx then return end
-            local function emit_fx_light(e)
-                if not studio_nl_cache.flash_enabled or not e or not e.Light or not e.Transform then return end
-                if e.IsValid and not e:IsValid() then return end
-                local ok_e, en = pcall(e.Light.IsEnabled, e.Light)
-                if not (ok_e and en) then return end
-                local ok_r, rad = pcall(e.Light.GetCalculatedRadius, e.Light)
-                if not (ok_r and IsFiniteNum(rad)) then
-                    ok_r, rad = pcall(e.Light.GetRadius, e.Light)
-                end
-                if not (ok_r and IsFiniteNum(rad) and rad >= 1.8) then return end
-                local inten = 0.85
-                if type(e.Light.GetIntensity) == "function" then
-                    local ok_i, iv = pcall(e.Light.GetIntensity, e.Light)
-                    if ok_i and IsFiniteNum(iv) then inten = math.max(0.0, math.min(1.0, iv)) end
-                end
-                if inten < 0.20 then return end
-                local ok_p, wx, _, wz = pcall(e.Transform.GetWorldPosition, e.Transform)
-                if ok_p and IsFiniteNum(wx) and IsFiniteNum(wz) then
-                    studio_nl_cache.PushFlashLight(wx, wz, math.min(math.max(rad * 1.5, 4.0), 28.0), math.min(1.0, math.max(0.35, inten * 1.1)), 1.0)
-                end
-            end
-            if type(inst.DoTaskInTime) == "function" then
-                inst:DoTaskInTime(0, emit_fx_light)
-            else
-                emit_fx_light(inst)
-            end
-        end)
-    end
+    -- Pure Performance Edition: flash light FX hooks disabled.
 end
 local studio_light_init = false
 local studio_light_state = {
@@ -1981,6 +1912,46 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
     end
 end
 
+local function SyncClipCursorToNative(force)
+    local fnClip = rawget(GLOBAL, "HyperSmooth_SetClipCursor")
+    if type(fnClip) ~= "function" then return end
+    local clip_en = (HS_CFG.clip_cursor == true)
+    local safe_clip = false
+    if clip_en then
+        local player = rawget(GLOBAL, "ThePlayer")
+        local hud = player and player.HUD or nil
+        local fe = rawget(GLOBAL, "TheFrontEnd")
+        local paused_now = IsGamePausedSafe()
+        local console_open = false
+        local modal_open = false
+        if fe then
+            if type(fe.IsConsoleOpen) == "function" then
+                local ok_c, co = pcall(fe.IsConsoleOpen, fe)
+                if ok_c and co then console_open = true end
+            end
+            if type(fe.GetActiveScreen) == "function" then
+                local ok_s, scr = pcall(fe.GetActiveScreen, fe)
+                if ok_s and scr then
+                    local sn = type(scr.name) == "string" and scr.name or ""
+                    if sn ~= "HUD" and sn ~= "PlayerHud" and sn ~= "" then
+                        modal_open = true
+                    end
+                end
+            end
+        end
+        if hud and type(hud.IsChatInputScreenOpen) == "function" then
+            local ok_ch, ch = pcall(hud.IsChatInputScreenOpen, hud)
+            if ok_ch and ch then modal_open = true end
+        end
+        safe_clip = (player ~= nil) and (hud ~= nil) and (not paused_now) and (not console_open) and (not modal_open)
+    end
+    if force or hs_last_clip_en ~= clip_en or hs_last_clip_safe ~= safe_clip then
+        hs_last_clip_en = clip_en
+        hs_last_clip_safe = safe_clip
+        pcall(fnClip, clip_en, safe_clip)
+    end
+end
+
 local function ApplyVisualPostProcess()
     local pp = rawget(GLOBAL, "PostProcessor")
     local ppe = rawget(GLOBAL, "PostProcessorEffects")
@@ -2439,28 +2410,24 @@ SyncToNativePlugin = function(save_persist)
     if type(fnTier) == "function" then
         pcall(fnTier, HS_CFG.hardware_tier)
     end
+    -- Pure Performance Edition: keep visual preset locked at 0 and push only fluid skeletal + performance toggles.
+    current_visual_preset = 0
+    HS_CFG.clarity_grade = 0
     local fnVis = rawget(GLOBAL, "HyperSmooth_SetVisual")
-    local eff_cg = (current_visual_preset == 0) and 0 or (HS_CFG.clarity_grade or 0)
-    local eff_cs = math.max(0.20, math.min(1.50, tonumber(HS_CFG.clarity_strength) or 1.00))
     if type(fnVis) == "function" then
-        local fl = GetActiveVisualFlags()
-        local tn = GetActiveVisTune()
-        local eff_mip = 0.0
-        if fl.mip_sharp then
-            if current_visual_preset ~= 3 and eff_cg >= 1 then
-                eff_mip = (eff_cg >= 3) and -0.95 or ((eff_cg == 2) and -0.75 or -0.60)
-            else
-                eff_mip = ClampTuneValue("mip_bias", tn.mip_bias)
-            end
-        end
-        pcall(fnVis, fl.af16 and 16 or 1, fl.full_lm, eff_mip)
+        pcall(fnVis, 1, false, 0.0)
     end
     local fnClar = rawget(GLOBAL, "HyperSmooth_SetClarityGrade")
     if type(fnClar) == "function" then
-        pcall(fnClar, eff_cg, eff_cg >= 2, eff_cs)
+        pcall(fnClar, 0, false, 1.0)
     end
-    PushHd2dEnvToNative(0)
-    ApplyVisualPostProcess()
+    local fnAnimFluid = rawget(GLOBAL, "HyperSmooth_SetAnimFluid")
+    if type(fnAnimFluid) == "function" then
+        local sp_val = ClampTuneValue("anim_spline", vis_tune.anim_spline)
+        local xf_val = ClampTuneValue("anim_crossfade", vis_tune.anim_crossfade)
+        pcall(fnAnimFluid, sp_val, xf_val)
+    end
+    SyncClipCursorToNative(true)
     ApplyHudVisibility()
     if type(HS_PanelNotifySync) == "function" then
         HS_PanelNotifySync()
@@ -2480,7 +2447,7 @@ SyncToNativePlugin = function(save_persist)
                 HS_CFG.clip_cursor and 1 or 0,
                 HS_CFG.hardware_tier,
                 HS_CFG.clarity_grade or 0,
-                eff_cs,
+                1.00,
                 HS_CFG.TARGET_FPS,
                 HS_CFG.SKELETAL_TWEEN and 1 or 0,
                 HS_CFG.SHOW_FPS_HUD and 1 or 0,
@@ -2550,31 +2517,17 @@ if TheSim and TheSim.GetPersistentString then
             if sht ~= nil and sht >= 0 and sht <= 2 then
                 HS_CFG.hardware_tier = math.floor(sht)
             end
-            if svp ~= nil and svp >= 0 and svp <= 3 and mvp == HS_CFG.VISUAL_PRESET and mvm == HS_CFG.CFG_VIS_MASK then
-                current_visual_preset = svp
-                if svm ~= nil then
-                    DecodeCustomVisMask(svm)
+            -- Pure Performance Edition: keep visual preset locked to 0; restore only fluid skeletal parameters.
+            current_visual_preset = 0
+            HS_CFG.clarity_grade = 0
+            for _, tk_pure in ipairs({ "anim_spline", "anim_crossfade" }) do
+                local nv = tonumber(str:match(";t_" .. tk_pure .. "=([%-%d%.]+)"))
+                if nv ~= nil then
+                    local cv = ClampTuneValue(tk_pure, nv)
+                    vis_tune[tk_pure] = cv
+                    if PRESET_TUNE[0] then PRESET_TUNE[0][tk_pure] = cv end
                 end
             end
-            if scg ~= nil and scg >= 0 and scg <= 3 and (mvp == nil or mvp == HS_CFG.VISUAL_PRESET) then
-                HS_CFG.clarity_grade = (current_visual_preset == 0) and 0 or math.floor(scg)
-            end
-            if scs ~= nil then
-                HS_CFG.clarity_strength = math.max(0.20, math.min(1.50, scs))
-            end
-            -- Backward-compatible migration for legacy 7-key short format (ts/ti/te/tt/tsa/tf/tv)
-            local legacy_map = {
-                ts = "sharp", ti = "ink", te = "exposure", tt = "temp",
-                tsa = "sat", tf = "filmic", tv = "vanilla_cc",
-            }
-            for lk, tk in pairs(legacy_map) do
-                local lv = tonumber(str:match(";" .. lk .. "=([%-%d%.]+)"))
-                if lv ~= nil then
-                    vis_tune[tk] = ClampTuneValue(tk, lv)
-                end
-            end
-            -- Full 74-key parameter persistence
-            ParseTuneEntries(str, vis_tune)
         end
         SyncToNativePlugin(true)
     end)
@@ -2588,266 +2541,7 @@ end
 --    - Every effect is independently toggleable (Mod Config or live c_hsopt)
 --    - Disabling restores 100% vanilla rendering cleanly
 --------------------------------------------------------------------------------
--- Pure Performance Edition: zero mod shader imports, zero PostProcessor shader injection.
-
-if type(AddPrefabPostInit) == "function" then
-    AddPrefabPostInit("world", function(inst)
-        HS_VF.HookWorldSnowMap(inst)
-    end)
-
-    -- Pure Ethereal Exclusion: shadow creatures / nightmare beings ARE shadows in DST lore
-    -- and carry no DynamicShadow in vanilla -> bind zero-overdraw hs_no_shadow.ksh (100% reversible!)
-    local SHADOW_BEING_PREFABS = {
-        "crawlinghorror", "terrorbeak", "crawlingnightmare", "nightmarebeak",
-        "oceanhorror", "ruinsnightmare", "ruinsnightmare_horn_attack",
-        "shadow_rook", "shadow_knight", "shadow_bishop", "shadow_bishop_fx",
-        "shadowwaxwell", "shadowlumber", "shadowminer", "shadowdigger",
-        "shadowduelist", "shadowworker", "shadowprotector",
-        "waxwell_shadowstriker", "quagmire_shadowwaxwell",
-        "shadowtentacle", "bigshadowtentacle", "shadowchanneler",
-        "shadowhand", "shadowhand_arm", "shadowwatcher", "shadowskittish",
-        "shadow_leech", "shadow_pillar", "shadow_pillar_base_fx",
-        "shadow_trap", "shadow_glob_fx", "stalker_bulb", "tophat_shadow_fx",
-        "fused_shadeling", "fused_shadeling_bomb", "nightmarefuel",
-        "shadow_despawn", "shadow_teleport_in",
-    }
-    local function OnShadowBeingSpawn(inst)
-        ApplyShadowCreatureExclusionOne(inst, IsShadowExclusionActive())
-    end
-    for i = 1, #SHADOW_BEING_PREFABS do
-        AddPrefabPostInit(SHADOW_BEING_PREFABS[i], OnShadowBeingSpawn)
-    end
-end
-
-if type(AddPrefabPostInitAny) == "function" then
-    AddPrefabPostInitAny(function(inst)
-        if inst and inst.AnimState and not inst.DynamicShadow and inst.HasTag
-            and shadow_excluded_ents[inst] == nil then
-            if inst:HasTag("shadowcreature") or inst:HasTag("nightmarecreature")
-                or inst:HasTag("shadowminion") or inst:HasTag("shadowchesspiece") then
-                ApplyShadowCreatureExclusionOne(inst, IsShadowExclusionActive())
-            end
-        end
-    end)
-end
-
--- v2.9.5-B Dual-Mode Client Hit-Feel Detectors (Host exact events + Public-Server FX & anim observer)
-do
-    local function SafePos(ent)
-        if ent ~= nil and ent.Transform ~= nil and type(ent.Transform.GetWorldPosition) == "function" then
-            local ok, x, y, z = pcall(ent.Transform.GetWorldPosition, ent.Transform)
-            if ok and type(x) == "number" and type(z) == "number" then
-                return x, (type(y) == "number" and y or 0.0), z
-            end
-        end
-        return nil, nil, nil
-    end
-
-    if type(AddPlayerPostInit) == "function" then
-        AddPlayerPostInit(function(inst)
-            if inst == nil or type(inst.DoTaskInTime) ~= "function" then
-                return
-            end
-            inst:DoTaskInTime(0, function()
-                if inst ~= GLOBAL.ThePlayer or (inst.IsValid and not inst:IsValid()) then
-                    return
-                end
-                if inst._hs_hitfeel_hooked then
-                    return
-                end
-                inst._hs_hitfeel_hooked = true
-
-                -- 1) Host / Solo Exact Combat & Work Events
-                if type(inst.ListenForEvent) == "function" then
-                    inst:ListenForEvent("onhitother", function(player, data)
-                        if not HS_HITFEEL or not HS_HITFEEL.IsActive() then return end
-                        if type(data) ~= "table" or data.target == nil then return end
-                        local tx, ty, tz = SafePos(data.target)
-                        if tx == nil then return end
-                        local px, py, pz = SafePos(player)
-                        local dmg = (type(data.damage) == "number") and data.damage or 34.0
-                        local is_epic = (type(data.target.HasTag) == "function") and data.target:HasTag("epic")
-                        local heavy = (dmg >= 60.0) or is_epic
-                        local inten = math.max(0.65, math.min(1.55, 0.70 + dmg / 85.0))
-                        if is_epic then inten = math.min(1.60, inten + 0.15) end
-                        local style = HS_HITFEEL.ClassifyStyle(player, data.stimuli, heavy)
-                        HS_HITFEEL.EmitImpact(tx, ty, tz, px, py, pz, inten, style, false, false, data.target)
-                    end)
-
-                    local function OnWorkHit(player, data)
-                        if not HS_HITFEEL or not HS_HITFEEL.IsActive() then return end
-                        if type(data) ~= "table" or data.target == nil then return end
-                        local tx, ty, tz = SafePos(data.target)
-                        if tx == nil then return end
-                        local px, py, pz = SafePos(player)
-                        local work_hint = "CHOP"
-                        if type(data.target.HasTag) == "function" then
-                            if data.target:HasTag("MINE_workable") or data.target:HasTag("boulder") then
-                                work_hint = "MINE"
-                            elseif data.target:HasTag("HAMMER_workable") then
-                                work_hint = "MINE"
-                            end
-                        end
-                        local style = HS_HITFEEL.ClassifyStyle(player, work_hint, false)
-                        HS_HITFEEL.EmitImpact(tx, ty, tz, px, py, pz, 0.90, style, false, true, data.target)
-                    end
-                    inst:ListenForEvent("working", OnWorkHit)
-                    inst:ListenForEvent("finishedwork", OnWorkHit)
-
-                    inst:ListenForEvent("attacked", function(player, data)
-                        if not HS_HITFEEL or not HS_HITFEEL.IsActive() then return end
-                        local px, py, pz = SafePos(player)
-                        if px == nil then return end
-                        local ax, ay, az = px + 1.0, py, pz
-                        local dmg = 25.0
-                        if type(data) == "table" then
-                            if data.attacker ~= nil then
-                                local x, y, z = SafePos(data.attacker)
-                                if x ~= nil then ax, ay, az = x, y, z end
-                            end
-                            if type(data.damage) == "number" then
-                                dmg = data.damage
-                            end
-                        end
-                        local inten = math.max(0.75, math.min(1.50, 0.72 + dmg / 80.0))
-                        local style = (dmg >= 55.0) and 1 or 0
-                        HS_HITFEEL.EmitImpact(px, py, pz, ax, ay, az, inten, style, true, false, player)
-                    end)
-                end
-
-                -- 2) Public-Server Remote Client Melee / Work Fallback Observer
-                if type(inst.DoPeriodicTask) == "function" then
-                    inst:DoPeriodicTask(0.05, function()
-                        if not HS_HITFEEL or not HS_HITFEEL.IsActive() then return end
-                        if inst ~= GLOBAL.ThePlayer or (inst.IsValid and not inst:IsValid()) then return end
-                        if inst.components ~= nil and inst.components.combat ~= nil then return end
-                        local as = inst.AnimState
-                        if as == nil or type(as.IsCurrentAnimation) ~= "function" then return end
-                        local is_atk = as:IsCurrentAnimation("atk") or as:IsCurrentAnimation("atk_pre")
-                            or as:IsCurrentAnimation("spearjab") or as:IsCurrentAnimation("whip")
-                            or as:IsCurrentAnimation("slingshot_shoot")
-                        if not is_atk then return end
-                        local px, py, pz = SafePos(inst)
-                        local sim = rawget(GLOBAL, "TheSim")
-                        if px == nil or sim == nil or type(sim.FindEntities) ~= "function" then return end
-                        local ok, ents = pcall(sim.FindEntities, sim, px, 0, pz, 4.5, { "_combat" }, { "INLIMBO", "FX", "DECOR", "player" })
-                        if not ok or type(ents) ~= "table" then return end
-                        for j = 1, #ents do
-                            local e = ents[j]
-                            if e ~= nil and e.AnimState ~= nil and type(e.AnimState.IsCurrentAnimation) == "function" and e.AnimState:IsCurrentAnimation("hit") then
-                                local tx, ty, tz = SafePos(e)
-                                if tx ~= nil then
-                                    local is_epic = (type(e.HasTag) == "function") and e:HasTag("epic")
-                                    local style = HS_HITFEEL.ClassifyStyle(inst, nil, is_epic)
-                                    HS_HITFEEL.EmitImpact(tx, ty, tz, px, py, pz, is_epic and 1.15 or 0.95, style, false, false, e)
-                                end
-                            end
-                        end
-                    end)
-                end
-            end)
-        end)
-    end
-
-    -- 3) Public-Server & Client-Only FX Prefab Impact Hooks (0-desync, deduplicated against Host events)
-    if type(AddPrefabPostInit) == "function" then
-        local FX_WORK_HINT = {
-            impact               = false,
-            hitsparks_fx         = false,
-            hitsparks_piercing_fx = false,
-            hitsparks_reflect_fx = false,
-            planar_hit_fx        = false,
-            pine_needles_chop    = "CHOP",
-            mining_fx            = "MINE",
-            mining_ice_fx        = "MINE",
-            mining_moonglass_fx  = "MINE",
-        }
-        for fx_prefab, work_hint in pairs(FX_WORK_HINT) do
-            AddPrefabPostInit(fx_prefab, function(inst)
-                if inst == nil or type(inst.DoTaskInTime) ~= "function" then return end
-                inst:DoTaskInTime(0, function()
-                    if not HS_HITFEEL or not HS_HITFEEL.IsActive() then return end
-                    if inst.IsValid and not inst:IsValid() then return end
-                    local player = rawget(GLOBAL, "ThePlayer")
-                    local px, py, pz = SafePos(player)
-                    local fx, fy, fz = SafePos(inst)
-                    if fx == nil then return end
-                    if px ~= nil then
-                        local ddx = fx - px
-                        local ddz = fz - pz
-                        if (ddx * ddx + ddz * ddz) > 42.25 then return end -- ignore far-away background FX (>6.5 tiles)
-                    end
-                    local is_work = (work_hint == "CHOP" or work_hint == "MINE")
-                    local tx, ty, tz = fx, fy, fz
-                    local dedup_key = nil
-                    local sim = rawget(GLOBAL, "TheSim")
-                    if sim ~= nil and type(sim.FindEntities) == "function" then
-                        local must = is_work and { "CHOP_workable" } or { "_combat" }
-                        if work_hint == "MINE" then must = { "MINE_workable" } end
-                        local ok, ents = pcall(sim.FindEntities, sim, fx, 0, fz, 1.8, must, { "INLIMBO", "FX", "DECOR" })
-                        if ok and type(ents) == "table" then
-                            local best_d2 = 9.0
-                            for j = 1, #ents do
-                                local e = ents[j]
-                                if e ~= nil and e ~= player then
-                                    local ex, ey, ez = SafePos(e)
-                                    if ex ~= nil then
-                                        local d2 = (ex - fx) * (ex - fx) + (ez - fz) * (ez - fz)
-                                        if d2 < best_d2 then
-                                            best_d2 = d2
-                                            tx, ty, tz = ex, ey, ez
-                                            dedup_key = e
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                    if dedup_key == nil then
-                        dedup_key = fx_prefab .. ":" .. tostring(math.floor(fx * 2.0 + 0.5)) .. ":" .. tostring(math.floor(fz * 2.0 + 0.5))
-                    end
-                    local style = HS_HITFEEL.ClassifyStyle(player, is_work and work_hint or nil, fx_prefab == "planar_hit_fx")
-                    local inten = is_work and 0.88 or ((fx_prefab == "planar_hit_fx" or fx_prefab == "hitsparks_piercing_fx") and 1.12 or 0.95)
-                    HS_HITFEEL.EmitImpact(tx, ty, tz, px, py, pz, inten, style, false, is_work, dedup_key)
-                end)
-            end)
-        end
-    end
-end
-
-if type(AddClassPostConstruct) == "function" then
-    local function HookStormOverlayWidget(widget_path, reg_tbl, child_key, hook_flag)
-        AddClassPostConstruct(widget_path, function(w)
-            reg_tbl[w] = true
-            local function HideNow(self)
-                if self.inst and self.inst.entity then
-                    pcall(self.inst.entity.Hide, self.inst.entity, false)
-                end
-                local ch = child_key and self[child_key] or nil
-                if ch and ch.inst and ch.inst.entity then
-                    pcall(ch.inst.entity.Hide, ch.inst.entity, false)
-                end
-            end
-            if type(w.OnUpdate) == "function" and not w[hook_flag] then
-                w[hook_flag] = true
-                local orig_onupdate = w.OnUpdate
-                w.OnUpdate = function(self, ...)
-                    local r = orig_onupdate(self, ...)
-                    if HS_VF.IsSandFilterActive() then
-                        HideNow(self)
-                    end
-                    return r
-                end
-            end
-            if HS_VF.IsSandFilterActive() then
-                HideNow(w)
-            end
-        end)
-    end
-    HookStormOverlayWidget("widgets/sandover", HS_VF.vf_sandover_widgets, "dust", "_hs_sand_hooked")
-    HookStormOverlayWidget("widgets/moonstormover", HS_VF.vf_moonstormover_widgets, "dust", "_hs_moonstorm_hooked")
-    HookStormOverlayWidget("widgets/miasmaover", HS_VF.vf_miasmaover_widgets, "clouds", "_hs_miasma_hooked")
-end
+-- Pure Performance Edition: zero snow-map / shadow-exclusion / hit-feel / storm-filter hooks.
 
 -- Diagnostic & live per-effect console helpers:
 --   c_hsvisual()                  - print active toggles + live GPU/VRAM telemetry
@@ -3074,23 +2768,7 @@ local function PrintLatencyReport()
     GLOBAL.print(luaLine .. (ui_zh and " (未加载 dinput8.dll 桥接)" or " (no dinput8.dll bridge)"))
 end
 
-rawset(GLOBAL, "c_hsvisual", PrintVisualReport)
 rawset(GLOBAL, "c_hslatency", PrintLatencyReport)
-rawset(GLOBAL, "c_hsbatch", function(enabled)
-    local fnSet = rawget(GLOBAL, "HyperSmooth_SetSpriteBatch")
-    if type(fnSet) ~= "function" then
-        GLOBAL.print("[HyperSmooth] dinput8.dll SpriteBatch bridge not loaded.")
-        return false
-    end
-    if enabled == nil then
-        local fnGet = rawget(GLOBAL, "HyperSmooth_GetSpriteBatchStats")
-        local ok, cur = pcall(fnGet)
-        enabled = not (ok and cur == true)
-    end
-    local ok, res = pcall(fnSet, enabled and true or false)
-    GLOBAL.print(string.format("[HyperSmooth] 2D SpriteBatch -> %s", (ok and res == true) and "ON" or "OFF"))
-    return ok and res == true
-end)
 
 local OPT_ALIASES = {
     af16 = "af16", af = "af16",
@@ -3299,44 +2977,7 @@ local function ApplyTuneValue(field, val)
     return true
 end
 
-rawset(GLOBAL, "c_hsopt", function(key, val)
-    local ui_zh = ResolveUiIsZh()
-    if type(key) ~= "string" then
-        GLOBAL.print(ui_zh
-            and "[HyperSmooth] 用法: c_hsopt('af16'|'lightmap'|'mip'|'cas'|'ao'|'env'|'bloom'|'tone'|'dark'|'filter'|'off', true|false)"
-            or "[HyperSmooth] Usage: c_hsopt('af16'|'lightmap'|'mip'|'cas'|'ao'|'env'|'bloom'|'tone'|'dark'|'filter'|'off', true|false)")
-        PrintVisualReport()
-        return
-    end
-    local k = key:lower()
-    if k == "off" or k == "vanilla" or k == "reset" then
-        current_visual_preset = 0
-        visual_bench_timer = 12.0
-        SyncToNativePlugin(true)
-        hud_dirty_now = true
-        PrintVisualReport()
-        return
-    end
-    local field = OPT_ALIASES[k]
-    if not field then
-        GLOBAL.print(ui_zh
-            and ("[HyperSmooth] 未知选项 '" .. tostring(key) .. "'。可选: af16, lightmap, mip, cas, ao, env, bloom, tone, dark, filter, off")
-            or ("[HyperSmooth] Unknown option '" .. tostring(key) .. "'. Valid: af16, lightmap, mip, cas, ao, env, bloom, tone, dark, filter, off"))
-        return
-    end
-    SnapshotFlagsToCustom()
-    if val == nil then
-        custom_vis_flags[field] = not custom_vis_flags[field]
-    else
-        custom_vis_flags[field] = (val == true or val == 1)
-    end
-    EnsureFlagTuneOnToggle(field, custom_vis_flags[field])
-    current_visual_preset = HasAnyCustomActive() and 3 or 0
-    visual_bench_timer = 12.0
-    SyncToNativePlugin(true)
-    hud_dirty_now = true
-    PrintVisualReport()
-end)
+-- Pure Performance Edition: c_hsopt visual command removed.
 
 local TUNE_ALIASES = {
     -- Sharpen / Ink / Bilateral / AURA / Texture
@@ -3444,68 +3085,7 @@ local TUNE_ALIASES = {
     canopy = "vol_canopy_shade", vol_canopy_shade = "vol_canopy_shade",
 }
 
-rawset(GLOBAL, "c_hstune", function(key, val)
-    local ui_zh = ResolveUiIsZh()
-    if type(key) ~= "string" then
-        local tn = GetActiveVisTune()
-        GLOBAL.print(string.format(
-            "[HyperSmooth Studio] sharp=%.2f ink=%.2f ring=%.2f mip=%.2f | bloom=%.2f warm=%+.2f rays=%.2f | 3d=%.2f shad=%.2f glint=%.2f | ev=%+.2f temp=%+.2f tint=%+.2f gam=%.2f sat=%.2f aces=%.2f | cc=%.2f snow=%.2f (coexist=%s)",
-            tn.sharp, tn.ink, tn.anti_ring, tn.mip_bias, tn.bloom_str, tn.bloom_warmth, tn.god_rays,
-            tn.surface_light, tn.shadow_density, tn.glint_str,
-            tn.exposure, tn.temp, tn.tint, tn.gamma, tn.sat, tn.filmic,
-            tn.vanilla_cc, tn.snow_cap, tostring(IsExternalBcasActive())))
-        return
-    end
-    local k = key:lower()
-    if k == "reset" then
-        for tk, b in pairs(TUNE_BOUNDS) do vis_tune[tk] = b.default end
-        SyncToNativePlugin(true)
-        GLOBAL.print(ui_zh and "[HyperSmooth] 全部 80 项画质/光影/调色参数已重置为默认" or "[HyperSmooth] All 80 studio parameters reset to defaults")
-        return
-    end
-    local field = TUNE_ALIASES[k] or (TUNE_BOUNDS[k] and k or nil)
-    if not field then
-        GLOBAL.print(ui_zh
-            and "[HyperSmooth] 未知参数。支持全部 80 项，例如: sharp/ink/exposure/temp/tint/gamma/sun_fill/slope_r/bloom_warmth/god_rays/surface_light/shade_cool/shadow_density/shadow_length/shadow_sway/shadow_fade/shadow_smooth/glint_str/vanilla_cc/snow_cap/reset"
-            or "[HyperSmooth] Unknown param. Supports all 80 knobs e.g. sharp, ink, exposure, temp, tint, gamma, sun_fill, slope_r, bloom_warmth, god_rays, surface_light, shade_cool, shadow_density, shadow_length, shadow_sway, shadow_fade, shadow_smooth, glint_str, vanilla_cc, snow_cap, reset")
-        return
-    end
-    local b = TUNE_BOUNDS[field]
-    if b.is_bool then
-        if type(val) == "boolean" then
-            val = val and 1 or 0
-        elseif val == nil then
-            val = ((GetActiveVisTune()[field] or 0) > 0.5) and 0 or 1
-        end
-    end
-    if type(val) ~= "number" then
-        GLOBAL.print(string.format("[HyperSmooth Studio] %s = %.3f (range %.3f .. %.3f)", field, GetActiveVisTune()[field] or 0, b.min, b.max))
-        return
-    end
-    ApplyTuneValue(field, val)
-    GLOBAL.print(string.format("[HyperSmooth Studio] %s -> %.3f", field, vis_tune[field]))
-end)
-
-rawset(GLOBAL, "c_hsslot", function(action, idx)
-    local ui_zh = ResolveUiIsZh()
-    local n = tonumber(idx)
-    if type(action) == "string" and (action:lower() == "save" or action:lower() == "s") and n then
-        local ok = SaveUserCustomSlot(n)
-        GLOBAL.print(ok
-            and (ui_zh and ("[HyperSmooth] 已保存当前方案到自定义槽位 " .. n) or ("[HyperSmooth] Saved current look to Custom Slot " .. n))
-            or "[HyperSmooth] Invalid slot (1..3)")
-        return
-    elseif type(action) == "string" and (action:lower() == "load" or action:lower() == "l") and n then
-        local ok = LoadUserCustomSlot(n)
-        GLOBAL.print(ok
-            and (ui_zh and ("[HyperSmooth] 已载入自定义槽位 " .. n) or ("[HyperSmooth] Loaded Custom Slot " .. n))
-            or (ui_zh and ("[HyperSmooth] 槽位 " .. n .. " 为空") or ("[HyperSmooth] Custom Slot " .. n .. " is empty")))
-        return
-    end
-    GLOBAL.print(ui_zh
-        and "[HyperSmooth] 用法: c_hsslot('save'|'load', 1|2|3)"
-        or "[HyperSmooth] Usage: c_hsslot('save'|'load', 1|2|3)")
-end)
+-- Pure Performance Edition: c_hstune / c_hsslot visual commands removed.
 
 --------------------------------------------------------------------------------
 -- Transactional HS1 Share Code (Sparse-Delta Binary + Optional UTF-8 Title +
@@ -4217,123 +3797,7 @@ function HS_SHARE.TryReadClipboard()
     return ""
 end
 
-rawset(GLOBAL, "c_hsshare", function(arg1, arg2)
-    local ui_zh = ResolveUiIsZh()
-    if type(arg1) == "string" then
-        local a1_trim = arg1:match("^%s*(.-)%s*$") or ""
-        local a1_lo = a1_trim:lower()
-        if a1_lo == "undo" then
-            local ok = HS_SHARE.UndoLastShareImport()
-            GLOBAL.print(ok
-                and (ui_zh and "[HyperSmooth 分享码] 已撤销上次导入，恢复原配置" or "[HyperSmooth Share] Undid last import")
-                or (ui_zh and "[HyperSmooth 分享码] 没有可撤销的导入记录" or "[HyperSmooth Share] Nothing to undo"))
-            return ok
-        elseif a1_lo == "check" and type(arg2) == "string" then
-            local ok, err, st = HS_SHARE.ValidateSharePayload(arg2)
-            if ok and st then
-                local title_s = (#st.name > 0) and (" [" .. st.name .. "]") or ""
-                GLOBAL.print(ui_zh
-                    and string.format("[HyperSmooth 校验通过]%s 基底=预设%d 改动=%d项（未覆盖当前配置）", title_s, st.base_id, st.diff_count)
-                    or string.format("[HyperSmooth VALID]%s base=preset%d diffs=%d (dry-run)", title_s, st.base_id, st.diff_count))
-            else
-                GLOBAL.print("[HyperSmooth] " .. tostring(err))
-            end
-            return ok
-        elseif a1_trim:sub(1, 3) == "HS1" or a1_trim:sub(1, 2) == "HS" or a1_trim:sub(1, 1) == "{" then
-            local ok, err, st = HS_SHARE.ImportSharePayloadTransactional(a1_trim)
-            if ok and st then
-                local title_s = (#st.name > 0) and (" [" .. st.name .. "]") or ""
-                GLOBAL.print(ui_zh
-                    and string.format("[HyperSmooth 分享码] 已校验并导入%s（应用 %d 项参数并保存；可 c_hsshare('undo') 撤销）", title_s, st.diff_count)
-                    or string.format("[HyperSmooth Share] Validated & imported%s (%d params saved; c_hsshare('undo') to revert)", title_s, st.diff_count))
-            else
-                GLOBAL.print("[HyperSmooth] " .. tostring(err))
-            end
-            return ok
-        end
-    end
-    -- Export current look (optional arg1 = scheme title e.g. c_hsshare("暗黑童话"))
-    local code, diffs, cname = HS_SHARE.EncodeCurrentShareCode(type(arg1) == "string" and arg1 or nil)
-    if #cname > 0 then HS_SHARE.current_scheme_name = cname end
-    local copied = HS_SHARE.TryWriteClipboard(code)
-    GLOBAL.print(string.format("[HyperSmooth Share] %s (%d chars, %d diffs%s)",
-        code, #code, diffs, copied and ", COPIED TO CLIPBOARD" or ""))
-    return code
-end)
-
-rawset(GLOBAL, "c_hsjson", function(action, name_arg)
-    local ui_zh = ResolveUiIsZh()
-    local act = type(action) == "string" and action:lower() or "export"
-    if act == "export" or act == "save" then
-        if act == "save" and type(name_arg) == "string" and #HS_SHARE.SanitizeSchemeName(name_arg) > 0 then
-            local cname = HS_SHARE.SanitizeSchemeName(name_arg)
-            HS_SHARE.current_scheme_name = cname
-            local fl = GetActiveVisualFlags()
-            local tn = GetActiveVisTune()
-            local copy_tn = {}
-            for i = 1, #TUNE_KEYS do copy_tn[TUNE_KEYS[i]] = ClampTuneValue(TUNE_KEYS[i], tn[TUNE_KEYS[i]]) end
-            local entry = { name = cname, mask = EncodeCustomVisMask(fl), tune = copy_tn }
-            local replaced = false
-            for i = 1, #HS_SHARE.json_named_library do
-                if HS_SHARE.json_named_library[i].name == cname then
-                    HS_SHARE.json_named_library[i] = entry
-                    replaced = true
-                    break
-                end
-            end
-            if not replaced then HS_SHARE.json_named_library[#HS_SHARE.json_named_library + 1] = entry end
-        end
-        local _, cnt = HS_SHARE.ExportJsonPresetLibrary()
-        GLOBAL.print(ui_zh
-            and string.format("[HyperSmooth JSON] 已写入 %s（共 %d 套方案）", HS_SHARE.JSON_LIB_FILENAME, cnt)
-            or string.format("[HyperSmooth JSON] Exported %s (%d presets)", HS_SHARE.JSON_LIB_FILENAME, cnt))
-        return true
-    elseif act == "reload" then
-        HS_SHARE.ReloadJsonPresetLibrary(function(ok, cnt)
-            GLOBAL.print(ok
-                and (ui_zh and string.format("[HyperSmooth JSON] 已热重载 %s（校验载入 %d 套方案）", HS_SHARE.JSON_LIB_FILENAME, cnt)
-                          or string.format("[HyperSmooth JSON] Reloaded %s (%d valid presets)", HS_SHARE.JSON_LIB_FILENAME, cnt))
-                or (ui_zh and ("[HyperSmooth JSON] 未找到或格式损坏：" .. HS_SHARE.JSON_LIB_FILENAME)
-                          or ("[HyperSmooth JSON] Missing or invalid: " .. HS_SHARE.JSON_LIB_FILENAME)))
-        end)
-        return true
-    elseif act == "list" then
-        local names = {}
-        for sidx = 1, 3 do
-            if custom_slots[sidx] then names[#names + 1] = custom_slots[sidx].name or ("Slot_" .. sidx) end
-        end
-        for i = 1, #HS_SHARE.json_named_library do
-            names[#names + 1] = HS_SHARE.json_named_library[i].name
-        end
-        GLOBAL.print("[HyperSmooth JSON Library] " .. (#names > 0 and table.concat(names, ", ") or "(empty)"))
-        return names
-    elseif act == "load" and type(name_arg) == "string" then
-        local target = HS_SHARE.SanitizeSchemeName(name_arg)
-        local found = nil
-        for sidx = 1, 3 do
-            local sl = custom_slots[sidx]
-            if sl and ((sl.name or ("Slot_" .. sidx)) == target) then found = sl; break end
-        end
-        if not found then
-            for i = 1, #HS_SHARE.json_named_library do
-                if HS_SHARE.json_named_library[i].name == target then found = HS_SHARE.json_named_library[i]; break end
-            end
-        end
-        if not found then
-            GLOBAL.print((ui_zh and "[HyperSmooth JSON] 未找到方案: " or "[HyperSmooth JSON] Preset not found: ") .. target)
-            return false
-        end
-        local code = HS_SHARE.EncodeShareCodeFromState(HS_SHARE.DecodeFlagsMaskToTable(found.mask or 0), found.tune, target)
-        local ok, err = HS_SHARE.ImportSharePayloadTransactional(code)
-        GLOBAL.print(ok
-            and ((ui_zh and "[HyperSmooth JSON] 已载入方案: " or "[HyperSmooth JSON] Loaded preset: ") .. target)
-            or ("[HyperSmooth JSON] " .. tostring(err)))
-        return ok
-    end
-    GLOBAL.print(ui_zh
-        and "[HyperSmooth JSON] 用法: c_hsjson('export'|'reload'|'list'|'save'|'load', [方案名])"
-        or "[HyperSmooth JSON] Usage: c_hsjson('export'|'reload'|'list'|'save'|'load', [name])")
-end)
+-- Pure Performance Edition: c_hsshare / c_hsjson removed.
 
 -- =============================================================================
 -- HyperShade Built-In Curated Preset Gallery (6 Original Studio-Tuned Presets)
@@ -4581,32 +4045,7 @@ function HS_SHARE.ApplyBuiltinPreset(id_or_idx)
     return true, nil, entry
 end
 
-rawset(GLOBAL, "c_hspreset", function(arg1)
-    local ui_zh = ResolveUiIsZh()
-    local list = HS_SHARE.BUILTIN_GALLERY or {}
-    if arg1 == nil or arg1 == "list" then
-        local active = HS_SHARE.GetActiveBuiltinId()
-        GLOBAL.print(ui_zh
-            and "[HyperShade 预设面板] 内置 6 套原创调试档位（输入 c_hspreset(编号或id) 一键切换）："
-            or "[HyperShade Presets] 6 built-in curated looks (run c_hspreset(index_or_id) to apply):")
-        for i = 1, #list do
-            local p = list[i]
-            local mark = (active == p.id) and "*" or " "
-            GLOBAL.print(string.format("  %s [%d] %-15s %s — %s",
-                mark, i, p.id, ui_zh and p.zh or p.en, ui_zh and p.desc_zh or p.desc_en))
-        end
-        return true
-    end
-    local ok, err, entry = HS_SHARE.ApplyBuiltinPreset(arg1)
-    if ok and entry then
-        GLOBAL.print(ui_zh
-            and string.format("[HyperShade 预设] 已切换至「%s」（可 c_hsshare('undo') 一键撤销）", entry.zh)
-            or string.format("[HyperShade Preset] Applied '%s' (run c_hsshare('undo') to revert)", entry.en))
-        return true
-    end
-    GLOBAL.print("[HyperShade Preset] " .. tostring(err or "unknown preset"))
-    return false
-end)
+-- Pure Performance Edition: c_hspreset removed.
 
 -- =============================================================================
 -- HyperShade Visual Closed-Loop (Reference Image / Live Frame -> Capability
@@ -4864,9 +4303,6 @@ HS_SHARE.Look.ConsoleCmd = function(arg1, arg2)
     end
     return ok
 end
-rawset(GLOBAL, "c_hslook", HS_SHARE.Look.ConsoleCmd)
-rawset(GLOBAL, "c_hsmatch", HS_SHARE.Look.ConsoleCmd)
-
 rawset(GLOBAL, "c_hsclip", function(on)
     local ui_zh = ResolveUiIsZh()
     if type(on) == "boolean" then
@@ -4899,19 +4335,6 @@ rawset(GLOBAL, "c_hscrashreport", function()
             and "[HyperSmooth 崩溃侦探] 需要原生 bin64/dinput8.dll v2.9.5 支持"
             or "[HyperSmooth Crash Detective] Requires native bin64/dinput8.dll v2.9.5")
     end
-end)
-
-rawset(GLOBAL, "c_hsbench", function(on)
-    if on == nil then
-        visual_bench_pinned = not visual_bench_pinned
-    else
-        visual_bench_pinned = on and true or false
-    end
-    hud_dirty_now = true
-    local ui_zh = ResolveUiIsZh()
-    GLOBAL.print(ui_zh
-        and ("[HyperSmooth] HUD 显卡/显存测试条 -> " .. (visual_bench_pinned and "常驻开启" or "仅切画质时显示"))
-        or ("[HyperSmooth] HUD GPU/VRAM benchmark strip -> " .. (visual_bench_pinned and "PINNED ON" or "AUTO")))
 end)
 
 --------------------------------------------------------------------------------
@@ -4986,61 +4409,7 @@ if HS_CFG.SKIP_TOP_MODS_QUERY and TheSim and getmetatable then
     end)
 end
 
---------------------------------------------------------------------------------
--- 2B. Unconditional SimReset / DoRestart / Shutdown Teardown & ShadeType Reuse
---     Ensures VolLight (ShadeRenderer texHandles) and VFX hosts cleanly disarm
---     before UnloadPrefabs tears down mod assets (prevents C++ dangling-tex AV).
---------------------------------------------------------------------------------
-pcall(function()
-    local function RunPreResetTeardown(instanceparameters)
-        local ok_vl, vl = pcall(function() return HS_VOLLIGHT end)
-        if ok_vl and type(vl) == "table" then
-            if type(vl.GetPersistentShadeIds) == "function" then
-                local ok_ids, sids = pcall(vl.GetPersistentShadeIds)
-                if ok_ids and type(sids) == "table" then
-                    if instanceparameters == nil then
-                        instanceparameters = {}
-                    end
-                    instanceparameters._hakimi_shade_types = sids
-                    local s = rawget(GLOBAL, "Settings")
-                    if type(s) == "table" then
-                        s._hakimi_shade_types = sids
-                    end
-                end
-            end
-            if type(vl.Shutdown) == "function" then
-                pcall(vl.Shutdown)
-            end
-        end
-        local ok_vfx, vfx = pcall(function() return HS_VFX end)
-        if ok_vfx and type(vfx) == "table" and type(vfx.Shutdown) == "function" then
-            pcall(vfx.Shutdown)
-        end
-        return instanceparameters
-    end
-
-    local orig_SimReset = rawget(GLOBAL, "SimReset")
-    if type(orig_SimReset) == "function" then
-        rawset(GLOBAL, "SimReset", function(instanceparameters, ...)
-            local ip = RunPreResetTeardown(instanceparameters)
-            return orig_SimReset(ip, ...)
-        end)
-    end
-    local orig_DoRestart = rawget(GLOBAL, "DoRestart")
-    if type(orig_DoRestart) == "function" then
-        rawset(GLOBAL, "DoRestart", function(...)
-            RunPreResetTeardown(nil)
-            return orig_DoRestart(...)
-        end)
-    end
-    local orig_Shutdown = rawget(GLOBAL, "Shutdown")
-    if type(orig_Shutdown) == "function" then
-        rawset(GLOBAL, "Shutdown", function(...)
-            RunPreResetTeardown(nil)
-            return orig_Shutdown(...)
-        end)
-    end
-end)
+-- Pure Performance Edition: no VolLight/VFX ShadeRenderer teardown needed.
 
 --------------------------------------------------------------------------------
 -- 3. Pure-Client Zero-Reload Cave <-> Surface Acceleration (Cross-SimReset!)
@@ -5282,7 +4651,8 @@ function HS_HITFEEL.NowSec()
         local v = fnReal()
         if type(v) == "number" then return v end
     end
-    local fnClk = (GLOBAL.os and GLOBAL.os.clock) or os.clock
+    local os_mod = rawget(GLOBAL, "os")
+    local fnClk = (type(os_mod) == "table") and os_mod.clock or nil
     return (type(fnClk) == "function") and (fnClk() or 0.0) or 0.0
 end
 
@@ -5477,9 +4847,6 @@ do
                 ct_fast_streak = 0
                 ct_discrete_streak = 0
                 ct_continuous_bypass = false
-                if HS_HITFEEL ~= nil then
-                    HS_HITFEEL.punch_t = 99.0
-                end
                 return old_Snap(cam, ...)
             end
         end
@@ -5651,19 +5018,6 @@ do
                     if type(cam.Apply) == "function" then
                         cam:Apply()
                     end
-                end
-            end
-
-            if HS_HITFEEL ~= nil and HS_HITFEEL.punch_t < HS_HITFEEL.punch_dur and cam.currentpos ~= nil and type(cam.Apply) == "function" then
-                local pox, poz = HS_HITFEEL.StepCameraPunch(dt)
-                if pox ~= 0.0 or poz ~= 0.0 then
-                    local spx, spy, spz = cam.currentpos.x, cam.currentpos.y, cam.currentpos.z
-                    cam.currentpos.x = spx + pox
-                    cam.currentpos.z = spz + poz
-                    cam:Apply()
-                    cam.currentpos.x = spx
-                    cam.currentpos.y = spy
-                    cam.currentpos.z = spz
                 end
             end
         end
@@ -6159,7 +5513,8 @@ if HS_CFG.SMOOTH_UI_240HZ then
 
         local GEO_IDLE_SENTINEL = { false, false }
         local fnRealSec = rawget(GLOBAL, "GetTimeRealSeconds")
-        local fnClock = (GLOBAL.os and GLOBAL.os.clock) or os.clock
+        local os_mod = rawget(GLOBAL, "os")
+        local fnClock = (type(os_mod) == "table") and os_mod.clock or nil
         local function GeoNow()
             if type(fnRealSec) == "function" then
                 local v = fnRealSec()
@@ -7334,18 +6689,16 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
     local init_hud_state = current_show_fps_hud and ((current_hud_mode == "detail") and 2 or 1) or 0
     self.options.hc_show_hud = init_hud_state
     self.working.hc_show_hud = init_hud_state
-    self.options.hc_visual = current_visual_preset
-    self.working.hc_visual = current_visual_preset
 
-    -- Update official Refresh Rate tooltip to reflect live HyperSmooth v2.8.0 RTSS control
+    -- Update official Refresh Rate tooltip to reflect live HyperSmooth v2.9.7-pure RTSS control
     if self.refreshRateSpinner.parent then
         if is_zh then
             self.refreshRateSpinner.parent.tooltip_text = has_dll
-                and "由 HyperSmooth v2.8.0 零争抢 RTSS + D3D9Ex 1帧低延迟引擎实时接管：支持全屏/窗口自由切帧（60~360/无限制）"
+                and "由 HyperSmooth v2.9.7-pure 零争抢 RTSS + D3D9Ex 1帧低延迟引擎实时接管：支持全屏/窗口自由切帧（60~360/无限制）"
                 or "需安装配套 bin64/dinput8.dll 原生插件方可突破官方 60 帧上限与启用 RTSS 稳帧（当前仅控制全屏显示器模式）"
         else
             self.refreshRateSpinner.parent.tooltip_text = has_dll
-                and "Powered live by HyperSmooth v2.8.0 RTSS Pacer + D3D9Ex 1-Frame Reflex Queue: 60-360 FPS or Unlimited."
+                and "Powered live by HyperSmooth v2.9.7-pure RTSS Pacer + D3D9Ex 1-Frame Reflex Queue: 60-360 FPS or Unlimited."
                 or "Install bin64/dinput8.dll companion plugin to unlock frame rate above 60 FPS & RTSS pacing."
         end
     end
@@ -7522,41 +6875,6 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
         self.hcHudSpinner:SetSelectedIndex(HudValToIdx(self.working.hc_show_hud))
         BindPendingHighlight(self.hcSkeletalSpinner)
         BindPendingHighlight(self.hcHudSpinner)
-
-        -- Right-column row 8: Player-First Visual Fidelity Preset (Default: Vanilla Pure)
-        if (#self.right_spinners_graphics + 1) <= grid_rows then
-            local vis_opts = is_zh and {
-                { text = "原版纯净", data = 0 },
-                { text = "护眼高清", data = 1 },
-                { text = "柔和绘本", data = 2 },
-            } or {
-                { text = "Vanilla", data = 0 },
-                { text = "Eye-Care HD", data = 1 },
-                { text = "Storybook", data = 2 },
-            }
-            if EncodeCustomVisMask(custom_vis_flags) > 0 or self.working.hc_visual == 3 then
-                vis_opts[#vis_opts + 1] = is_zh and { text = "自定义", data = 3 } or { text = "Custom", data = 3 }
-            end
-            local vis_label = is_zh and "画质增强" or "Visual Fidelity"
-            local vis_tip = is_zh
-                and (has_dll and "玩家优先原则：默认原版纯净，不强迫后处理；关闭后完整恢复原版。护眼高清（16×AF + 1.0×光照 + 轻度保真锐化 + 温和接地阴影，关泛光全效）；亦可在模组配置页或控制台 c_hsopt 逐项独立开关"
-                             or "默认原版纯净，关闭即完整恢复原版；启用后提供轻度保真微锐化与暗夜防色带（搭配 bin64/dinput8.dll 解锁 16×AF、全分辨率光照与温和接地阴影）")
-                or (has_dll and "Player-First: Vanilla Pure by default; disabling restores 100% stock visuals. Eye-Care HD works with Bloom OFF; individual toggles available in Mod Config or c_hsopt()."
-                            or "Vanilla Pure by default. Eye-Care CAS + anti-banding (install bin64/dinput8.dll for 16x AF, 1.0x LightMap & Contact AO).")
-            self.hcVisualSpinner = CreateNativeGraphicsSpinner(vis_label, vis_opts, vis_tip)
-            self.hcVisualSpinner.OnChanged = function(_, data)
-                self.working.hc_visual = data
-                self:UpdateMenu()
-            end
-            local r3 = #self.right_spinners_graphics + 1
-            table.insert(self.right_spinners_graphics, self.hcVisualSpinner)
-            grid:AddItem(self.hcVisualSpinner.parent, 2, r3)
-            AttachTooltip(self.hcVisualSpinner.parent, tip_txt, tip_div)
-            local vidx = (self.working.hc_visual or 0) + 1
-            if vidx < 1 or vidx > #vis_opts then vidx = 1 end
-            self.hcVisualSpinner:SetSelectedIndex(vidx)
-            BindPendingHighlight(self.hcVisualSpinner)
-        end
     end
 
     -- 6. Sync on InitializeSpinners (handles RevertChanges cleanly)
@@ -7573,14 +6891,6 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
         if scr.hcHudSpinner then
             scr.hcHudSpinner:SetSelectedIndex(HudValToIdx(scr.working.hc_show_hud))
             scr.hcHudSpinner:SetHasModification(false)
-        end
-        if scr.hcVisualSpinner then
-            local opts = scr.hcVisualSpinner.options
-            local max_i = (type(opts) == "table" and #opts) or 3
-            local vidx = (scr.working.hc_visual or 0) + 1
-            if vidx < 1 or vidx > max_i then vidx = 1 end
-            scr.hcVisualSpinner:SetSelectedIndex(vidx)
-            scr.hcVisualSpinner:SetHasModification(false)
         end
         return r
     end
@@ -7608,12 +6918,6 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
                 current_show_fps_hud = hv and true or false
             end
         end
-        if scr.working.hc_visual ~= nil then
-            if scr.working.hc_visual ~= current_visual_preset then
-                visual_bench_timer = 15.0
-            end
-            current_visual_preset = scr.working.hc_visual
-        end
         SyncToNativePlugin(true)
         return r
     end
@@ -7632,10 +6936,6 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
             if scr.hcHudSpinner then
                 scr.hcHudSpinner.default_index = scr.hcHudSpinner:GetSelectedIndex()
                 scr.hcHudSpinner:SetHasModification(false)
-            end
-            if scr.hcVisualSpinner then
-                scr.hcVisualSpinner.default_index = scr.hcVisualSpinner:GetSelectedIndex()
-                scr.hcVisualSpinner:SetHasModification(false)
             end
             if cb then cb(...) end
         end, ...)
@@ -8256,7 +7556,7 @@ do
         end
 
         if rawget(GLOBAL, "BRANCH") ~= "dev" then
-            local _unpack = rawget(GLOBAL, "unpack") or unpack
+            local _unpack = rawget(GLOBAL, "unpack") or (type(table) == "table" and table.unpack)
 
             if not EntityScript._hs_fast_hastags and CanReplaceEntityScriptFn(EntityScript.HasTags) then
                 EntityScript._hs_fast_hastags = true
@@ -8333,7 +7633,7 @@ do
             return key
         end
         if string.find(src, "dst_smooth_highfps", 1, true) or string.find(src, "hs_panel", 1, true) then
-            return "HyperShade"
+            return "HyperSmooth"
         end
         return "Vanilla/Core"
     end
@@ -8699,9 +7999,7 @@ AddClassPostConstruct("screens/playerhud", function(self)
         if old_OnUpdate then
             old_OnUpdate(hud, dt)
         end
-        if dt and dt > 0 and dt < 0.5 then
-            TickVisualStudioDynamic(dt)
-        end
+        SyncClipCursorToNative(false)
         if not (fps_hud_text and fps_hud_text.inst and fps_hud_text.inst:IsValid()) then
             return
         end
@@ -8717,12 +8015,6 @@ AddClassPostConstruct("screens/playerhud", function(self)
                     fps_hud_text:Hide()
                 end
             end
-        end
-        if HS_SHARE.Look and HS_SHARE.Look.pending then
-            HS_SHARE.Look.TickPoll()
-        end
-        if visual_bench_timer > 0 then
-            visual_bench_timer = visual_bench_timer - (dt or 0)
         end
         if hud_dirty_now or accum_time >= 0.25 then
             if accum_time > 0 and accum_frames > 0 then
@@ -8808,25 +8100,6 @@ AddClassPostConstruct("screens/playerhud", function(self)
                 end
             end
 
-            -- Append compact GPU/Busy/VRAM telemetry for 12s after visual switch or when pinned via c_hsbench()
-            if visual_bench_timer > 0 or visual_bench_pinned then
-                local fnPerf = rawget(GLOBAL, "HyperSmooth_GetVisualPerf")
-                if type(fnPerf) == "function" then
-                    local okP, _, _, _, wMs, _, bMs, _, vCur = pcall(fnPerf)
-                    if okP then
-                        local mode_tags = ui_zh
-                            and { [0] = "原版", [1] = "护眼高清", [2] = "柔和绘本", [3] = "自定义" }
-                            or { [0] = "Vanilla", [1] = "EyeHD", [2] = "Storybook", [3] = "Custom" }
-                        local tag = mode_tags[current_visual_preset] or mode_tags[0]
-                        local vram_part = (type(vCur) == "number" and vCur > 0.5)
-                            and string.format(" %.0fMB", vCur) or ""
-                        metric_str = metric_str .. (ui_zh
-                            and string.format(" | %s 耗时%.1fms(世界%.1f)%s", tag, bMs or 0, wMs or 0, vram_part)
-                            or string.format(" | %s %.1fms(W%.1f)%s", tag, bMs or 0, wMs or 0, vram_part))
-                    end
-                end
-            end
-
             if toast_timer > 0 and toast_msg then
                 if not current_show_fps_hud then
                     fps_hud_text:Show()
@@ -8906,28 +8179,6 @@ local HOTKEY_ACTIONS = {
         hud_dirty_now = true
     end,
     hotkey_hud = CycleHudStateWithToast,
-    hotkey_visual = function()
-        local ui_zh = ResolveUiIsZh()
-        local has_custom = HasAnyCustomActive()
-        local cycle_n = has_custom and 4 or 3
-        current_visual_preset = (current_visual_preset + 1) % cycle_n
-        visual_bench_timer = 12.0
-        SyncToNativePlugin(true)
-        local labels = ui_zh and {
-            [0] = "画质 -> 原版纯净",
-            [1] = "画质 -> 护眼高清",
-            [2] = "画质 -> 电影绘本",
-            [3] = "画质 -> 自定义",
-        } or {
-            [0] = "Visual -> Vanilla",
-            [1] = "Visual -> Eye-Care HD",
-            [2] = "Visual -> Cinematic",
-            [3] = "Visual -> Custom",
-        }
-        toast_msg = labels[current_visual_preset] or ((ui_zh and "画质 -> " or "Visual -> ") .. tostring(current_visual_preset))
-        toast_timer = 2.5
-        hud_dirty_now = true
-    end,
     hotkey_panel = function()
         if type(HS_TogglePanel) == "function" then
             HS_TogglePanel()
@@ -9048,29 +8299,39 @@ HS_PanelApi = {
         hud_dirty_now = true
     end,
     StepTune = function(field, delta)
-        if type(field) ~= "string" or TUNE_BOUNDS[field] == nil or type(delta) ~= "number" then return end
-        local cur_val = GetActiveVisTune()[field]
+        if (field ~= "anim_spline" and field ~= "anim_crossfade") or TUNE_BOUNDS[field] == nil or type(delta) ~= "number" then
+            return
+        end
+        local cur_val = vis_tune[field]
         if type(cur_val) ~= "number" then cur_val = TUNE_BOUNDS[field].default end
-        ApplyTuneValue(field, cur_val + delta)
+        local cv = ClampTuneValue(field, cur_val + delta)
+        vis_tune[field] = cv
+        if PRESET_TUNE[0] then PRESET_TUNE[0][field] = cv end
+        current_visual_preset = 0
+        SyncToNativePlugin(true)
+        hud_dirty_now = true
     end,
     SetTune = function(field, val)
-        ApplyTuneValue(field, val)
-    end,
-    ToggleTuneBool = function(field)
-        local b = TUNE_BOUNDS[field]
-        if not (b and b.is_bool) then return end
-        local cur_on = (GetActiveVisTune()[field] or 0) > 0.5
-        if field == "vol_lightrays_everywhere" and (not cur_on) then
-            if ClampTuneValue("vol_lightrays", GetActiveVisTune().vol_lightrays) <= 0.001 then
-                ApplyTuneValue("vol_lightrays", 0.85)
-            end
+        if field == "anim_spline" or field == "anim_crossfade" then
+            local cv = ClampTuneValue(field, val)
+            vis_tune[field] = cv
+            if PRESET_TUNE[0] then PRESET_TUNE[0][field] = cv end
+            current_visual_preset = 0
+            SyncToNativePlugin(true)
+            hud_dirty_now = true
         end
-        ApplyTuneValue(field, cur_on and 0 or 1)
     end,
+    ToggleTuneBool = function(_) end,
     ResetTuneField = function(field)
         local b = TUNE_BOUNDS[field]
         if not b then return end
-        ApplyTuneValue(field, b.default)
+        if field == "anim_spline" or field == "anim_crossfade" then
+            vis_tune[field] = b.default
+            if PRESET_TUNE[0] then PRESET_TUNE[0][field] = b.default end
+            current_visual_preset = 0
+            SyncToNativePlugin(true)
+            hud_dirty_now = true
+        end
     end,
     ResetTuneGroup = function(keys)
         if type(keys) ~= "table" then return end
@@ -9564,52 +8825,7 @@ HS_PanelApi = {
     end,
 }
 
-rawset(GLOBAL, "c_hsclarity", function(grade, strength)
-    local ui_zh = ResolveUiIsZh()
-    if grade == nil and strength == nil then
-        local snap = HS_PanelApi.GetSnapshot()
-        local cs = snap.clarity_stats or {}
-        local g = snap.clarity_grade or 0
-        local names_zh = { [0] = "原版 (0)", [1] = "清晰 (1)", [2] = "超清 (2)", [3] = "蓝光 (3)" }
-        local names_en = { [0] = "Vanilla (0)", [1] = "HD Clarity (1)", [2] = "UltraHD (2)", [3] = "BluRay 4K (3)" }
-        GLOBAL.print(string.format(
-            ui_zh
-                and "[HyperSmooth 清晰度] 当前=%s | 强度=%.0f%% | GPU计算=%s(就绪=%s) %.2fms | 16F HDR光照=%s | 阴影=%d | 额外显存=%.1fMB | 用法: c_hsclarity(0|1|2|3, [0.20..1.50])"
-                or "[HyperSmooth Clarity] current=%s | Str=%.0f%% | GPU Compute=%s(ready=%s) %.2fms | 16F HDR LM=%s | Shadow=%d | ExtraVRAM=%.1fMB | usage: c_hsclarity(0|1|2|3, [0.20..1.50])",
-            ui_zh and (names_zh[g] or tostring(g)) or (names_en[g] or tostring(g)),
-            (snap.clarity_strength or 1.00) * 100.0,
-            (cs.active == true) and "ON" or "OFF",
-            (cs.supported == true) and "YES" or "NO",
-            cs.gpu_ms or 0.0,
-            (cs.hdr_lm == true) and "RGBA16" or "RGBA8",
-            cs.shadow_res or 0,
-            cs.vram_mb or 0.0))
-        return g
-    end
-    if type(strength) == "number" then
-        HS_PanelApi.SetClarityStrength(strength)
-    end
-    if grade == nil then
-        return HS_CFG.clarity_grade or 0
-    end
-    local ok = HS_PanelApi.SetClarityGrade(grade)
-    if ok then
-        local g = HS_CFG.clarity_grade or 0
-        local names_zh = { [0] = "原版 (0)", [1] = "清晰 (1·1080p精修)", [2] = "超清 (2·2K GPU重构)", [3] = "蓝光 (3·4K母带超采)" }
-        local names_en = { [0] = "Vanilla (0)", [1] = "HD Clarity (1)", [2] = "UltraHD Compute (2)", [3] = "BluRay 4K (3)" }
-        GLOBAL.print(string.format(
-            ui_zh
-                and "[HyperSmooth 清晰度] 已切换为 -> %s (重构强度 %.0f%%)"
-                or "[HyperSmooth Clarity] Switched to -> %s (Strength %.0f%%)",
-            ui_zh and (names_zh[g] or tostring(g)) or (names_en[g] or tostring(g)),
-            (HS_CFG.clarity_strength or 1.00) * 100.0))
-    else
-        GLOBAL.print(ui_zh
-            and "[HyperSmooth 清晰度] 无效参数，请传 0(原版) / 1(清晰) / 2(超清) / 3(蓝光)"
-            or "[HyperSmooth Clarity] Invalid argument; use 0 (vanilla), 1 (hd), 2 (ultrahd), or 3 (bluray)")
-    end
-    return ok
-end)
+-- Pure Performance Edition: c_hsclarity visual command removed.
 
 rawset(GLOBAL, "c_hstier", function(tier)
     local ui_zh = ResolveUiIsZh()

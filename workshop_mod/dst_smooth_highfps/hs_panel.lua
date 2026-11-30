@@ -2,6 +2,15 @@
 -- Zero visual/shader/grading clutter; focused purely on FPS, smoothness, input latency, and diagnostics.
 
 local G = GLOBAL
+local pcall = G.pcall
+local rawget = G.rawget
+local type = G.type
+local pairs = G.pairs
+local math = G.math
+local string = G.string
+local table = G.table
+local tonumber = G.tonumber
+local tostring = G.tostring
 local Widget = G.require "widgets/widget"
 local Image = G.require "widgets/image"
 local Text = G.require "widgets/text"
@@ -119,14 +128,14 @@ local function CreatePurePanel(parent_hud)
     NewImage(panel, 0, H * 0.5 - 23, W, 46, 0.078, 0.092, 0.130, 0.99)
     NewImage(panel, 0, H * 0.5 - 46, W, 2, 0.95, 0.74, 0.36, 0.85)
 
-    local title_t = NewText(panel, 20, is_zh and "HyperSmooth 纯净版" or "HyperSmooth Pure", -W * 0.5 + 114, H * 0.5 - 16, 210, 26, G.ANCHOR_LEFT, 0.98, 0.80, 0.42, 1.0)
-    local sub_t = NewText(panel, 12, is_zh and "纯血超帧丝滑 · 零画质接管" or "Pure FPS & Motion · Zero Visual Hooks", -W * 0.5 + 114, H * 0.5 - 35, 220, 16, G.ANCHOR_LEFT, 0.62, 0.70, 0.80, 0.95)
+    local title_t = NewText(panel, 20, is_zh and "HyperSmooth 纯净版" or "HyperSmooth Pure", -W * 0.5 + 110, H * 0.5 - 16, 204, 26, G.ANCHOR_LEFT, 0.98, 0.80, 0.42, 1.0)
+    local sub_t = NewText(panel, 12, is_zh and "纯血超帧丝滑 · 零画质接管" or "Pure FPS & Motion · Zero Visual Hooks", -W * 0.5 + 106, H * 0.5 - 35, 196, 16, G.ANCHOR_LEFT, 0.62, 0.70, 0.80, 0.95)
 
     local QQ_GROUP = "978808336"
     local qq_flash, qq_flash_t = 0, 0
     local DoRefresh
 
-    local qq_btn = NewButton(panel, W * 0.5 - 110, H * 0.5 - 35, 196, 18, "QQ: " .. QQ_GROUP, 13, function()
+    local qq_btn = NewButton(panel, W * 0.5 - 102, H * 0.5 - 35, 184, 18, "QQ: " .. QQ_GROUP, 13, function()
         local fnClip = rawget(G, "HyperSmooth_SetClipboard")
         local copied = false
         if type(fnClip) == "function" then
@@ -211,7 +220,7 @@ local function CreatePurePanel(parent_hud)
     AddStepper(-16, "anim_crossfade", "动作切换过渡时长", "Clip Crossfade Duration", 5.0, "%.0fms", 1)
 
     -- Hardware Tier Strip
-    local hw_lbl = NewText(panel, 14, is_zh and "硬件调度档位" or "Hardware Tier", -W * 0.5 + 70, -58, 110, 20, G.ANCHOR_LEFT, 0.82, 0.88, 0.96, 0.98)
+    local hw_lbl = NewText(panel, 14, is_zh and "硬件调度档位" or "Hardware Tier", -W * 0.5 + 62, -58, 100, 20, G.ANCHOR_LEFT, 0.82, 0.88, 0.96, 0.98)
     local hw_defs = {
         { id = 0, zh = "省电低配", en = "Low Spec" },
         { id = 1, zh = "均衡标准", en = "Balanced" },
@@ -220,9 +229,9 @@ local function CreatePurePanel(parent_hud)
     local hw_btns = {}
     for i = 1, 3 do
         local d = hw_defs[i]
-        local bx = -36 + (i - 1) * 106
-        local bg = NewImage(panel, bx, -58, 98, 24, 0.12, 0.14, 0.19, 0.95)
-        local btn = NewButton(panel, bx, -58, 98, 24, is_zh and d.zh or d.en, 13, function()
+        local bx = -48 + (i - 1) * 100
+        local bg = NewImage(panel, bx, -58, 94, 24, 0.12, 0.14, 0.19, 0.95)
+        local btn = NewButton(panel, bx, -58, 94, 24, is_zh and d.zh or d.en, 13, function()
             if api.SetHardwareTier then api.SetHardwareTier(d.id) end
             if DoRefresh then DoRefresh() end
         end)
@@ -230,14 +239,15 @@ local function CreatePurePanel(parent_hud)
     end
 
     -- Mod Culprit Profiler Box
-    NewImage(panel, 0, -158, W - 24, 152, 0.055, 0.068, 0.092, 0.94)
-    local prof_title = NewText(panel, 14, is_zh and "模组卡顿定位诊断 (c_hsprof)" or "Mod Lag Profiler (c_hsprof)", -W * 0.5 + 124, -100, 220, 20, G.ANCHOR_LEFT, 0.72, 0.92, 1.0, 1.0)
-    local prof_bg = NewImage(panel, W * 0.5 - 76, -100, 120, 24, 0.14, 0.28, 0.36, 0.95)
-    local prof_btn = NewButton(panel, W * 0.5 - 76, -100, 120, 24, is_zh and "采样 3 秒" or "Scan 3s", 13, function()
+    NewImage(panel, 0, -170, W - 24, 166, 0.055, 0.068, 0.092, 0.94)
+    local prof_title = NewText(panel, 14, is_zh and "模组卡顿定位诊断 (c_hsprof)" or "Mod Lag Profiler (c_hsprof)", -W * 0.5 + 124, -104, 220, 20, G.ANCHOR_LEFT, 0.72, 0.92, 1.0, 1.0)
+    local prof_bg = NewImage(panel, W * 0.5 - 76, -104, 120, 24, 0.14, 0.28, 0.36, 0.95)
+    local prof_btn = NewButton(panel, W * 0.5 - 76, -104, 120, 24, is_zh and "采样 3 秒" or "Scan 3s", 13, function()
         if api.StartModProfiler then api.StartModProfiler(3) end
         if DoRefresh then DoRefresh() end
     end)
-    local prof_body = NewText(panel, 12, "", 0, -168, W - 44, 108, G.ANCHOR_LEFT, 0.84, 0.88, 0.94, 0.95)
+    local prof_body = NewText(panel, 12, "", 0, -180, W - 40, 120, G.ANCHOR_LEFT, 0.84, 0.88, 0.94, 0.95)
+    if prof_body.SetVAlign then prof_body:SetVAlign(G.ANCHOR_TOP) end
 
     local function RefreshTelemetry()
         local snap = api.GetSnapshot and api.GetSnapshot() or {}
@@ -269,14 +279,28 @@ local function CreatePurePanel(parent_hud)
         end
 
         local pst = api.GetModProfilerState and api.GetModProfilerState() or nil
-        if type(pst) == "table" and pst.active then
+        if type(pst) == "table" and pst.running then
             prof_bg:SetTint(0.32, 0.24, 0.10, 0.95)
             prof_btn:SetText(zh_now and "采样中..." or "Scanning...")
             prof_body:SetString(zh_now and "正在采样 Lua 热点，请正常操作游戏..." or "Sampling Lua hotspots...")
-        elseif type(pst) == "table" and type(pst.lines) == "table" and #pst.lines > 0 then
+        elseif type(pst) == "table" and type(pst.top_mods) == "table" and (#pst.top_mods > 0 or (tonumber(pst.total) or 0) > 0) then
             prof_bg:SetTint(0.14, 0.28, 0.36, 0.95)
             prof_btn:SetText(zh_now and "再次采样 3 秒" or "Scan 3s Again")
-            prof_body:SetString(table.concat(pst.lines, "\n"))
+            local lines = {}
+            lines[#lines + 1] = zh_now
+                and string.format("采样 %.1fs (%d样本) 耗时 Top:", tonumber(pst.elapsed) or 0, tonumber(pst.total) or 0)
+                or string.format("Scan %.1fs (%d samples) Top Mods:", tonumber(pst.elapsed) or 0, tonumber(pst.total) or 0)
+            local n_mods = math.min(4, #pst.top_mods)
+            for i = 1, n_mods do
+                local m = pst.top_mods[i]
+                if type(m) == "table" then
+                    lines[#lines + 1] = string.format("%d. %5.1f%% (%d) %s", i, tonumber(m.pct) or 0, tonumber(m.count) or 0, tostring(m.name or "?"))
+                end
+            end
+            if #pst.top_mods == 0 then
+                lines[#lines + 1] = zh_now and "暂无模组耗时热点" or "No mod hotspots captured"
+            end
+            prof_body:SetString(table.concat(lines, "\n"))
         else
             prof_bg:SetTint(0.14, 0.28, 0.36, 0.95)
             prof_btn:SetText(zh_now and "采样 3 秒" or "Scan 3s")
@@ -300,7 +324,7 @@ local function CreatePurePanel(parent_hud)
 
         hud_lbl:SetString(zh_now and "左上角性能显示" or "Performance HUD")
         local hm = snap.hud_mode or "simple"
-        local hstr = (snap.show_fps == false) and (zh_now and "隐藏" or "Hidden")
+        local hstr = (snap.hud_show == false) and (zh_now and "隐藏" or "Hidden")
             or (hm == "detail" and (zh_now and "详细" or "Detailed") or (zh_now and "简洁" or "Compact"))
         hud_val:SetString(hstr)
 

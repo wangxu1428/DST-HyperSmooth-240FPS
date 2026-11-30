@@ -91,13 +91,9 @@ local KB_ZH = {
         label = "切换帧率 HUD 热键",
         hover = "点击绑定按键或鼠标侧键，局内按键循环切换右上角 HUD：简洁 -> 详细 -> 隐藏（默认禁用）",
     },
-    hotkey_visual = {
-        label = "循环切换画质热键",
-        hover = "点击绑定按键或鼠标侧键，局内一键在原版纯净 / 护眼高清 / 柔和绘本间对比（默认禁用）",
-    },
     hotkey_panel = {
-        label = "开关微调侧栏热键",
-        hover = "点击绑定按键或鼠标侧键，局内不暂停呼出右侧微调面板（也可输入 c_hsmenu()，默认禁用）",
+        label = "开关纯净性能面板热键",
+        hover = "点击绑定按键或鼠标侧键，局内呼出右侧纯净性能面板：240Hz 补帧/低延迟/硬件档位/模组卡顿诊断（也可输入 c_hsmenu()，默认禁用）",
     },
 }
 
@@ -114,13 +110,9 @@ local KB_EN = {
         label = "Cycle FPS HUD Mode Hotkey",
         hover = "Click to bind any key or mouse button to cycle top-right HUD: Compact -> Detailed -> Hidden (disabled by default)",
     },
-    hotkey_visual = {
-        label = "Cycle Visual Preset Hotkey",
-        hover = "Click to bind any key or mouse button for 0ms visual preset A/B comparison (disabled by default)",
-    },
     hotkey_panel = {
-        label = "Toggle In-Game Sidebar Hotkey",
-        hover = "Click to bind any key or mouse button to open the live tuning sidebar (or run c_hsmenu(); disabled by default)",
+        label = "Toggle Pure Performance Panel Hotkey",
+        hover = "Click to bind any key or mouse button to toggle the Pure Performance sidebar (or run c_hsmenu(); disabled by default)",
     },
 }
 
