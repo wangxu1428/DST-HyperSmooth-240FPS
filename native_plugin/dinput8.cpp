@@ -732,7 +732,7 @@ std::atomic<bool> g_compatEnableGlCanaryProbe{true};
 std::atomic<bool> g_ccTexelFetchReady{false};
 std::atomic<bool> g_ccRgbNormalizeLiveDisabled{false};
 std::atomic<uint32_t> g_ccRgbPromotedCount{0};
-std::atomic<bool> g_optVbPool{true};
+std::atomic<bool> g_optVbPool{false};
 std::atomic<bool> g_vbPoolHooked{false};
 hs_native_gl::WglRuntime g_wglRt{};
 // Intentionally leak-safe singleton so DXGI/D3D11/HWND teardown NEVER runs under DLL_PROCESS_DETACH loader lock.
@@ -10116,7 +10116,8 @@ static inline void SyncTexIdPool() noexcept {
         tl_texIdPool.SetOps(ops);
         tl_texPoolOpsGen = gen;
     }
-    const bool want = g_nativeGlActive.load(std::memory_order_acquire) &&
+    const bool want = g_optPboTexRing.load(std::memory_order_acquire) &&
+                      g_nativeGlActive.load(std::memory_order_acquire) &&
                       (g_fnGlGenTextures != nullptr) &&
                       (g_origGlDeleteTextures != nullptr);
     if (tl_texIdPool.IsEnabled() != want) {
@@ -19478,7 +19479,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
     GetPrivateProfileStringW(L"OPTIMIZE", L"render_backend", L"auto", optBackendBuf, 32, g_iniPath.c_str());
     wchar_t optDxgiFlipBuf[32] = L"off";
     GetPrivateProfileStringW(L"OPTIMIZE", L"dxgi_flip_present", L"off", optDxgiFlipBuf, 32, g_iniPath.c_str());
-    bool optVbPool = ReadIniInt(L"OPTIMIZE", L"enable_vb_pool", 1) != 0;
+    bool optVbPool = ReadIniInt(L"OPTIMIZE", L"enable_vb_pool", 0) != 0;
     bool optSpriteBatch = ReadIniInt(L"OPTIMIZE", L"enable_sprite_batch", 0) != 0;
     bool optPboTexRing  = ReadIniInt(L"OPTIMIZE", L"enable_pbo_tex_ring", 0) != 0;
     g_optPboTexRing.store(optPboTexRing, std::memory_order_release);
