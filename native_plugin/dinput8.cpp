@@ -316,8 +316,8 @@ std::atomic<bool> g_optD3d9ExLowLatency{true};
 std::atomic<bool> g_optFastSpatialQuery{true};
 std::atomic<bool> g_optTexTimeSlice{true};
 std::atomic<bool> g_optAdaptiveShadowReuse{true};
-std::atomic<bool> g_optGlStateCache{true};
-std::atomic<bool> g_optGlUniformCache{true};
+std::atomic<bool> g_optGlStateCache{false};
+std::atomic<bool> g_optGlUniformCache{false};
 std::atomic<bool> g_optSpriteBatch{false};
 std::atomic<bool> g_optPboTexRing{false};
 std::atomic<bool> g_spriteBatchActive{false};
@@ -19240,8 +19240,8 @@ void EnsureDefaultIni() {
         "fast_spatial_query=1\n"
         "timeslice_tex_upload=1\n"
         "adaptive_shadow_reuse=1\n"
-        "gl_state_cache=1\n"
-        "gl_uniform_cache=1\n"
+        "gl_state_cache=0\n"
+        "gl_uniform_cache=0\n"
         "enable_fs_neg_cache=1\n"
         "adaptive_dejitter=1\n"
         "enable_rpc_qos=1\n"
@@ -19469,8 +19469,8 @@ DWORD WINAPI WorkerProc(LPVOID) {
     bool optSmoothGc = ReadIniInt(L"OPTIMIZE", L"smooth_lua_gc", 1) != 0;
     bool optFastSpatial = ReadIniInt(L"OPTIMIZE", L"fast_spatial_query", 1) != 0;
     bool optTexTimeSlice = ReadIniInt(L"OPTIMIZE", L"timeslice_tex_upload", 1) != 0;
-    bool optGlStateCache = ReadIniInt(L"OPTIMIZE", L"gl_state_cache", 1) != 0;
-    bool optGlUniformCache = ReadIniInt(L"OPTIMIZE", L"gl_uniform_cache", 1) != 0;
+    bool optGlStateCache = ReadIniInt(L"OPTIMIZE", L"gl_state_cache", 0) != 0;
+    bool optGlUniformCache = ReadIniInt(L"OPTIMIZE", L"gl_uniform_cache", 0) != 0;
     bool optFsNegCache = ReadIniInt(L"OPTIMIZE", L"enable_fs_neg_cache", 1) != 0;
     bool optDeJitter = ReadIniInt(L"OPTIMIZE", L"adaptive_dejitter", 1) != 0;
     bool optRpcQos = ReadIniInt(L"OPTIMIZE", L"enable_rpc_qos", 1) != 0;
