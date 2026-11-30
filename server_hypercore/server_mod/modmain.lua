@@ -1347,8 +1347,26 @@ if type(AddPrefabPostInit) == "function" then
             if not (G.TheWorld and G.TheWorld.ismastersim) then return end
             if type(inst.erode) ~= "function" or inst._hc_erode_wrapped then return end
             inst._hc_erode_wrapped = true
+            inst._hc_erode_seq = 0
+            local function EnsureVisible(e, expected_seq)
+                if e == nil or e.IsValid == nil or not e:IsValid() then return end
+                if expected_seq ~= nil and e._hc_erode_seq ~= expected_seq then return end
+                if e.AnimState ~= nil and type(e.AnimState.SetErosionParams) == "function" then
+                    local cutoff = (type(e.erodeparam) == "number") and e.erodeparam or -0.125
+                    e.AnimState:SetErosionParams(0, cutoff, -1.0)
+                end
+                if e.DynamicShadow ~= nil and type(e.DynamicShadow.Enable) == "function" then
+                    e.DynamicShadow:Enable(true)
+                end
+                e.shadow = true
+                if e.Light ~= nil and type(e.Light.Enable) == "function" then
+                    e.Light:Enable(true)
+                end
+            end
             local orig_erode = inst.erode
             inst.erode = function(self, time, erodein, removewhendone, ...)
+                self._hc_erode_seq = (self._hc_erode_seq or 0) + 1
+                local seq = self._hc_erode_seq
                 local eff_time = time or 1
                 if type(eff_time) == "number" and eff_time > 0.05 then
                     eff_time = eff_time - 1e-4
@@ -1358,29 +1376,25 @@ if type(AddPrefabPostInit) == "function" then
                     local fallback_delay = (type(time) == "number" and time > 0) and (time + 0.25) or 1.25
                     if removewhendone then
                         self:DoTaskInTime(fallback_delay, function(e)
-                            if e ~= nil and e.IsValid ~= nil and e:IsValid() then
+                            if e ~= nil and e._hc_erode_seq == seq and e.IsValid ~= nil and e:IsValid() then
                                 e:Remove()
                             end
                         end)
                     elseif erodein then
                         self:DoTaskInTime(fallback_delay, function(e)
-                            if e ~= nil and e.IsValid ~= nil and e:IsValid() then
-                                if e.AnimState ~= nil and type(e.AnimState.SetErosionParams) == "function" then
-                                    local cutoff = (type(e.erodeparam) == "number") and e.erodeparam or -0.125
-                                    e.AnimState:SetErosionParams(0, cutoff, -1.0)
-                                end
-                                if e.DynamicShadow ~= nil and type(e.DynamicShadow.Enable) == "function" then
-                                    e.DynamicShadow:Enable(true)
-                                end
-                                e.shadow = true
-                                if e.Light ~= nil and type(e.Light.Enable) == "function" then
-                                    e.Light:Enable(true)
-                                end
-                            end
+                            EnsureVisible(e, seq)
                         end)
                     end
                 end
                 return r
+            end
+            -- wagstaff_tool_1..5 call inst:erode(2, true) inside their constructor BEFORE AddPrefabPostInit runs!
+            -- Schedule a spawn-time visibility fallback so initial 60Hz fade-in never stalls invisible.
+            if prefab:sub(1, 14) == "wagstaff_tool_" and type(inst.DoTaskInTime) == "function" then
+                local spawn_seq = inst._hc_erode_seq
+                inst:DoTaskInTime(2.35, function(e)
+                    EnsureVisible(e, spawn_seq)
+                end)
             end
         end)
     end

@@ -8,8 +8,11 @@ end
 
 name = L("HyperCore 服务端深度性能优化引擎", "HyperCore Server Performance Engine")
 description = L([[
-《饥荒联机版》纯服务端零玩法分歧深度性能优化套件（v1.6.0-beta3 测试版 · 瓦格斯塔夫 60Hz 修复 + 兼容加固）。
+《饥荒联机版》纯服务端零玩法分歧深度性能优化套件（v1.6.0-beta4 测试版 · 约束静电与工具 60Hz 显形加固）。
 单装本 Mod 即可生效全部 Lua 级手术优化（零分配 PushEvent_Internal、HasTags 展开、C++ FastJson 加速与 c_hyperprof() 热点采样）；配合开源原生引擎插件 bin64/iphlpapi.dll（或 Linux x86_64 libhypercore.so）更可解锁无锁 mimalloc 内存池、5/5 空间网格零拷贝、O(N log N) 极速寻路引擎、压力驱动自适应 GC、C++ 原生极速存档序列化、因果 3 通道 RPC QoS、验证原子存盘与巨型基地副本分帧平滑！
+
+【v1.6.0-beta4 测试版热更新】
+- 约束静电瓦格斯塔夫与概念洗刷机显形加固：修复 `wagstaff_tool_1..5` 在构造函数阶段就调用 `erode(2, true)` 导致 `AddPrefabPostInit` 包装未拦截到出生淡入的问题，补充防竞态出生显形兜底任务。
 
 【v1.6.0-beta3 测试版热更新】
 - 修复瓦格斯塔夫（Wagstaff）60Hz 隐身与月亮风暴失败后不再重刷：拦截全部 10 个 `wagstaff_npc*` 与 `wagstaff_tool_1..5` 的 `erode()` 精度边界，并补充淡出移除与淡入显形双兜底。
@@ -25,8 +28,11 @@ description = L([[
 2. 鱼人村 RetargetFn 无过滤风暴修复 + 生物错峰苏醒 + 可选白名单惰性腐烂 + 60Hz 双端可选协同逻辑刻。
 3. 控制台 c_hyperstats() 实时查看 Tick P95/P99、GC、SpatialGrid、FastAStar、FastDump、FastJson、RepFast、FSNeg、AsyncSave 与 RpcQoS 指标。
 ]], [[
-Dedicated & Host-Server Deep Performance Optimization Suite for Don't Starve Together (v1.6.0-beta3 Beta: Wagstaff 60Hz Fix + Compatibility Hardening).
+Dedicated & Host-Server Deep Performance Optimization Suite for Don't Starve Together (v1.6.0-beta4 Beta: Restrained Static & Wagstaff Tools 60Hz Visibility Fix).
 Install this mod alone for all Lua-level surgical optimizations (zero-alloc PushEvent_Internal pool, unrolled HasTags, FastJson bridge, c_hyperprof() profiler); pair with open-source native companion bin64/iphlpapi.dll (Windows) or libhypercore.so (Linux x86_64) to unlock lockless mimalloc Lua heap, 5/5 SpatialGrid zero-copy, O(N log N) FastAStar pathfinding, pressure-driven adaptive GC, causal 3-channel RPC QoS, verified atomic save commits, and mega-base replica burst pacing!
+
+[v1.6.0-beta4 Beta Hotfix]
+- Wagstaff Tools Spawn-Time 60Hz Erosion Fallback: fixed wagstaff_tool_1..5 invoking erode(2, true) inside the prefab constructor before AddPrefabPostInit wraps inst.erode, adding a race-safe spawn visibility fallback so tools and Restrained Static NPCs never stay invisible.
 
 [v1.6.0-beta3 Beta Hotfix]
 - Fixed Wagstaff & Moonstorm Tools 60Hz Erosion Bug: guards all 10 wagstaff_npc* and wagstaff_tool_1..5 erode() tick boundaries with fade-out removal & fade-in visibility fallbacks so Wagstaff always respawns after failing Moonstorm and tools never get stuck invisible.
@@ -43,7 +49,7 @@ Install this mod alone for all Lua-level surgical optimizations (zero-alloc Push
 3. Run c_hyperstats() in server console to inspect Tick P95/P99, GC, SpatialGrid, FastAStar, FastDump, FastJson, RepFast, FSNeg, AsyncSave, and RpcQoS telemetry.
 ]])
 author = "Hakimi Tech Lab"
-version = "1.6.0-beta3"
+version = "1.6.0-beta4"
 dnh_github = "wangxu1428/DST-HyperSmooth-240FPS"
 dnh_github_asset = "iphlpapi.dll"
 forumthread = ""
