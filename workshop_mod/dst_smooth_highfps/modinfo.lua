@@ -25,7 +25,7 @@ QQ Community & Support: 978808336
 3. Low-Latency & Anti-Hitch: 1-frame reflex, 240Hz click rescue, instant WASD movement, fast libdeflate loading, and zero-churn Lua optimizations. Place the latest Pure `dinput8.dll` into `bin64/` for full native acceleration.
 ]])
 author = "Hakimi Tech Lab"
-version = "2.9.7-pure"
+version = "2.9.7-pure2"
 dnh_github = "wangxu1428/DST-HyperSmooth-240FPS"
 dnh_github_asset = "dinput8.dll"
 
@@ -230,6 +230,22 @@ configuration_options = {
             { description = L("仅显示平均帧率", "Average FPS Only"), data = false },
         },
         default = true,
+    },
+    {
+        name = "panel_scale",
+        label = L("纯净性能面板大小", "Pure Performance Panel Size"),
+        hover = L("自定义局内右侧性能面板的显示缩放倍率（已自动适配 1080p/2K/4K 分辨率，也可在面板内点击 -/+ 实时微调并自动保存）",
+                  "Custom scale for the in-game Pure Performance sidebar panel (auto-scales for 1080p/2K/4K; also adjustable live via -/+ inside the panel)"),
+        options = {
+            { description = "80%", data = 0.80 },
+            { description = "90%", data = 0.90 },
+            { description = L("100% (默认)", "100% (Default)"), data = 1.00 },
+            { description = "110%", data = 1.10 },
+            { description = "120%", data = 1.20 },
+            { description = "135%", data = 1.35 },
+            { description = "150%", data = 1.50 },
+        },
+        default = 1.00,
     },
     {
         name = "auto_60hz_sim",

@@ -10573,18 +10573,38 @@ static void* WINAPI HookEglCreateWindowSurface(void* dpy, void* config, HWND win
     return g_origEglCreateWindowSurface ? g_origEglCreateWindowSurface(dpy, config, win, attrib_list) : nullptr;
 }
 
+static int32_t ComputeEffectiveSwapInterval(int32_t requestedInterval) noexcept {
+    if (requestedInterval <= 0) return requestedInterval;
+    const LONG targetFps = g_currentFps.load(std::memory_order_relaxed);
+    const uint32_t dispHz = g_displayRefreshHz.load(std::memory_order_relaxed);
+    // Unlock VSync whenever user targets Unlimited (0) or FPS above monitor refresh rate (e.g. 120/240 FPS on 60Hz).
+    if (targetFps == 0 || (targetFps > 0 && (dispHz == 0u || targetFps > static_cast<LONG>(dispHz)))) {
+        return 0;
+    }
+    return requestedInterval;
+}
+
 static uint32_t WINAPI HookEglSwapInterval(void* dpy, int32_t interval) {
     g_pendingSwapInterval.store(interval, std::memory_order_relaxed);
+    const int32_t effInterval = ComputeEffectiveSwapInterval(interval);
+    if (effInterval != interval) {
+        static std::atomic<bool> s_loggedVsyncUnlock{false};
+        if (!s_loggedVsyncUnlock.exchange(true, std::memory_order_relaxed)) {
+            LogMsg("[FPS] Overrode VSync eglSwapInterval(%d -> %d) so target %ld FPS is not capped at %luHz",
+                   interval, effInterval, static_cast<long>(g_currentFps.load(std::memory_order_relaxed)),
+                   static_cast<unsigned long>(g_displayRefreshHz.load(std::memory_order_relaxed)));
+        }
+    }
     if (g_nativeGlActive.load(std::memory_order_acquire)) {
         if (!GetDxgiFlip().IsSwapChainReady()) {
             if (g_wglRt.pWglSwapIntervalExt && g_wglRt.pWglGetCurrentContext && g_wglRt.pWglGetCurrentContext()) {
-                g_wglRt.pWglSwapIntervalExt(interval);
+                g_wglRt.pWglSwapIntervalExt(effInterval);
             }
         }
         g_lastEglError.store(hs_native_gl::kEglSuccess, std::memory_order_relaxed);
         return 1u;
     }
-    return g_origEglSwapInterval ? g_origEglSwapInterval(dpy, interval) : 0u;
+    return g_origEglSwapInterval ? g_origEglSwapInterval(dpy, effInterval) : 0u;
 }
 
 static void* WINAPI HookEglCreateContext(void* dpy, void* config, void* share_context, const int32_t* attrib_list) {
@@ -19565,7 +19585,12 @@ DWORD WINAPI WorkerProc(LPVOID) {
 #ifndef HS_PURE_EDITION
     InstallGlIatHooks();
 #else
-    LogMsg("[PURE] Pure Performance Edition active: ALL GL/EGL/Shader/DXGI hooks bypassed (100%% vanilla rendering).");
+    {
+        bool okSi = PatchExeIatEntry("libEGL.dll", 22, "eglSwapInterval",
+                                     reinterpret_cast<void*>(&HookEglSwapInterval), g_origEglSwapInterval);
+        LogMsg("[PURE] Pure Performance Edition active: ALL GL/Shader/DXGI hooks bypassed (100%% vanilla rendering; VSync unlock IAT=%d).",
+               okSi ? 1 : 0);
+    }
 #endif
     InstallFsNegCacheHooks();
     InstallDiagnosticsAndUtilityIatHooks();

@@ -66,6 +66,9 @@ HS_CFG.HUD_MODE = GetModConfigData("hud_mode")
 if HS_CFG.HUD_MODE ~= "detail" then HS_CFG.HUD_MODE = "simple" end
 HS_CFG.SHOW_1PCT_LOW = GetModConfigData("show_1pct_low")
 if HS_CFG.SHOW_1PCT_LOW == nil then HS_CFG.SHOW_1PCT_LOW = true end
+HS_CFG.PANEL_SCALE = tonumber(GetModConfigData("panel_scale")) or 1.0
+if HS_CFG.PANEL_SCALE < 0.75 then HS_CFG.PANEL_SCALE = 0.75 end
+if HS_CFG.PANEL_SCALE > 1.50 then HS_CFG.PANEL_SCALE = 1.50 end
 HS_CFG.AUTO_60HZ_SIM = GetModConfigData("auto_60hz_sim")
 if HS_CFG.AUTO_60HZ_SIM == nil then HS_CFG.AUTO_60HZ_SIM = true end
 HS_CFG.clip_cursor = false
@@ -2478,7 +2481,7 @@ if TheSim and TheSim.GetPersistentString then
     end
     TheSim:GetPersistentString(CFG_FILENAME, function(load_success, str)
         if load_success and type(str) == "string" and #str > 0 then
-            local sf = tonumber(str:match("fps=(%d+)"))
+            local sf = tonumber(str:match("fps=([%-%d]+)"))
             local ss = tonumber(str:match("skeletal=(%d+)"))
             local sh = tonumber(str:match("hud=(%d+)"))
             local svp = tonumber(str:match("vp=(%d+)"))
@@ -2489,7 +2492,7 @@ if TheSim and TheSim.GetPersistentString then
             local sht = tonumber(str:match(";ht=(%d+)"))
             local scg = tonumber(str:match(";cg=(%d+)"))
             local scs = tonumber(str:match(";cs=([%d%.]+)"))
-            local mf = tonumber(str:match("mf=(%d+)"))
+            local mf = tonumber(str:match("mf=([%-%d]+)"))
             local ms = tonumber(str:match("ms=(%d+)"))
             local mh = tonumber(str:match("mh=(%d+)"))
             local mvp = tonumber(str:match("mvp=(%d+)"))
@@ -6612,6 +6615,7 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
     local enabled_str = (opt_str and opt_str.ENABLED) or "Enabled"
     local disabled_str = (opt_str and opt_str.DISABLED) or "Disabled"
     local is_zh = ResolveUiIsZh()
+    local auto_label = is_zh and "智能匹配 (推荐)" or "Auto Match"
     local unlimited_label = is_zh and "无限制" or "Unlimited"
     local has_dll = HasNativePlugin()
 
@@ -6673,7 +6677,9 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
         if type(active_fps) == "number" and active_fps > 0 then add_num(active_fps) end
         table.sort(nums)
 
-        local opts = {}
+        local opts = {
+            { text = auto_label, data = -1 },
+        }
         for _, v in ipairs(nums) do
             opts[#opts + 1] = { text = string.format("%d", v), data = v }
         end
@@ -8766,6 +8772,7 @@ HS_PanelApi = {
             bounds            = TUNE_BOUNDS,
             bundles           = (type(HS_PanelApi.GetBundles) == "function") and HS_PanelApi.GetBundles() or {},
             ui_mode           = (type(HS_UI) == "table" and HS_UI.mode) or "simple",
+            panel_scale       = (type(HS_UI) == "table" and tonumber(HS_UI.panel_scale)) or HS_CFG.PANEL_SCALE or 1.0,
             bcas_coexist      = IsExternalBcasActive(),
             has_world_studio  = HasNativeWorldStudio(),
             slot_saved        = {
@@ -8861,12 +8868,34 @@ rawset(GLOBAL, "c_hstier", function(tier)
     return ok
 end)
 
--- v2.9.5 Panel redesign: plain-language "bundle" switches for Simple mode + persisted UI mode
-HS_UI = { mode = "simple" }
+-- v2.9.5 Panel redesign: plain-language "bundle" switches for Simple mode + persisted UI mode & panel scale
+local PANEL_SCALE_MIN = 0.75
+local PANEL_SCALE_MAX = 1.50
+local PANEL_SCALE_FILE = "hypersmooth_panel_scale.cfg"
+local function ClampPanelScale(v)
+    local n = tonumber(v) or 1.0
+    if n < PANEL_SCALE_MIN then n = PANEL_SCALE_MIN end
+    if n > PANEL_SCALE_MAX then n = PANEL_SCALE_MAX end
+    return math.floor(n * 100 + 0.5) / 100
+end
+local init_panel_scale = ClampPanelScale(HS_CFG.PANEL_SCALE or 1.0)
+local init_panel_scale_sig = string.format("%.2f", init_panel_scale)
+HS_UI = { mode = "simple", panel_scale = init_panel_scale }
 if TheSim and type(TheSim.GetPersistentString) == "function" then
     TheSim:GetPersistentString("hypersmooth_ui.cfg", function(ok_u, str_u)
         if ok_u and (str_u == "pro" or str_u == "simple") then
             HS_UI.mode = str_u
+        end
+    end)
+    TheSim:GetPersistentString(PANEL_SCALE_FILE, function(ok_s, str_s)
+        if ok_s and type(str_s) == "string" and #str_s > 0 then
+            local saved_v, saved_sig = string.match(str_s, "^([%d%.]+);([%d%.]+)$")
+            if saved_v and saved_sig == init_panel_scale_sig then
+                HS_UI.panel_scale = ClampPanelScale(saved_v)
+                if type(HS_PanelNotifySync) == "function" then
+                    pcall(HS_PanelNotifySync)
+                end
+            end
         end
     end)
 end
@@ -8882,6 +8911,32 @@ function HS_PanelApi.SetUiMode(m)
         TheSim:SetPersistentString("hypersmooth_ui.cfg", m, false)
     end
     return true
+end
+
+function HS_PanelApi.GetPanelScale()
+    return ClampPanelScale(HS_UI.panel_scale)
+end
+
+function HS_PanelApi.SetPanelScale(v)
+    local sc = ClampPanelScale(v)
+    HS_UI.panel_scale = sc
+    if TheSim and type(TheSim.SetPersistentString) == "function" then
+        TheSim:SetPersistentString(PANEL_SCALE_FILE, string.format("%.2f;%s", sc, init_panel_scale_sig), false)
+    end
+    if type(HS_PanelNotifySync) == "function" then
+        pcall(HS_PanelNotifySync)
+    end
+    return sc
+end
+
+function HS_PanelApi.StepPanelScale(delta)
+    local cur = HS_PanelApi.GetPanelScale()
+    local next_v = math.floor((cur + (tonumber(delta) or 0)) * 20 + 0.5) / 20
+    return HS_PanelApi.SetPanelScale(next_v)
+end
+
+function HS_PanelApi.ResetPanelScale()
+    return HS_PanelApi.SetPanelScale(1.0)
 end
 
 function HS_PanelApi.GetBundles()

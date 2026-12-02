@@ -17,7 +17,7 @@ local Text = G.require "widgets/text"
 local ImageButton = G.require "widgets/imagebutton"
 local WHITE = "images/global.xml"
 local WHITE_TEX = "square.tex"
-local FONT_UI = G.UIFONT or G.BODYFONT or G.BUTTONFONT
+local FONT_UI = G.BODYTEXTFONT or G.UIFONT or G.BODYFONT or G.BUTTONFONT
 local FONT_NUM = G.NUMBERFONT or FONT_UI
 
 local panel_root = nil
@@ -47,21 +47,28 @@ local function CreatePurePanel(parent_hud)
     if type(api) ~= "table" then return nil end
     local is_zh = IsChineseLocale()
 
-    local W, H = 430, 560
-    local panel = parent_hud:AddChild(Widget("HyperSmooth_PurePanel"))
-    local sw, sh = 1920, 1080
-    if G.TheSim and type(G.TheSim.GetScreenSize) == "function" then
-        local ok_s, w0, h0 = pcall(G.TheSim.GetScreenSize, G.TheSim)
-        if ok_s and type(w0) == "number" and w0 > 0 and type(h0) == "number" and h0 > 0 then
-            sw, sh = w0, h0
-        end
+    -- Outer anchor uses SCALEMODE_PROPORTIONAL (720p virtual space) so 1080p/2K/4K stay crisp and legible.
+    local root = parent_hud:AddChild(Widget("HyperSmooth_PurePanel"))
+    root:SetHAnchor(G.ANCHOR_RIGHT)
+    root:SetVAnchor(G.ANCHOR_MIDDLE)
+    if G.SCALEMODE_PROPORTIONAL and root.SetScaleMode then
+        root:SetScaleMode(G.SCALEMODE_PROPORTIONAL)
     end
-    local sc = math.max(0.68, math.min(1.0, (sh * 0.90) / H))
-    panel:SetScale(sc, sc, 1)
-    panel:SetVAnchor(G.ANCHOR_MIDDLE)
-    panel:SetHAnchor(G.ANCHOR_RIGHT)
-    panel:SetPosition(-((W * 0.5 + 16) * sc), 0, 0)
-    panel:Hide()
+    root:Hide()
+
+    local W, H = 456, 568
+    local BASE_SCALE = 0.84
+    local panel = root:AddChild(Widget("HyperSmooth_PurePanelBody"))
+
+    local function ApplyPanelScale(user_scale)
+        local u = tonumber(user_scale) or 1.0
+        if u < 0.75 then u = 0.75 end
+        if u > 1.50 then u = 1.50 end
+        local sc = BASE_SCALE * u
+        panel:SetScale(sc, sc, 1)
+        panel:SetPosition(-((W * 0.5 + 16) * sc), 0, 0)
+    end
+    ApplyPanelScale(api.GetPanelScale and api.GetPanelScale() or 1.0)
 
     local function NewImage(p, x, y, w, h, r, g, b, a, block)
         local img = p:AddChild(Image(WHITE, WHITE_TEX))
@@ -93,9 +100,9 @@ local function CreatePurePanel(parent_hud)
         if btn.SetImageDownColour then btn:SetImageDownColour(1, 1, 1, 0.08) end
         if label then
             btn:SetFont(font or FONT_UI)
-            btn:SetTextSize(sz or 15)
+            btn:SetTextSize(sz or 17)
             btn:SetText(label)
-            btn:SetTextColour(0.92, 0.94, 0.98, 1.0)
+            btn:SetTextColour(0.94, 0.96, 1.0, 1.0)
             btn:SetTextFocusColour(1.0, 0.96, 0.74, 1.0)
         end
         if onclick then btn:SetOnClick(onclick) end
@@ -104,8 +111,8 @@ local function CreatePurePanel(parent_hud)
 
     local function MakeSwitch(p, x, y)
         local sw_obj = { x = x, y = y }
-        sw_obj.track = NewImage(p, x, y, 36, 16, 0.22, 0.24, 0.30, 0.95)
-        sw_obj.knob = NewImage(p, x - 9, y, 12, 12, 0.66, 0.69, 0.75, 1.0)
+        sw_obj.track = NewImage(p, x, y, 38, 18, 0.22, 0.24, 0.30, 0.95)
+        sw_obj.knob = NewImage(p, x - 9, y, 13, 13, 0.66, 0.69, 0.75, 1.0)
         return sw_obj
     end
 
@@ -123,19 +130,19 @@ local function CreatePurePanel(parent_hud)
     end
 
     -- Frame
-    NewImage(panel, 0, 0, W + 4, H + 4, 0.95, 0.74, 0.36, 0.50)
+    NewImage(panel, 0, 0, W + 4, H + 4, 0.95, 0.74, 0.36, 0.55)
     NewImage(panel, 0, 0, W, H, 0.046, 0.054, 0.074, 0.96, true)
-    NewImage(panel, 0, H * 0.5 - 23, W, 46, 0.078, 0.092, 0.130, 0.99)
-    NewImage(panel, 0, H * 0.5 - 46, W, 2, 0.95, 0.74, 0.36, 0.85)
+    NewImage(panel, 0, H * 0.5 - 24, W, 48, 0.078, 0.092, 0.130, 0.99)
+    NewImage(panel, 0, H * 0.5 - 48, W, 2, 0.95, 0.74, 0.36, 0.85)
 
-    local title_t = NewText(panel, 20, is_zh and "HyperSmooth 纯净版" or "HyperSmooth Pure", -W * 0.5 + 110, H * 0.5 - 16, 204, 26, G.ANCHOR_LEFT, 0.98, 0.80, 0.42, 1.0)
-    local sub_t = NewText(panel, 12, is_zh and "纯血超帧丝滑 · 零画质接管" or "Pure FPS & Motion · Zero Visual Hooks", -W * 0.5 + 106, H * 0.5 - 35, 196, 16, G.ANCHOR_LEFT, 0.62, 0.70, 0.80, 0.95)
+    local title_t = NewText(panel, 23, is_zh and "HyperSmooth 纯净版" or "HyperSmooth Pure", -W * 0.5 + 122, H * 0.5 - 16, 224, 28, G.ANCHOR_LEFT, 0.98, 0.82, 0.44, 1.0)
+    local sub_t = NewText(panel, 15, is_zh and "纯血超帧丝滑 · 零画质接管" or "Pure FPS & Motion · Zero Visual Hooks", -W * 0.5 + 122, H * 0.5 - 36, 224, 20, G.ANCHOR_LEFT, 0.68, 0.76, 0.86, 0.96)
 
     local QQ_GROUP = "978808336"
     local qq_flash, qq_flash_t = 0, 0
     local DoRefresh
 
-    local qq_btn = NewButton(panel, W * 0.5 - 102, H * 0.5 - 35, 184, 18, "QQ: " .. QQ_GROUP, 13, function()
+    local qq_btn = NewButton(panel, W * 0.5 - 110, H * 0.5 - 36, 196, 20, "QQ: " .. QQ_GROUP, 15, function()
         local fnClip = rawget(G, "HyperSmooth_SetClipboard")
         local copied = false
         if type(fnClip) == "function" then
@@ -148,22 +155,22 @@ local function CreatePurePanel(parent_hud)
         if DoRefresh then DoRefresh() end
     end)
 
-    local close_btn = NewButton(panel, W * 0.5 - 22, H * 0.5 - 17, 32, 22, "X", 18, function()
+    local close_btn = NewButton(panel, W * 0.5 - 22, H * 0.5 - 17, 34, 24, "X", 20, function()
         if type(HS_TogglePanel) == "function" then HS_TogglePanel(false) end
     end, FONT_NUM)
     close_btn:SetTextColour(0.95, 0.55, 0.55, 1.0)
     close_btn:SetTextFocusColour(1.0, 0.78, 0.78, 1.0)
 
     -- Status strip
-    local st_bg = NewImage(panel, 0, H * 0.5 - 70, W - 24, 34, 0.035, 0.045, 0.065, 0.84)
-    local st1 = NewText(panel, 14, "", 0, H * 0.5 - 62, W - 32, 18, nil, 0.52, 1.0, 0.70, 0.96)
-    local st2 = NewText(panel, 12, "", 0, H * 0.5 - 78, W - 32, 16, nil, 0.70, 0.82, 0.94, 0.92)
+    local st_bg = NewImage(panel, 0, 210, W - 24, 38, 0.035, 0.045, 0.065, 0.84)
+    local st1 = NewText(panel, 16, "", 0, 219, W - 32, 20, nil, 0.52, 1.0, 0.70, 0.98)
+    local st2 = NewText(panel, 15, "", 0, 200, W - 32, 18, nil, 0.74, 0.86, 0.96, 0.95)
 
     -- Toggles
     local toggle_rows = {}
     local function AddToggle(y, zh, en, get_fn, click_fn)
         NewImage(panel, 0, y, W - 24, 32, 0.08, 0.095, 0.13, 0.92)
-        local lbl = NewText(panel, 15, is_zh and zh or en, -W * 0.5 + 124, y, 220, 22, G.ANCHOR_LEFT, 0.90, 0.93, 0.97, 1.0)
+        local lbl = NewText(panel, 18, is_zh and zh or en, -W * 0.5 + 144, y, 260, 24, G.ANCHOR_LEFT, 0.92, 0.95, 0.99, 1.0)
         local sw_obj = MakeSwitch(panel, W * 0.5 - 42, y)
         NewButton(panel, 0, y, W - 24, 32, nil, nil, function()
             click_fn()
@@ -172,23 +179,23 @@ local function CreatePurePanel(parent_hud)
         toggle_rows[#toggle_rows + 1] = { lbl = lbl, zh = zh, en = en, sw = sw_obj, get = get_fn }
     end
 
-    AddToggle(168, "240Hz 全场景骨骼/镜头补帧", "240Hz Full-Scene Interpolation",
+    AddToggle(169, "240Hz 全场景骨骼/镜头补帧", "240Hz Full-Scene Interpolation",
         function(s) return s.skeletal == true end,
         function() if api.ToggleSkeletal then api.ToggleSkeletal() end end)
 
-    AddToggle(132, "硬件 1 帧低延迟 & 急甩防漏", "1-Frame Reflex & Click Rescue",
+    AddToggle(133, "硬件 1 帧低延迟 & 急甩防漏", "1-Frame Reflex & Click Rescue",
         function(s) return s.low_latency == true end,
         function() if api.ToggleLowLatency then api.ToggleLowLatency() end end)
 
-    AddToggle(96, "双屏防甩出鼠标锁", "Dual-Monitor Cursor Lock",
+    AddToggle(97, "双屏防甩出鼠标锁", "Dual-Monitor Cursor Lock",
         function(s) return s.clip_cursor == true end,
         function() if api.ToggleClipCursor then api.ToggleClipCursor() end end)
 
     -- HUD mode row
-    NewImage(panel, 0, 60, W - 24, 32, 0.08, 0.095, 0.13, 0.92)
-    local hud_lbl = NewText(panel, 15, is_zh and "左上角性能显示" or "Performance HUD", -W * 0.5 + 124, 60, 200, 22, G.ANCHOR_LEFT, 0.90, 0.93, 0.97, 1.0)
-    local hud_val = NewText(panel, 14, "", W * 0.5 - 76, 60, 120, 22, G.ANCHOR_RIGHT, 0.62, 0.92, 1.0, 1.0)
-    NewButton(panel, 0, 60, W - 24, 32, nil, nil, function()
+    NewImage(panel, 0, 61, W - 24, 32, 0.08, 0.095, 0.13, 0.92)
+    local hud_lbl = NewText(panel, 18, is_zh and "右上角性能显示" or "Performance HUD", -W * 0.5 + 144, 61, 240, 24, G.ANCHOR_LEFT, 0.92, 0.95, 0.99, 1.0)
+    local hud_val = NewText(panel, 16, "", W * 0.5 - 80, 61, 128, 24, G.ANCHOR_RIGHT, 0.62, 0.92, 1.0, 1.0)
+    NewButton(panel, 0, 61, W - 24, 32, nil, nil, function()
         if api.CycleHudMode then api.CycleHudMode() end
         if DoRefresh then DoRefresh() end
     end)
@@ -197,30 +204,49 @@ local function CreatePurePanel(parent_hud)
     local step_rows = {}
     local function AddStepper(y, key, zh, en, step_v, fmt, mult)
         NewImage(panel, 0, y, W - 24, 32, 0.08, 0.095, 0.13, 0.92)
-        local lbl = NewText(panel, 14, is_zh and zh or en, -W * 0.5 + 114, y, 200, 22, G.ANCHOR_LEFT, 0.88, 0.92, 0.96, 1.0)
-        NewImage(panel, 82, y, 24, 22, 0.14, 0.16, 0.22, 0.95)
-        NewButton(panel, 82, y, 24, 22, "-", 16, function()
+        local lbl = NewText(panel, 17, is_zh and zh or en, -W * 0.5 + 128, y, 224, 24, G.ANCHOR_LEFT, 0.90, 0.94, 0.98, 1.0)
+        NewImage(panel, 88, y, 28, 24, 0.14, 0.16, 0.22, 0.95)
+        NewButton(panel, 88, y, 28, 24, "-", 18, function()
             if api.StepTune then api.StepTune(key, -step_v) end
             if DoRefresh then DoRefresh() end
         end, FONT_NUM)
-        local val_t = NewText(panel, 14, "", 128, y, 64, 22, nil, 0.98, 0.86, 0.48, 1.0, FONT_NUM)
-        NewButton(panel, 128, y, 64, 22, nil, nil, function()
+        local val_t = NewText(panel, 16, "", 138, y, 68, 24, nil, 0.98, 0.86, 0.48, 1.0, FONT_NUM)
+        NewButton(panel, 138, y, 68, 24, nil, nil, function()
             if api.ResetTuneField then api.ResetTuneField(key) end
             if DoRefresh then DoRefresh() end
         end)
-        NewImage(panel, 174, y, 24, 22, 0.14, 0.16, 0.22, 0.95)
-        NewButton(panel, 174, y, 24, 22, "+", 16, function()
+        NewImage(panel, 188, y, 28, 24, 0.14, 0.16, 0.22, 0.95)
+        NewButton(panel, 188, y, 28, 24, "+", 18, function()
             if api.StepTune then api.StepTune(key, step_v) end
             if DoRefresh then DoRefresh() end
         end, FONT_NUM)
         step_rows[#step_rows + 1] = { key = key, lbl = lbl, zh = zh, en = en, val = val_t, fmt = fmt, mult = mult }
     end
 
-    AddStepper(20, "anim_spline", "骨骼样条曲线平滑度", "Skeleton Spline Smoothness", 0.05, "%.0f%%", 100)
-    AddStepper(-16, "anim_crossfade", "动作切换过渡时长", "Clip Crossfade Duration", 5.0, "%.0fms", 1)
+    AddStepper(25, "anim_spline", "骨骼样条曲线平滑度", "Skeleton Spline Smoothness", 0.05, "%.0f%%", 100)
+    AddStepper(-11, "anim_crossfade", "动作切换过渡时长", "Clip Crossfade Duration", 5.0, "%.0fms", 1)
+
+    -- Panel Size Custom Scale Row
+    NewImage(panel, 0, -47, W - 24, 32, 0.08, 0.095, 0.13, 0.92)
+    local scale_lbl = NewText(panel, 17, is_zh and "面板显示大小 (点数值重置)" or "Panel Size (Click to Reset)", -W * 0.5 + 128, -47, 224, 24, G.ANCHOR_LEFT, 0.90, 0.94, 0.98, 1.0)
+    NewImage(panel, 88, -47, 28, 24, 0.14, 0.16, 0.22, 0.95)
+    NewButton(panel, 88, -47, 28, 24, "-", 18, function()
+        if api.StepPanelScale then api.StepPanelScale(-0.05) end
+        if DoRefresh then DoRefresh() end
+    end, FONT_NUM)
+    local scale_val = NewText(panel, 16, "100%", 138, -47, 68, 24, nil, 0.62, 0.94, 1.0, 1.0, FONT_NUM)
+    NewButton(panel, 138, -47, 68, 24, nil, nil, function()
+        if api.ResetPanelScale then api.ResetPanelScale() end
+        if DoRefresh then DoRefresh() end
+    end)
+    NewImage(panel, 188, -47, 28, 24, 0.14, 0.16, 0.22, 0.95)
+    NewButton(panel, 188, -47, 28, 24, "+", 18, function()
+        if api.StepPanelScale then api.StepPanelScale(0.05) end
+        if DoRefresh then DoRefresh() end
+    end, FONT_NUM)
 
     -- Hardware Tier Strip
-    local hw_lbl = NewText(panel, 14, is_zh and "硬件调度档位" or "Hardware Tier", -W * 0.5 + 62, -58, 100, 20, G.ANCHOR_LEFT, 0.82, 0.88, 0.96, 0.98)
+    local hw_lbl = NewText(panel, 16, is_zh and "硬件调度档位" or "Hardware Tier", -W * 0.5 + 64, -85, 108, 22, G.ANCHOR_LEFT, 0.86, 0.91, 0.98, 0.98)
     local hw_defs = {
         { id = 0, zh = "省电低配", en = "Low Spec" },
         { id = 1, zh = "均衡标准", en = "Balanced" },
@@ -229,9 +255,9 @@ local function CreatePurePanel(parent_hud)
     local hw_btns = {}
     for i = 1, 3 do
         local d = hw_defs[i]
-        local bx = -48 + (i - 1) * 100
-        local bg = NewImage(panel, bx, -58, 94, 24, 0.12, 0.14, 0.19, 0.95)
-        local btn = NewButton(panel, bx, -58, 94, 24, is_zh and d.zh or d.en, 13, function()
+        local bx = -44 + (i - 1) * 104
+        local bg = NewImage(panel, bx, -85, 98, 26, 0.12, 0.14, 0.19, 0.95)
+        local btn = NewButton(panel, bx, -85, 98, 26, is_zh and d.zh or d.en, 15, function()
             if api.SetHardwareTier then api.SetHardwareTier(d.id) end
             if DoRefresh then DoRefresh() end
         end)
@@ -239,14 +265,14 @@ local function CreatePurePanel(parent_hud)
     end
 
     -- Mod Culprit Profiler Box
-    NewImage(panel, 0, -170, W - 24, 166, 0.055, 0.068, 0.092, 0.94)
-    local prof_title = NewText(panel, 14, is_zh and "模组卡顿定位诊断 (c_hsprof)" or "Mod Lag Profiler (c_hsprof)", -W * 0.5 + 124, -104, 220, 20, G.ANCHOR_LEFT, 0.72, 0.92, 1.0, 1.0)
-    local prof_bg = NewImage(panel, W * 0.5 - 76, -104, 120, 24, 0.14, 0.28, 0.36, 0.95)
-    local prof_btn = NewButton(panel, W * 0.5 - 76, -104, 120, 24, is_zh and "采样 3 秒" or "Scan 3s", 13, function()
+    NewImage(panel, 0, -190, W - 24, 168, 0.055, 0.068, 0.092, 0.94)
+    local prof_title = NewText(panel, 16, is_zh and "模组卡顿定位诊断 (c_hsprof)" or "Mod Lag Profiler (c_hsprof)", -W * 0.5 + 132, -122, 240, 22, G.ANCHOR_LEFT, 0.72, 0.92, 1.0, 1.0)
+    local prof_bg = NewImage(panel, W * 0.5 - 78, -122, 124, 24, 0.14, 0.28, 0.36, 0.95)
+    local prof_btn = NewButton(panel, W * 0.5 - 78, -122, 124, 24, is_zh and "采样 3 秒" or "Scan 3s", 15, function()
         if api.StartModProfiler then api.StartModProfiler(3) end
         if DoRefresh then DoRefresh() end
     end)
-    local prof_body = NewText(panel, 12, "", 0, -180, W - 40, 120, G.ANCHOR_LEFT, 0.84, 0.88, 0.94, 0.95)
+    local prof_body = NewText(panel, 15, "", 0, -202, W - 40, 126, G.ANCHOR_LEFT, 0.88, 0.92, 0.97, 0.96)
     if prof_body.SetVAlign then prof_body:SetVAlign(G.ANCHOR_TOP) end
 
     local function RefreshTelemetry()
@@ -311,6 +337,11 @@ local function CreatePurePanel(parent_hud)
     DoRefresh = function()
         local snap = api.GetSnapshot and api.GetSnapshot() or {}
         local zh_now = (snap.ui_zh ~= nil) and (snap.ui_zh == true) or IsChineseLocale()
+        local cur_scale = tonumber(snap.panel_scale) or (api.GetPanelScale and api.GetPanelScale()) or 1.0
+        ApplyPanelScale(cur_scale)
+        scale_lbl:SetString(zh_now and "面板显示大小 (点数值重置)" or "Panel Size (Click to Reset)")
+        scale_val:SetString(string.format("%.0f%%", cur_scale * 100))
+
         title_t:SetString(zh_now and "HyperSmooth 纯净版" or "HyperSmooth Pure")
         sub_t:SetString(zh_now and "纯血超帧丝滑 · 零画质接管" or "Pure FPS & Motion · Zero Visual Hooks")
         hw_lbl:SetString(zh_now and "硬件调度档位" or "Hardware Tier")
@@ -322,7 +353,7 @@ local function CreatePurePanel(parent_hud)
             SetSwitch(tr.sw, tr.get(snap))
         end
 
-        hud_lbl:SetString(zh_now and "左上角性能显示" or "Performance HUD")
+        hud_lbl:SetString(zh_now and "右上角性能显示" or "Performance HUD")
         local hm = snap.hud_mode or "simple"
         local hstr = (snap.hud_show == false) and (zh_now and "隐藏" or "Hidden")
             or (hm == "detail" and (zh_now and "详细" or "Detailed") or (zh_now and "简洁" or "Compact"))
@@ -352,7 +383,7 @@ local function CreatePurePanel(parent_hud)
     panel_refresh_fn = DoRefresh
     panel_telemetry_fn = RefreshTelemetry
     DoRefresh()
-    return panel
+    return root
 end
 
 function HS_TogglePanel(force_state)
