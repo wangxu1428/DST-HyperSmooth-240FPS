@@ -206,6 +206,9 @@ using GlMemoryBarrier_t = void (WINAPI*)(uint32_t barriers);
 using GlBindImageTexture_t = void (WINAPI*)(uint32_t unit, uint32_t texture, int32_t level, uint8_t layered, int32_t layer, uint32_t access, uint32_t format);
 using GlIsEnabled_t = uint8_t (WINAPI*)(uint32_t cap);
 using GlUniform4f_t = void (WINAPI*)(int32_t location, float v0, float v1, float v2, float v3);
+using GlCopyImageSubData_t = void (WINAPI*)(uint32_t srcName, uint32_t srcTarget, int32_t srcLevel, int32_t srcX, int32_t srcY, int32_t srcZ,
+                                            uint32_t dstName, uint32_t dstTarget, int32_t dstLevel, int32_t dstX, int32_t dstY, int32_t dstZ,
+                                            int32_t srcWidth, int32_t srcHeight, int32_t srcDepth);
 using GlGenQueries_t = void (WINAPI*)(int32_t n, uint32_t* ids);
 using GlDeleteQueries_t = void (WINAPI*)(int32_t n, const uint32_t* ids);
 using GlBeginQuery_t = void (WINAPI*)(uint32_t target, uint32_t id);
@@ -559,6 +562,15 @@ std::atomic<bool>       g_giL2Ready{false};
 std::atomic<uint32_t>   g_giGpuUs{0u};
 std::atomic<uint32_t>   g_giLightCount{0u};
 std::atomic<uint32_t>   g_giWallCount{0u};
+SRWLOCK                 g_giExtraWallsLock = SRWLOCK_INIT;
+std::vector<float>      g_giExtraWallsCpu; // up to 4096 * 4 floats (x, z, r, 0)
+std::atomic<uint32_t>   g_giExtraWallsGen{1u};
+std::atomic<uint32_t>   g_statExtraWalls{0u};
+std::atomic<uint64_t>   g_statGi2Dispatches{0ULL};
+std::atomic<bool>       g_enableHdrFloatFbo{true};
+std::atomic<bool>       g_enableInertialize{true};
+std::atomic<uint32_t>   g_statHdrFbosPromoted{0u};
+std::atomic<uint64_t>   g_statInertialTriggers{0ULL};
 
 // v2.9.5-B Pure Client-Side Combat Hit-Feel Engine (B1 Hit-Stop, B2 Recoil/Squash, B3 Additive Flash, B5 GPU VFX)
 hs_combat::CombatImpactEngine g_combatImpact;
@@ -896,6 +908,7 @@ GlMemoryBarrier_t            g_fnGlMemoryBarrier = nullptr;
 GlBindImageTexture_t         g_fnGlBindImageTexture = nullptr;
 GlIsEnabled_t                g_fnGlIsEnabled = nullptr;
 GlUniform4f_t                g_fnGlUniform4f = nullptr;
+GlCopyImageSubData_t         g_fnGlCopyImageSubData = nullptr;
 GlGenQueries_t               g_fnGlGenQueries = nullptr;
 GlDeleteQueries_t            g_fnGlDeleteQueries = nullptr;
 GlBeginQuery_t               g_fnGlBeginQuery = nullptr;
@@ -9491,6 +9504,7 @@ static inline void SyncWorldGiEngine() {
         ops.glUseProgram               = g_origGlUseProgram;
         ops.glGetUniformLocation       = g_fnGlGetUniformLocation;
         ops.glUniform1i                = g_origGlUniform1i;
+        ops.glUniform1f                = g_origGlUniform1f;
         ops.glUniform4f                = g_fnGlUniform4f;
         ops.glUniform4fv               = g_origGlUniform4fv ? g_origGlUniform4fv : g_fnGlUniform4fv;
         ops.glUniformMatrix4fv         = g_origGlUniformMatrix4fv;
@@ -9498,6 +9512,8 @@ static inline void SyncWorldGiEngine() {
         ops.glDeleteBuffers            = g_origGlDeleteBuffers;
         ops.glBindBuffer               = g_origGlBindBuffer;
         ops.glBufferData               = g_origGlBufferData ? g_origGlBufferData : g_fnGlBufferData;
+        ops.glBindBufferBase           = g_fnGlBindBufferBase;
+        ops.glCopyImageSubData         = g_fnGlCopyImageSubData;
         ops.glEnableVertexAttribArray  = g_origGlEnableVertexAttribArray;
         ops.glDisableVertexAttribArray = g_origGlDisableVertexAttribArray;
         ops.glVertexAttribPointer      = g_origGlVertexAttribPointer;
@@ -9583,6 +9599,17 @@ static inline void EnsureWorldGiL2Composite() {
     const bool extQueryOpen = (g_extProfCount.load(std::memory_order_relaxed) > 0u) && tl_extProf.queryOpen;
     const bool sampleTimer = !extQueryOpen && ((tl_giL2TimerFrame++ & 7u) == 0u);
     const auto a0 = BuildGiSavedAttrib0();
+    {
+        static thread_local uint32_t tl_extraWallsGen = 0u;
+        const uint32_t curExGen = g_giExtraWallsGen.load(std::memory_order_acquire);
+        if (tl_extraWallsGen != curExGen) {
+            AcquireSRWLockShared(&g_giExtraWallsLock);
+            const uint32_t exCnt = static_cast<uint32_t>(g_giExtraWallsCpu.size() / 4u);
+            tl_worldGi.SetExtraWalls(g_giExtraWallsCpu.empty() ? nullptr : g_giExtraWallsCpu.data(), exCnt, curExGen);
+            ReleaseSRWLockShared(&g_giExtraWallsLock);
+            tl_extraWallsGen = curExGen;
+        }
+    }
 
     const bool ran = tl_worldGi.RunL2WorldGround(
         primaryFbo, tl_curVp, tl_worldShadow.CurPV(), camX, camZ,
@@ -9593,6 +9620,7 @@ static inline void EnsureWorldGiL2Composite() {
     }
     g_giActive.store(tl_worldGi.IsActive(), std::memory_order_relaxed);
     g_giL2Ready.store(tl_worldGi.IsL2Ready(), std::memory_order_relaxed);
+    g_statGi2Dispatches.store(tl_worldGi.L2DispatchCount(), std::memory_order_relaxed);
     g_giGpuUs.store(static_cast<uint32_t>(tl_worldGi.LastGpuMs() * 1000.0f), std::memory_order_relaxed);
 }
 
@@ -13473,6 +13501,29 @@ static void WINAPI HookGlTexImage2D(uint32_t target, int32_t level, int32_t inte
         }
     }
 
+    // Full-Leap Pillar 2: Promote Klei PostProcessor SCM.RGB (GL_RGB8, pixels == nullptr) FBOs
+    // to 32-bit floating-point GL_R11F_G11F_B10F (0 extra VRAM vs RGBA8, unlocks [0, 16.0] Linear HDR).
+    // Strictly excluded from LightMap (which uses RGBA16 UNORM above) and fail-closed back to GL_RGB8!
+    if (!tl_inLightMapRender && isNat && g_enableHdrFloatFbo.load(std::memory_order_relaxed) &&
+        target == 0x0DE1u && level == 0 && border == 0 && pixels == nullptr &&
+        internalformat == 0x1907 /*GL_RGB*/ && format == 0x1907u && type == 0x1401u /*GL_UNSIGNED_BYTE*/ &&
+        width >= 64 && height >= 36) {
+        if (g_fnGlGetError) {
+            while (g_fnGlGetError() != 0u) {}
+        }
+        g_origGlTexImage2D(target, 0, 0x8C3A /*GL_R11F_G11F_B10F*/, width, height, 0,
+                           0x1907u /*GL_RGB*/, 0x1406u /*GL_FLOAT*/, nullptr);
+        const uint32_t glErr = g_fnGlGetError ? g_fnGlGetError() : 0u;
+        if (glErr == 0u) {
+            const uint32_t cnt = g_statHdrFbosPromoted.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (cnt <= 8u) {
+                LogMsg("[VISUAL][HDR_FBO] Promoted PostProcessor RT #%u (%dx%d) GL_RGB8 -> GL_R11F_G11F_B10F",
+                       cnt, width, height);
+            }
+            return;
+        }
+    }
+
     // Desktop GL Compatibility spec: GL_BGRA_EXT (0x80E1) is valid as `format`,
     // while `internalformat` must be GL_RGBA (0x1908) on strict desktop GL drivers (AMD/Intel).
     if (internalformat == 0x80E1 && isNat) {
@@ -16648,6 +16699,7 @@ static void ActivateNativeOpenGlOnFirstMakeCurrent() {
     if (opt.glBindImageTexture)      g_fnGlBindImageTexture      = reinterpret_cast<GlBindImageTexture_t>(opt.glBindImageTexture);
     if (opt.glIsEnabled)             g_fnGlIsEnabled             = reinterpret_cast<GlIsEnabled_t>(opt.glIsEnabled);
     if (opt.glUniform4f)             g_fnGlUniform4f             = reinterpret_cast<GlUniform4f_t>(opt.glUniform4f);
+    if (opt.glCopyImageSubData)      g_fnGlCopyImageSubData      = reinterpret_cast<GlCopyImageSubData_t>(opt.glCopyImageSubData);
     if (opt.glGenQueries)            g_fnGlGenQueries            = reinterpret_cast<GlGenQueries_t>(opt.glGenQueries);
     if (opt.glDeleteQueries)         g_fnGlDeleteQueries         = reinterpret_cast<GlDeleteQueries_t>(opt.glDeleteQueries);
     if (opt.glBeginQuery)            g_fnGlBeginQuery            = reinterpret_cast<GlBeginQuery_t>(opt.glBeginQuery);
@@ -17541,7 +17593,7 @@ static BOOL WINAPI HookMiniDumpWriteDump(HANDLE hProcess, DWORD processId, HANDL
 }
 
 static void InstallDiagnosticsAndUtilityIatHooks() {
-    g_crashDetective.Init(g_binDir.c_str(), &g_cursorClip, "2.9.7-beta3");
+    g_crashDetective.Init(g_binDir.c_str(), &g_cursorClip, "3.0.0");
     g_crashDetective.InstallUnhandledFilter();
     const bool okDump   = PatchExeIatEntry("dbghelp.dll",     0, "MiniDumpWriteDump",     reinterpret_cast<void*>(&HookMiniDumpWriteDump),    g_origMiniDumpWriteDump);
     const bool okSteam  = PatchExeIatEntry("steam_api64.dll", 0, "SteamAPI_RunCallbacks", reinterpret_cast<void*>(&HookSteamApiRunCallbacks), g_origSteamRunCallbacks);
@@ -19264,7 +19316,7 @@ int LuaHyperSmoothGetSpriteBatchStats(void* L) {
 
 int LuaHyperSmoothVersion(void* L) {
     if (!g_luaPushString) return 0;
-    g_luaPushString(L, "DST-HyperSmooth/2.9.7-beta3");
+    g_luaPushString(L, "DST-HyperSmooth/3.0.0");
     return 1;
 }
 
@@ -19817,6 +19869,193 @@ static int __cdecl LuaHyperSmoothGetLookCapabilities(void* L) {
     return 1;
 }
 
+// GI 2.0: HyperSmooth_SetGiWallsEx(offset, total, wx1, wz1, wr1, ...) -> bool (up to 4,096 extra walls)
+int LuaHyperSmoothSetGiWallsEx(void* L) {
+    if (!g_clientLuaApi.gettop || !g_luaToNumber) return 0;
+    const int n = g_clientLuaApi.gettop(L);
+    if (n < 2) return 0;
+    const int offset = std::max(0, static_cast<int>(g_luaToNumber(L, 1) + 0.5));
+    const int total  = std::clamp(static_cast<int>(g_luaToNumber(L, 2) + 0.5), 0, static_cast<int>(hs_world_gi::kMaxGiExtraWalls));
+
+    AcquireSRWLockExclusive(&g_giExtraWallsLock);
+    if (total == 0) {
+        g_giExtraWallsCpu.clear();
+        g_statExtraWalls.store(0u, std::memory_order_relaxed);
+    } else {
+        const size_t need = static_cast<size_t>(total) * 4u;
+        if (g_giExtraWallsCpu.size() < need) {
+            g_giExtraWallsCpu.resize(need, 0.0f);
+        } else if (offset == 0 && g_giExtraWallsCpu.size() > need) {
+            g_giExtraWallsCpu.resize(need);
+        }
+        const int triples = (n - 2) / 3;
+        for (int i = 0; i < triples; ++i) {
+            const int dstIdx = offset + i;
+            if (dstIdx >= total || dstIdx >= static_cast<int>(hs_world_gi::kMaxGiExtraWalls)) break;
+            const float wx = static_cast<float>(g_luaToNumber(L, 3 + i * 3 + 0));
+            const float wz = static_cast<float>(g_luaToNumber(L, 3 + i * 3 + 1));
+            const float wr = std::clamp(static_cast<float>(g_luaToNumber(L, 3 + i * 3 + 2)), 0.25f, 3.0f);
+            g_giExtraWallsCpu[static_cast<size_t>(dstIdx) * 4u + 0u] = std::isfinite(wx) ? wx : 0.0f;
+            g_giExtraWallsCpu[static_cast<size_t>(dstIdx) * 4u + 1u] = std::isfinite(wz) ? wz : 0.0f;
+            g_giExtraWallsCpu[static_cast<size_t>(dstIdx) * 4u + 2u] = std::isfinite(wr) ? wr : 0.65f;
+            g_giExtraWallsCpu[static_cast<size_t>(dstIdx) * 4u + 3u] = 0.0f;
+        }
+        g_statExtraWalls.store(static_cast<uint32_t>(total), std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&g_giExtraWallsLock);
+    g_giExtraWallsGen.fetch_add(1u, std::memory_order_release);
+    if (g_luaPushBoolean) {
+        g_luaPushBoolean(L, 1);
+        return 1;
+    }
+    return 0;
+}
+
+// Pillar 3 Math: Analytical Critical-Spring Damper & C1 Inertialization
+struct HsInertialTrack2D {
+    uint32_t key = 0u;
+    float offX = 0.0f, offVx = 0.0f;
+    float offZ = 0.0f, offVz = 0.0f;
+    uint8_t active = 0u;
+};
+constexpr size_t kHsInertialPoolMask = 4095u;
+HsInertialTrack2D g_hsInertialPool[kHsInertialPoolMask + 1u]{};
+
+static inline float HsLeapFastNegExp(float x) noexcept {
+    return 1.0f / (1.0f + x + 0.48f * x * x + 0.235f * x * x * x);
+}
+static inline float HsLeapHalflifeToDamp(float hl) noexcept {
+    return (4.0f * 0.69314718056f) / (hl + 1e-5f);
+}
+static inline void HsLeapInertializeTransition(float& offX, float& offV, float srcX, float srcV, float dstX, float dstV) noexcept {
+    offX = std::clamp((srcX + offX) - dstX, -220.0f, 220.0f);
+    offV = std::clamp((srcV + offV) - dstV, -2400.0f, 2400.0f);
+}
+static inline void HsLeapInertializeUpdate(float& outX, float& outV, float& offX, float& offV, float inX, float inV, float hl, float dt) noexcept {
+    if (dt > 0.0f) {
+        const float y = HsLeapHalflifeToDamp(hl) * 0.5f;
+        const float j1 = offV + offX * y;
+        const float eydt = HsLeapFastNegExp(y * dt);
+        offX = eydt * (offX + j1 * dt);
+        offV = eydt * (offV - j1 * y * dt);
+    }
+    if (std::fabs(offX) < 1e-4f && std::fabs(offV) < 1e-3f) {
+        offX = 0.0f;
+        offV = 0.0f;
+    }
+    outX = inX + offX;
+    outV = inV + offV;
+}
+static inline void HsLeapSpringCharacterUpdate(float& x, float& v, float& a, float vGoal, float hl, float dt) noexcept {
+    if (dt <= 0.0f) return;
+    const float y = HsLeapHalflifeToDamp(hl) * 0.5f;
+    const float j0 = v - vGoal;
+    const float j1 = a + j0 * y;
+    const float eydt = HsLeapFastNegExp(y * dt);
+    const float invY = 1.0f / (y + 1e-5f);
+    const float invY2 = invY * invY;
+    x = eydt * ((-j1 * invY2) + ((-j0 - j1 * dt) * invY)) + (j1 * invY2) + (j0 * invY) + vGoal * dt + x;
+    v = eydt * (j0 + j1 * dt) + vGoal;
+    a = eydt * (a - j1 * y * dt);
+}
+
+int LuaHyperSmoothInertializeTrigger(void* L) {
+    if (!g_clientLuaApi.gettop || !g_luaToNumber || g_clientLuaApi.gettop(L) < 9) return 0;
+    if (!g_enableInertialize.load(std::memory_order_relaxed)) return 0;
+    const uint32_t key = static_cast<uint32_t>(g_luaToNumber(L, 1));
+    auto& slot = g_hsInertialPool[(key * 2654435761u) & kHsInertialPoolMask];
+    if (slot.key != key || !slot.active) {
+        slot.offX = slot.offVx = slot.offZ = slot.offVz = 0.0f;
+    }
+    slot.key = key;
+    HsLeapInertializeTransition(slot.offX, slot.offVx,
+                                static_cast<float>(g_luaToNumber(L, 2)), static_cast<float>(g_luaToNumber(L, 3)),
+                                static_cast<float>(g_luaToNumber(L, 6)), static_cast<float>(g_luaToNumber(L, 7)));
+    HsLeapInertializeTransition(slot.offZ, slot.offVz,
+                                static_cast<float>(g_luaToNumber(L, 4)), static_cast<float>(g_luaToNumber(L, 5)),
+                                static_cast<float>(g_luaToNumber(L, 8)), static_cast<float>(g_luaToNumber(L, 9)));
+    slot.active = 1u;
+    g_statInertialTriggers.fetch_add(1ULL, std::memory_order_relaxed);
+    return 0;
+}
+
+int LuaHyperSmoothInertializeEval(void* L) {
+    if (!g_clientLuaApi.gettop || !g_luaToNumber || !g_luaPushNumber || g_clientLuaApi.gettop(L) < 7) return 0;
+    const uint32_t key = static_cast<uint32_t>(g_luaToNumber(L, 1));
+    const float inX  = static_cast<float>(g_luaToNumber(L, 2));
+    const float inVx = static_cast<float>(g_luaToNumber(L, 3));
+    const float inZ  = static_cast<float>(g_luaToNumber(L, 4));
+    const float inVz = static_cast<float>(g_luaToNumber(L, 5));
+    const float hl   = std::clamp(static_cast<float>(g_luaToNumber(L, 6)), 0.008f, 0.25f);
+    const float dt   = std::clamp(static_cast<float>(g_luaToNumber(L, 7)), 0.0f, 0.10f);
+    auto& slot = g_hsInertialPool[(key * 2654435761u) & kHsInertialPoolMask];
+    if (!g_enableInertialize.load(std::memory_order_relaxed) || slot.key != key || !slot.active) {
+        g_luaPushNumber(L, inX);
+        g_luaPushNumber(L, inZ);
+        if (g_luaPushBoolean) g_luaPushBoolean(L, 0);
+        return g_luaPushBoolean ? 3 : 2;
+    }
+    float outX = inX, outVx = inVx, outZ = inZ, outVz = inVz;
+    HsLeapInertializeUpdate(outX, outVx, slot.offX, slot.offVx, inX, inVx, hl, dt);
+    HsLeapInertializeUpdate(outZ, outVz, slot.offZ, slot.offVz, inZ, inVz, hl, dt);
+    if (slot.offX == 0.0f && slot.offVx == 0.0f && slot.offZ == 0.0f && slot.offVz == 0.0f) {
+        slot.active = 0u;
+    }
+    g_luaPushNumber(L, outX);
+    g_luaPushNumber(L, outZ);
+    if (g_luaPushBoolean) g_luaPushBoolean(L, slot.active ? 1 : 0);
+    return g_luaPushBoolean ? 3 : 2;
+}
+
+int LuaHyperSmoothPredictLocomotor(void* L) {
+    if (!g_clientLuaApi.gettop || !g_luaToNumber || !g_luaPushNumber || g_clientLuaApi.gettop(L) < 10) return 0;
+    float x  = static_cast<float>(g_luaToNumber(L, 1));
+    float z  = static_cast<float>(g_luaToNumber(L, 2));
+    float vx = static_cast<float>(g_luaToNumber(L, 3));
+    float vz = static_cast<float>(g_luaToNumber(L, 4));
+    float ax = static_cast<float>(g_luaToNumber(L, 5));
+    float az = static_cast<float>(g_luaToNumber(L, 6));
+    const float gvx = static_cast<float>(g_luaToNumber(L, 7));
+    const float gvz = static_cast<float>(g_luaToNumber(L, 8));
+    const float hl  = std::clamp(static_cast<float>(g_luaToNumber(L, 9)), 0.006f, 0.20f);
+    const float dt  = std::clamp(static_cast<float>(g_luaToNumber(L, 10)), 0.0f, 0.05f);
+    HsLeapSpringCharacterUpdate(x, vx, ax, gvx, hl, dt);
+    HsLeapSpringCharacterUpdate(z, vz, az, gvz, hl, dt);
+    g_luaPushNumber(L, x);
+    g_luaPushNumber(L, z);
+    g_luaPushNumber(L, vx);
+    g_luaPushNumber(L, vz);
+    g_luaPushNumber(L, ax);
+    g_luaPushNumber(L, az);
+    return 6;
+}
+
+int LuaHyperSmoothGetLeapStats(void* L) {
+    if (!g_clientLuaApi.createtable || !g_luaSetField || !g_luaPushNumber || !g_luaPushBoolean || !g_luaPushString) {
+        return 0;
+    }
+    g_clientLuaApi.createtable(L, 0, 10);
+    g_luaPushString(L, "3.0.0-studio-unified");
+    g_luaSetField(L, -2, "version");
+    g_luaPushBoolean(L, g_giL2Ready.load(std::memory_order_relaxed) ? 1 : 0);
+    g_luaSetField(L, -2, "gi2_jfa_ready");
+    g_luaPushNumber(L, static_cast<double>(g_statGi2Dispatches.load(std::memory_order_relaxed)));
+    g_luaSetField(L, -2, "gi2_dispatches");
+    g_luaPushNumber(L, static_cast<double>(g_statExtraWalls.load(std::memory_order_relaxed)));
+    g_luaSetField(L, -2, "ssbo_walls");
+    g_luaPushNumber(L, static_cast<double>(g_statHdrFbosPromoted.load(std::memory_order_relaxed)));
+    g_luaSetField(L, -2, "hdr_fbos_promoted");
+    g_luaPushBoolean(L, g_enableInertialize.load(std::memory_order_relaxed) ? 1 : 0);
+    g_luaSetField(L, -2, "inertialize_enabled");
+    g_luaPushNumber(L, static_cast<double>(g_statInertialTriggers.load(std::memory_order_relaxed)));
+    g_luaSetField(L, -2, "inertial_triggers");
+    g_luaPushBoolean(L, (g_hwCaps.hasBufferStorage && g_hwCaps.hasSsbo) ? 1 : 0);
+    g_luaSetField(L, -2, "persistent_mdi_capable");
+    g_luaPushBoolean(L, 1);
+    g_luaSetField(L, -2, "grade_single_pass");
+    return 1;
+}
+
 void RegisterHyperSmoothLuaApi(void* L) {
     if (!L || !g_luaPushCClosure || !g_luaSetField) return;
     auto reg = [&](const char* name, LuaCFunction_t fn) {
@@ -19885,9 +20124,19 @@ void RegisterHyperSmoothLuaApi(void* L) {
     }
     if (g_luaPushString) {
         reg("HyperSmooth_Version", &LuaHyperSmoothVersion);
+        reg("HyperSmooth_GetVersion", &LuaHyperSmoothVersion);
         reg("HyperSmooth_GetBlackbox", &LuaHyperSmoothGetBlackbox);
         reg("HyperSmooth_ExportBlackbox", &LuaHyperSmoothExportBlackbox);
         reg("HyperSmooth_GetCrashReportPath", &LuaHyperSmoothGetCrashReportPath);
+    }
+    if (g_clientLuaApi.gettop) {
+        reg("HyperSmooth_SetGiWallsEx", &LuaHyperSmoothSetGiWallsEx);
+        reg("HyperSmooth_InertializeTrigger", &LuaHyperSmoothInertializeTrigger);
+        reg("HyperSmooth_InertializeEval", &LuaHyperSmoothInertializeEval);
+        reg("HyperSmooth_PredictLocomotor", &LuaHyperSmoothPredictLocomotor);
+        if (g_clientLuaApi.createtable && g_luaPushString) {
+            reg("HyperSmooth_GetLeapStats", &LuaHyperSmoothGetLeapStats);
+        }
     }
     reg("HyperSmooth_ClearBlackbox", &LuaHyperSmoothClearBlackbox);
     if (g_clientLuaApi.tolstring && g_clientLuaApi.type) {
@@ -19966,6 +20215,11 @@ void HookLuaOpenLibs(void* L) {
             g_giLightCount.store(0u, std::memory_order_relaxed);
             g_giWallCount.store(0u, std::memory_order_relaxed);
             g_giStateGen.fetch_add(1u, std::memory_order_release);
+            AcquireSRWLockExclusive(&g_giExtraWallsLock);
+            g_giExtraWallsCpu.clear();
+            ReleaseSRWLockExclusive(&g_giExtraWallsLock);
+            g_statExtraWalls.store(0u, std::memory_order_relaxed);
+            g_giExtraWallsGen.fetch_add(1u, std::memory_order_release);
         }
         g_hd2dPointLightCount.store(0u, std::memory_order_relaxed);
         g_hd2dWaterReflStr.store(0.0f, std::memory_order_relaxed);
@@ -20589,6 +20843,8 @@ DWORD WINAPI WorkerProc(LPVOID) {
     bool optKleiFastPath = ReadIniInt(L"OPTIMIZE", L"enable_klei_fastpath", 0) != 0;
     g_optKleiFastPath.store(optKleiFastPath, std::memory_order_release);
     bool optImeShield = ReadIniInt(L"OPTIMIZE", L"enable_ime_shield", 1) != 0;
+    g_enableHdrFloatFbo.store(ReadIniInt(L"LEAP", L"hdr_linear_fbo", 1) != 0, std::memory_order_relaxed);
+    g_enableInertialize.store(ReadIniInt(L"LEAP", L"inertialize_c1", 1) != 0, std::memory_order_relaxed);
     {
         DEVMODEW dm{};
         dm.dmSize = sizeof(dm);

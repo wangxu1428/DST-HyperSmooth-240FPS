@@ -41,11 +41,13 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace hs_world_gi {
 
 inline constexpr uint32_t kMaxGiLights     = 32u;
 inline constexpr uint32_t kMaxGiWalls      = 128u;
+inline constexpr uint32_t kMaxGiExtraWalls = 4096u;
 inline constexpr float    kL2HalfExtent    = 32.0f; // 64x64m world grid
 inline constexpr int32_t  kL2GridRes       = 256;   // 0.25m per texel (4x4 texels per 1m DST wall)
 inline constexpr int32_t  kL2CascadeAtlas  = 512;   // 256*2 == 128*4 == 64*8 == 32*16 == 512
@@ -68,6 +70,8 @@ inline constexpr uint32_t kGlTexture0                 = 0x84C0u;
 inline constexpr uint32_t kGlRgba                     = 0x1908u;
 inline constexpr uint32_t kGlRgba8                    = 0x8058u;
 inline constexpr uint32_t kGlRgba16f                  = 0x881Au;
+inline constexpr uint32_t kGlR16f                     = 0x822Du;
+inline constexpr uint32_t kGlRg16f                    = 0x822Fu;
 inline constexpr uint32_t kGlR8                       = 0x8229u;
 inline constexpr uint32_t kGlUnsignedByte             = 0x1401u;
 inline constexpr uint32_t kGlHalfFloat                = 0x140Bu;
@@ -81,7 +85,9 @@ inline constexpr uint32_t kGlTextureWrapS             = 0x2802u;
 inline constexpr uint32_t kGlTextureWrapT             = 0x2803u;
 inline constexpr uint32_t kGlArrayBuffer              = 0x8892u;
 inline constexpr uint32_t kGlArrayBufferBinding       = 0x8894u;
+inline constexpr uint32_t kGlShaderStorageBuffer      = 0x90D2u;
 inline constexpr uint32_t kGlStaticDraw               = 0x88E4u;
+inline constexpr uint32_t kGlDynamicDraw              = 0x88E8u;
 inline constexpr uint32_t kGlTriangleStrip            = 0x0005u;
 inline constexpr uint32_t kGlColorBufferBit           = 0x00004000u;
 inline constexpr uint32_t kGlBlend                    = 0x0BE2u;
@@ -109,6 +115,7 @@ inline constexpr uint32_t kGlBlendDstAlpha            = 0x80CAu;
 inline constexpr uint32_t kGlWriteOnly                = 0x88B9u;
 inline constexpr uint32_t kGlShaderImageAccessBarrier = 0x00000020u;
 inline constexpr uint32_t kGlTextureFetchBarrier      = 0x00000008u;
+inline constexpr uint32_t kGlTextureUpdateBarrier     = 0x00000100u;
 inline constexpr uint32_t kGlTimeElapsed              = 0x88BFu;
 inline constexpr uint32_t kGlQueryResult              = 0x8866u;
 inline constexpr uint32_t kGlQueryResultAvailable     = 0x8867u;
@@ -170,6 +177,7 @@ struct GlGiOps {
     using UseProgram_t               = void (WINAPI*)(uint32_t);
     using GetUniformLocation_t       = int32_t (WINAPI*)(uint32_t, const char*);
     using Uniform1i_t                = void (WINAPI*)(int32_t, int32_t);
+    using Uniform1f_t                = void (WINAPI*)(int32_t, float);
     using Uniform4f_t                = void (WINAPI*)(int32_t, float, float, float, float);
     using Uniform4fv_t               = void (WINAPI*)(int32_t, int32_t, const float*);
     using UniformMatrix4fv_t         = void (WINAPI*)(int32_t, int32_t, uint8_t, const float*);
@@ -177,6 +185,10 @@ struct GlGiOps {
     using DeleteBuffers_t            = void (WINAPI*)(int32_t, const uint32_t*);
     using BindBuffer_t               = void (WINAPI*)(uint32_t, uint32_t);
     using BufferData_t               = void (WINAPI*)(uint32_t, intptr_t, const void*, uint32_t);
+    using BindBufferBase_t           = void (WINAPI*)(uint32_t, uint32_t, uint32_t);
+    using CopyImageSubData_t         = void (WINAPI*)(uint32_t, uint32_t, int32_t, int32_t, int32_t, int32_t,
+                                                      uint32_t, uint32_t, int32_t, int32_t, int32_t, int32_t,
+                                                      int32_t, int32_t, int32_t);
     using EnableVertexAttribArray_t  = void (WINAPI*)(uint32_t);
     using DisableVertexAttribArray_t = void (WINAPI*)(uint32_t);
     using VertexAttribPointer_t      = void (WINAPI*)(uint32_t, int32_t, uint32_t, uint8_t, int32_t, const void*);
@@ -232,6 +244,7 @@ struct GlGiOps {
     UseProgram_t               glUseProgram               = nullptr;
     GetUniformLocation_t       glGetUniformLocation       = nullptr;
     Uniform1i_t                glUniform1i                = nullptr;
+    Uniform1f_t                glUniform1f                = nullptr;
     Uniform4f_t                glUniform4f                = nullptr;
     Uniform4fv_t               glUniform4fv               = nullptr;
     UniformMatrix4fv_t         glUniformMatrix4fv         = nullptr;
@@ -239,6 +252,8 @@ struct GlGiOps {
     DeleteBuffers_t            glDeleteBuffers            = nullptr;
     BindBuffer_t               glBindBuffer               = nullptr;
     BufferData_t               glBufferData               = nullptr;
+    BindBufferBase_t           glBindBufferBase           = nullptr;
+    CopyImageSubData_t         glCopyImageSubData         = nullptr;
     EnableVertexAttribArray_t  glEnableVertexAttribArray  = nullptr;
     DisableVertexAttribArray_t glDisableVertexAttribArray = nullptr;
     VertexAttribPointer_t      glVertexAttribPointer      = nullptr;
@@ -283,6 +298,10 @@ struct GlGiOps {
     bool IsL2Complete() const noexcept {
         return IsL1Complete() && glTexStorage2D && glUniform4fv && glUniformMatrix4fv &&
                glDispatchCompute && glMemoryBarrier && glBindImageTexture;
+    }
+
+    bool HasGi2Jfa() const noexcept {
+        return IsL2Complete() && glUniform1f && glBindBufferBase && glCopyImageSubData;
     }
 
     bool HasTimerQuery() const noexcept {
@@ -413,20 +432,29 @@ inline constexpr const char* kL1CompositeFs =
 // Level 2 Compute Shaders (OpenGL 4.30 Core — 2D Radiance Cascades)
 // =============================================================================
 
-// Compute Pass 1: Build 256x256 EmissiveGrid (RGBA16F) + OccluderGrid (R8)
+// Compute Pass 1 (GI 2.0): Build 256x256 EmissiveGrid (RGBA16F) + OccluderGrid (R8)
+//   - 4,096-wall std430 SSBO (binding = 6) + 128 legacy uniform walls
+//   - 1-Frame World-Reprojected Albedo Multi-Bounce (uPrevIrradiance binding = 6)
+//   - Preserves WorldShadowEngine ShadowHeight `.g * 7.5` height channel!
 inline constexpr const char* kCsGiBuildGrid = R"GLSL(#version 430 core
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(rgba16f, binding = 0) writeonly uniform image2D uEmissiveGrid;
 layout(r8,      binding = 1) writeonly uniform image2D uOccluderGrid;
 layout(binding = 0) uniform sampler2D uShadowHeight;
+layout(binding = 6) uniform sampler2D uPrevIrradiance;
 
-uniform vec4 uGridBounds;   // (centerX, centerZ, invWorldSpan, halfExtent)
-uniform vec4 uShadowBounds; // (shCenterX, shCenterZ, shInvWorldSpan, hasShadowHeight)
-uniform vec4 uCounts;       // (lightCount, wallCount, 0, 0)
-uniform vec4 uLightPos[32]; // (wx, wz, radius, intensity)
-uniform vec4 uLightCol[32]; // (r, g, b, 0)
-uniform vec4 uWallPos[128]; // (wx, wz, radius, 0)
+layout(std430, binding = 6) readonly buffer HsWallSsbo {
+    vec4 bExtraWalls[];
+};
+
+uniform vec4 uGridBounds;     // (centerX, centerZ, invWorldSpan, halfExtent)
+uniform vec4 uShadowBounds;   // (shCenterX, shCenterZ, shInvWorldSpan, hasShadowHeight)
+uniform vec4 uCounts;         // (lightCount, wallCount, extraWallCount, bounceGain)
+uniform vec4 uPrevGridBounds; // (prevCenterX, prevCenterZ, prevInvSpan, hasPrevIrr)
+uniform vec4 uLightPos[32];   // (wx, wz, radius, intensity)
+uniform vec4 uLightCol[32];   // (r, g, b, 0)
+uniform vec4 uWallPos[128];   // (wx, wz, radius, 0)
 
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
@@ -436,7 +464,7 @@ void main() {
     vec2 worldXZ = uGridBounds.xy + (uv - 0.5) * (2.0 * uGridBounds.w);
 
     // 1. Splat world emissive lights (O(1) raymarch cost regardless of light count)
-    int lCount = int(uCounts.x + 0.5);
+    int lCount = clamp(int(uCounts.x + 0.5), 0, 32);
     vec3 emissive = vec3(0.0);
     float emitAlpha = 0.0;
     float minLightCoreDist = 100.0;
@@ -453,20 +481,34 @@ void main() {
         }
     }
 
-    // 2. Splat Lua wall/structure occluders (axis-aligned rounded box SDF -> zero corner pinholes!)
-    int wCount = int(uCounts.y + 0.5);
+    // 2A. Legacy uniform walls (up to 128)
+    int wCount = clamp(int(uCounts.y + 0.5), 0, 128);
     float occ = 0.0;
+    float minWallBoxDist = 100.0;
     for (int i = 0; i < 128; ++i) {
         if (i >= wCount) break;
         vec4 wp = uWallPos[i];
         float r = max(wp.z, 0.35);
         vec2 dd = abs(worldXZ - wp.xy) - vec2(r * 0.94);
         float boxDist = length(max(dd, 0.0)) + min(max(dd.x, dd.y), 0.0);
-        float wallOcc = 1.0 - smoothstep(-0.08, 0.10, boxDist);
+        minWallBoxDist = min(minWallBoxDist, boxDist);
+        float wallOcc = 1.0 - smoothstep(-0.06, 0.08, boxDist);
         occ = max(occ, wallOcc);
     }
 
-    // 3. Merge WorldShadowEngine ShadowHeight solid trunks/boulders/structures (hMax > 1.2m)
+    // 2B. Extended SSBO walls (up to 4,096 walls for mega-bases)
+    int exCount = clamp(int(uCounts.z + 0.5), 0, 4096);
+    for (int i = 0; i < exCount; ++i) {
+        vec4 wp = bExtraWalls[i];
+        float r = max(wp.z, 0.35);
+        vec2 dd = abs(worldXZ - wp.xy) - vec2(r * 0.94);
+        float boxDist = length(max(dd, 0.0)) + min(max(dd.x, dd.y), 0.0);
+        minWallBoxDist = min(minWallBoxDist, boxDist);
+        float wallOcc = 1.0 - smoothstep(-0.06, 0.08, boxDist);
+        occ = max(occ, wallOcc);
+    }
+
+    // 3. Merge WorldShadowEngine ShadowHeight solid trunks/boulders/structures (.g * 7.5)
     //    Suppressed inside emitters so firepits/campfires never self-occlude!
     if (uShadowBounds.w > 0.5 && emitAlpha < 0.05 && minLightCoreDist > 0.85) {
         vec2 shUv = (worldXZ - uShadowBounds.xy) * uShadowBounds.z + 0.5;
@@ -477,18 +519,111 @@ void main() {
         }
     }
 
+    // 4. 1-Frame World-Reprojected Albedo Multi-Bounce along lit wall faces
+    float bounceGain = (uCounts.w > 0.001) ? clamp(uCounts.w, 0.0, 0.65) : 0.0;
+    if (bounceGain > 0.001 && uPrevGridBounds.w > 0.5 && minWallBoxDist > 0.06 && minWallBoxDist < 0.54) {
+        vec2 prevUv = (worldXZ - uPrevGridBounds.xy) * uPrevGridBounds.z + 0.5;
+        if (prevUv.x > 0.02 && prevUv.x < 0.98 && prevUv.y > 0.02 && prevUv.y < 0.98) {
+            vec3 prevIrr = texture(uPrevIrradiance, prevUv).rgb;
+            vec3 stoneWarmAlbedo = vec3(0.76, 0.71, 0.63);
+            float rimMask = 1.0 - smoothstep(0.06, 0.54, minWallBoxDist);
+            emissive += min(prevIrr, vec3(4.0)) * stoneWarmAlbedo * (bounceGain * rimMask);
+        }
+    }
+
     imageStore(uEmissiveGrid, gid, vec4(emissive, clamp(emitAlpha, 0.0, 1.0)));
     imageStore(uOccluderGrid, gid, vec4(clamp(occ, 0.0, 1.0), 0.0, 0.0, 1.0));
 }
 )GLSL";
 
-// Compute Pass 2: 4-Level 2D Radiance Cascades (Alexander Sannikov / PoE2 bilinear merging)
+// Compute Pass 1B: 8-Pass Jump Flooding Algorithm (256x256 Voronoi -> Exact Euclidean SDF)
+inline constexpr const char* kCsGiJfaSeed = R"GLSL(#version 430 core
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 1) uniform sampler2D uOccluderGrid;
+layout(rg16f, binding = 5) writeonly uniform image2D uJfaOut;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= 256 || gid.y >= 256) return;
+    float occ = texelFetch(uOccluderGrid, gid, 0).r;
+    if (occ >= 0.35) {
+        vec2 uv = (vec2(gid) + 0.5) / 256.0;
+        imageStore(uJfaOut, gid, vec4(uv, 0.0, 0.0));
+    } else {
+        imageStore(uJfaOut, gid, vec4(-1.0, -1.0, 0.0, 0.0));
+    }
+}
+)GLSL";
+
+inline constexpr const char* kCsGiJfaStep = R"GLSL(#version 430 core
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 5) uniform sampler2D uJfaIn;
+layout(rg16f, binding = 5) writeonly uniform image2D uJfaOut;
+uniform int uJumpStep;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= 256 || gid.y >= 256) return;
+
+    vec2 selfUv = (vec2(gid) + 0.5) / 256.0;
+    vec2 bestSeed = vec2(-1.0);
+    float bestDistSq = 1e10;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 np = gid + ivec2(dx, dy) * uJumpStep;
+            if (np.x < 0 || np.x >= 256 || np.y < 0 || np.y >= 256) continue;
+            vec2 cand = texelFetch(uJfaIn, np, 0).rg;
+            if (cand.x >= 0.0) {
+                vec2 diff = cand - selfUv;
+                float d2 = dot(diff, diff);
+                if (d2 < bestDistSq) {
+                    bestDistSq = d2;
+                    bestSeed = cand;
+                }
+            }
+        }
+    }
+    imageStore(uJfaOut, gid, vec4(bestSeed, 0.0, 0.0));
+}
+)GLSL";
+
+inline constexpr const char* kCsGiJfaSdf = R"GLSL(#version 430 core
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 5) uniform sampler2D uJfaIn;
+layout(binding = 1) uniform sampler2D uOccluderGrid;
+layout(r16f, binding = 5) writeonly uniform image2D uSdfOut;
+uniform float uWorldSpan;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= 256 || gid.y >= 256) return;
+
+    float occ = texelFetch(uOccluderGrid, gid, 0).r;
+    if (occ >= 0.35) {
+        imageStore(uSdfOut, gid, vec4(0.0));
+        return;
+    }
+    vec2 selfUv = (vec2(gid) + 0.5) / 256.0;
+    vec2 seed = texelFetch(uJfaIn, gid, 0).rg;
+    float distMeters = (seed.x >= 0.0)
+        ? max(0.0, length(seed - selfUv) * uWorldSpan - 0.14)
+        : uWorldSpan;
+    imageStore(uSdfOut, gid, vec4(distMeters, 0.0, 0.0, 0.0));
+}
+)GLSL";
+
+// Compute Pass 2 (GI 2.0): JFA-SDF Adaptive Sphere-Tracing + Direction-First 4-Tap Hardware Bilinear Merge
 inline constexpr const char* kCsGiCascade = R"GLSL(#version 430 core
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(binding = 0) uniform sampler2D uEmissiveGrid;
 layout(binding = 1) uniform sampler2D uOccluderGrid;
 layout(binding = 2) uniform sampler2D uUpperCascade;
+layout(binding = 5) uniform sampler2D uSdfGrid;
 layout(rgba16f, binding = 0) writeonly uniform image2D uOutCascade;
 
 uniform vec4 uCascParams; // (cascadeIdx, probeCount, angDim, hasUpper)
@@ -502,76 +637,81 @@ void main() {
     int angDim     = int(uCascParams.z + 0.5);
     bool hasUpper  = (uCascParams.w > 0.5);
 
-    ivec2 probe    = gid / angDim;
-    ivec2 angCoord = gid - probe * angDim;
+    // Direction-First Memory Layout: each directional tile is (probeCount x probeCount) contiguous probes!
+    ivec2 angCoord = gid / probeCount;
+    ivec2 probe    = gid - angCoord * probeCount;
     int   dirIdx   = angCoord.y * angDim + angCoord.x;
     int   numDirs  = angDim * angDim;
 
-    float angle = (float(dirIdx) + 0.5) * (6.28318530718 / float(numDirs));
-    vec2  dir   = vec2(cos(angle), sin(angle));
+    float angle   = (float(dirIdx) + 0.5) * (6.28318530718 / float(numDirs));
+    vec2  dir     = vec2(cos(angle), sin(angle));
     vec2  probeUv = (vec2(probe) + 0.5) / float(probeCount);
 
     float tStart       = uRayParams.x;
     float tEnd         = uRayParams.y;
-    int   steps        = int(uRayParams.z + 0.5);
     float invWorldSpan = uRayParams.w;
-    float dt           = (tEnd - tStart) / float(max(steps, 1));
+    float worldSpan    = 1.0 / max(invWorldSpan, 1e-5);
+    float texelMeters  = worldSpan / 256.0;
+
+    float upperProbeSpacing = worldSpan / float(max(probeCount / 2, 1));
+    float tEndEff = hasUpper ? (tEnd + 0.35 * upperProbeSpacing) : tEnd;
 
     vec3  rad   = vec3(0.0);
     float trans = 1.0;
 
-    for (int i = 0; i < 16; ++i) {
-        if (i >= steps) break;
-        float t = tStart + (float(i) + 0.5) * dt;
+    // Adaptive JFA-SDF Sphere-Tracing (0% thin-wall 0.25m skipping across 64m!)
+    float t = tStart;
+    for (int iter = 0; iter < 20; ++iter) {
+        if (t >= tEndEff) break;
         vec2 sampleUv = probeUv + dir * (t * invWorldSpan);
         if (sampleUv.x < 0.0 || sampleUv.x > 1.0 || sampleUv.y < 0.0 || sampleUv.y > 1.0) {
             break;
         }
-        vec4  em  = texture(uEmissiveGrid, sampleUv);
         float occ = texture(uOccluderGrid, sampleUv).r;
-
-        // Mild 2.5D ground-angle attenuation (angular cascade integration already gives 1/r)
-        float atten = 1.0 / (1.0 + 0.018 * t);
-        rad += trans * em.rgb * (dt * 0.90) * atten;
-
-        // Crisp wall absorption: a 1m stone wall (occ ~ 1.0) drops transmittance cleanly to 0.0
-        float absorb = clamp(occ * (dt * 4.5), 0.0, 1.0);
-        trans *= (1.0 - absorb);
-        if (trans < 0.01) {
+        if (occ >= 0.40) {
             trans = 0.0;
             break;
         }
+        float sdfDist = texture(uSdfGrid, sampleUv).r;
+        vec4  em      = texture(uEmissiveGrid, sampleUv);
+
+        float maxSafe = (sdfDist > texelMeters * 1.2) ? (sdfDist * 0.88) : (texelMeters * 0.65);
+        if (em.a > 0.02) {
+            maxSafe = min(maxSafe, texelMeters * 1.15);
+        }
+        float dt = clamp(min(maxSafe, tEndEff - t), texelMeters * 0.55, 2.5);
+
+        vec2 midUv = probeUv + dir * ((t + 0.5 * dt) * invWorldSpan);
+        vec3 emMid = texture(uEmissiveGrid, clamp(midUv, vec2(0.0), vec2(1.0))).rgb;
+        float atten = 1.0 / (1.0 + 0.018 * (t + 0.5 * dt));
+        rad += trans * emMid * (dt * 0.90) * atten;
+
+        float softOcc = texture(uOccluderGrid, clamp(midUv, vec2(0.0), vec2(1.0))).r;
+        if (softOcc > 0.05) {
+            trans *= clamp(1.0 - softOcc * (dt * 5.2), 0.0, 1.0);
+            if (trans < 0.01) {
+                trans = 0.0;
+                break;
+            }
+        }
+        t += dt;
     }
 
-    // Coarse-to-fine bilinear cascade merging (4 child directions per bilinear probe)
+    // Coarse-to-fine Direction-First 4-Tap Hardware Bilinear Merge (GL_LINEAR)
     if (hasUpper && trans > 0.01) {
         int upperProbeCount = probeCount / 2;
         int upperAngDim     = angDim * 2;
         int baseUpperDir    = dirIdx * 4;
 
-        vec2  upperPos = (vec2(probe) + 0.5) * 0.5 - 0.5;
-        ivec2 baseP    = ivec2(floor(upperPos));
-        vec2  f        = upperPos - vec2(baseP);
-
-        float w00 = (1.0 - f.x) * (1.0 - f.y);
-        float w10 = f.x * (1.0 - f.y);
-        float w01 = (1.0 - f.x) * f.y;
-        float w11 = f.x * f.y;
-
-        ivec2 p00 = clamp(baseP + ivec2(0, 0), ivec2(0), ivec2(upperProbeCount - 1));
-        ivec2 p10 = clamp(baseP + ivec2(1, 0), ivec2(0), ivec2(upperProbeCount - 1));
-        ivec2 p01 = clamp(baseP + ivec2(0, 1), ivec2(0), ivec2(upperProbeCount - 1));
-        ivec2 p11 = clamp(baseP + ivec2(1, 1), ivec2(0), ivec2(upperProbeCount - 1));
+        vec2 upperPos = clamp((vec2(probe) + 0.5) * 0.5 - 0.5,
+                              vec2(0.0), vec2(float(upperProbeCount - 1)));
 
         vec4 mergedUpper = vec4(0.0);
         for (int k = 0; k < 4; ++k) {
             int ud = baseUpperDir + k;
-            ivec2 uAng = ivec2(ud % upperAngDim, ud / upperAngDim);
-            vec4 s00 = texelFetch(uUpperCascade, p00 * upperAngDim + uAng, 0);
-            vec4 s10 = texelFetch(uUpperCascade, p10 * upperAngDim + uAng, 0);
-            vec4 s01 = texelFetch(uUpperCascade, p01 * upperAngDim + uAng, 0);
-            vec4 s11 = texelFetch(uUpperCascade, p11 * upperAngDim + uAng, 0);
-            mergedUpper += (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11);
+            ivec2 tileOrigin = ivec2(ud % upperAngDim, ud / upperAngDim) * upperProbeCount;
+            vec2 uvUpper = (vec2(tileOrigin) + upperPos + 0.5) / 512.0;
+            mergedUpper += texture(uUpperCascade, uvUpper);
         }
         mergedUpper *= 0.25;
 
@@ -583,8 +723,7 @@ void main() {
 }
 )GLSL";
 
-// Compute Pass 3: Resolve Cascade 0 (4 dirs) -> 256x256 RGBA16F IrradianceTex
-//   rgb = smooth warm irradiance, a = wallShadow (suppresses DST lightmap bleed behind walls)
+// Compute Pass 3 (GI 2.0): Resolve Direction-First Cascade 0 -> 256x256 RGBA16F IrradianceTex
 inline constexpr const char* kCsGiResolve = R"GLSL(#version 430 core
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -593,17 +732,16 @@ layout(binding = 1) uniform sampler2D uOccluderGrid;
 layout(rgba16f, binding = 0) writeonly uniform image2D uIrradiance;
 
 uniform vec4 uGridBounds;   // (centerX, centerZ, invWorldSpan, halfExtent)
-uniform vec4 uCounts;       // (lightCount, wallCount, 0, 0)
+uniform vec4 uCounts;       // (lightCount, wallCount, extraWallCount, 0)
 uniform vec4 uLightPos[32]; // (wx, wz, radius, intensity)
 
 vec3 FetchProbeIrr(ivec2 p) {
     ivec2 cp = clamp(p, ivec2(0), ivec2(255));
-    ivec2 b  = cp * 2;
     return 0.25 * (
-        texelFetch(uCascade0, b + ivec2(0, 0), 0).rgb +
-        texelFetch(uCascade0, b + ivec2(1, 0), 0).rgb +
-        texelFetch(uCascade0, b + ivec2(0, 1), 0).rgb +
-        texelFetch(uCascade0, b + ivec2(1, 1), 0).rgb
+        texelFetch(uCascade0, cp + ivec2(  0,   0), 0).rgb +
+        texelFetch(uCascade0, cp + ivec2(256,   0), 0).rgb +
+        texelFetch(uCascade0, cp + ivec2(  0, 256), 0).rgb +
+        texelFetch(uCascade0, cp + ivec2(256, 256), 0).rgb
     );
 }
 
@@ -615,7 +753,6 @@ void main() {
     vec3  irr  = FetchProbeIrr(gid) * 0.50;
     float wSum = 0.50;
 
-    // Occluder-aware 4-neighbor micro-filter: smooths open ground while keeping wall edges crisp!
     const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
     for (int k = 0; k < 4; ++k) {
         ivec2 np = clamp(gid + offs[k], ivec2(0), ivec2(255));
@@ -626,15 +763,13 @@ void main() {
     }
     irr /= max(wSum, 1e-4);
 
-    // Smooth border fade over outer 4m of the 64x64m grid (zero box seam!)
     vec2 uv = (vec2(gid) + 0.5) / 256.0;
     vec2 edgeD = min(uv, 1.0 - uv);
     float edgeFade = smoothstep(0.0, 0.065, min(edgeD.x, edgeD.y));
 
-    // Compute unoccluded direct light vs Radiance Cascade irradiance to detect DST light-leak behind walls
     float wallShadow = 1.0;
-    int lCount = int(uCounts.x + 0.5);
-    int wCount = int(uCounts.y + 0.5);
+    int lCount = clamp(int(uCounts.x + 0.5), 0, 32);
+    int wCount = int(uCounts.y + uCounts.z + 0.5);
     if (lCount > 0 && wCount > 0) {
         vec2 worldXZ = uGridBounds.xy + (uv - 0.5) * (2.0 * uGridBounds.w);
         float freeLight = 0.0;
@@ -643,14 +778,13 @@ void main() {
             vec4 lp = uLightPos[i];
             vec2 dv = worldXZ - lp.xy;
             float d2 = dot(dv, dv);
-            if (d2 < 324.0) { // within 18m
+            if (d2 < 324.0) {
                 freeLight += lp.w / (1.0 + 0.085 * d2);
             }
         }
         if (freeLight > 0.04) {
             float irrLuma = dot(irr, vec3(0.2126, 0.7152, 0.0722));
             float vis = clamp(irrLuma / max(freeLight * 0.30, 0.04), 0.0, 1.0);
-            // Keep wall footprint itself from over-darkening
             vis = max(vis, occC * 0.70);
             float rawShadow = mix(0.42, 1.0, smoothstep(0.04, 0.52, vis));
             wallShadow = mix(1.0, rawShadow, smoothstep(0.04, 0.22, freeLight) * edgeFade);
@@ -705,7 +839,19 @@ public:
     void SetOps(const GlGiOps& ops, bool nativeGl, bool computeSupported) noexcept {
         ops_              = ops;
         isNativeGl_       = nativeGl;
-        computeSupported_ = nativeGl && computeSupported && ops_.IsL2Complete();
+        computeSupported_ = nativeGl && computeSupported && ops_.HasGi2Jfa();
+    }
+
+    void SetExtraWalls(const float* xyzw, uint32_t wallCount, uint32_t gen) noexcept {
+        if (gen == extraWallsGen_) return;
+        extraWallsGen_ = gen;
+        const uint32_t clamped = std::min(wallCount, kMaxGiExtraWalls);
+        extraWallsCount_ = clamped;
+        if (clamped > 0u && xyzw) {
+            extraWallsCpu_.assign(xyzw, xyzw + static_cast<size_t>(clamped) * 4u);
+        } else {
+            extraWallsCpu_.clear();
+        }
     }
 
     void OnContextReset(bool hasAliveCtx) noexcept {
@@ -722,6 +868,8 @@ public:
         l2Failed_  = false;
         l1Active_  = false;
         l2Active_  = false;
+        hasPrevIrr_ = false;
+        extraWallsUploadedGen_ = 0u;
         lastGpuMs_ = 0.0f;
         l1GpuMs_   = 0.0f;
         l2GpuMs_   = 0.0f;
@@ -731,6 +879,7 @@ public:
     void ReleaseIfIdle() noexcept {
         l1Active_  = false;
         l2Active_  = false;
+        hasPrevIrr_ = false;
         lastGpuMs_ = 0.0f;
         l1GpuMs_   = 0.0f;
         l2GpuMs_   = 0.0f;
@@ -745,9 +894,10 @@ public:
         l2Ready_ = false;
     }
 
-    bool  IsActive() const noexcept { return l1Active_ || l2Active_; }
-    bool  IsL2Ready() const noexcept { return l2Ready_ && !l2Failed_ && computeSupported_; }
-    float LastGpuMs() const noexcept { return lastGpuMs_; }
+    bool     IsActive() const noexcept { return l1Active_ || l2Active_; }
+    bool     IsL2Ready() const noexcept { return l2Ready_ && !l2Failed_ && computeSupported_; }
+    uint64_t L2DispatchCount() const noexcept { return l2Dispatches_; }
+    float    LastGpuMs() const noexcept { return lastGpuMs_; }
 
     // -------------------------------------------------------------------------
     // Level 1: 256x144 Screen-Space Albedo-Modulated Warm Bounce (Pre-UI)
@@ -951,7 +1101,22 @@ public:
             wallPos[i * 4u + 3u] = 0.0f;
         }
 
-        // ---- Compute Pass 1: Build EmissiveGrid (256x256 RGBA16F) + OccluderGrid (256x256 R8) ----
+        // ---- Compute Pass 1 (GI 2.0): Build EmissiveGrid + OccluderGrid (SSBO 4096 walls + 1-Frame Multi-Bounce) ----
+        const uint32_t exCnt = extraWallsCount_;
+        if (extraWallsUploadedGen_ != extraWallsGen_ && ssboWalls_ != 0u) {
+            ops_.glBindBuffer(kGlShaderStorageBuffer, ssboWalls_);
+            if (!extraWallsCpu_.empty()) {
+                ops_.glBufferData(kGlShaderStorageBuffer,
+                                  static_cast<intptr_t>(extraWallsCpu_.size() * sizeof(float)),
+                                  extraWallsCpu_.data(), kGlDynamicDraw);
+            }
+            ops_.glBindBuffer(kGlShaderStorageBuffer, 0u);
+            extraWallsUploadedGen_ = extraWallsGen_;
+        }
+        if (ssboWalls_ != 0u) {
+            ops_.glBindBufferBase(kGlShaderStorageBuffer, 6u, ssboWalls_);
+        }
+
         ops_.glUseProgram(progCsBuildGrid_);
         if (locBuildGridBounds_ >= 0) {
             ops_.glUniform4f(locBuildGridBounds_, snapCx, snapCz, invWorldSpan, kL2HalfExtent);
@@ -964,7 +1129,16 @@ public:
             }
         }
         if (locBuildCounts_ >= 0) {
-            ops_.glUniform4f(locBuildCounts_, static_cast<float>(lCnt), static_cast<float>(wCnt), 0.0f, 0.0f);
+            ops_.glUniform4f(locBuildCounts_,
+                             static_cast<float>(lCnt),
+                             static_cast<float>(wCnt),
+                             static_cast<float>(exCnt),
+                             0.38f);
+        }
+        if (locBuildPrevBounds_ >= 0) {
+            ops_.glUniform4f(locBuildPrevBounds_,
+                             prevGridBounds_[0], prevGridBounds_[1],
+                             prevGridBounds_[2], hasPrevIrr_ ? 1.0f : 0.0f);
         }
         if (lCnt > 0u) {
             if (locBuildLightPos_ >= 0) ops_.glUniform4fv(locBuildLightPos_, static_cast<int32_t>(lCnt), lightPos);
@@ -975,17 +1149,51 @@ public:
         }
         ops_.glActiveTexture(kGlTexture0);
         ops_.glBindTexture(kGlTexture2D, shadowHeightTex);
+        ops_.glActiveTexture(kGlTexture0 + 6u);
+        ops_.glBindTexture(kGlTexture2D, texPrevIrr_);
         ops_.glBindImageTexture(0u, texEmissive_, 0, 0, 0, kGlWriteOnly, kGlRgba16f);
         ops_.glBindImageTexture(1u, texOccluder_, 0, 0, 0, kGlWriteOnly, kGlR8);
         ops_.glDispatchCompute(16u, 16u, 1u); // 256 / 16 = 16
         ops_.glMemoryBarrier(kGlTextureFetchBarrier | kGlShaderImageAccessBarrier);
 
-        // ---- Compute Pass 2: 4-Level Coarse-to-Fine 2D Radiance Cascades (c = 3 -> 2 -> 1 -> 0) ----
+        // ---- Compute Pass 1B (GI 2.0): 8-Pass Jump Flooding Algorithm -> Exact Euclidean SDF ----
+        ops_.glUseProgram(progJfaSeed_);
+        ops_.glActiveTexture(kGlTexture0 + 1u);
+        ops_.glBindTexture(kGlTexture2D, texOccluder_);
+        ops_.glBindImageTexture(5u, texJfaA_, 0, 0, 0, kGlWriteOnly, kGlRg16f);
+        ops_.glDispatchCompute(16u, 16u, 1u);
+        ops_.glMemoryBarrier(kGlTextureFetchBarrier | kGlShaderImageAccessBarrier);
+
+        ops_.glUseProgram(progJfaStep_);
+        uint32_t jIn = texJfaA_, jOut = texJfaB_;
+        for (int step = 128; step >= 1; step >>= 1) {
+            ops_.glActiveTexture(kGlTexture0 + 5u);
+            ops_.glBindTexture(kGlTexture2D, jIn);
+            ops_.glBindImageTexture(5u, jOut, 0, 0, 0, kGlWriteOnly, kGlRg16f);
+            if (locJfaStep_ >= 0) ops_.glUniform1i(locJfaStep_, step);
+            ops_.glDispatchCompute(16u, 16u, 1u);
+            ops_.glMemoryBarrier(kGlTextureFetchBarrier | kGlShaderImageAccessBarrier);
+            const uint32_t tmp = jIn; jIn = jOut; jOut = tmp;
+        }
+
+        ops_.glUseProgram(progJfaSdf_);
+        ops_.glActiveTexture(kGlTexture0 + 5u);
+        ops_.glBindTexture(kGlTexture2D, jIn);
+        ops_.glActiveTexture(kGlTexture0 + 1u);
+        ops_.glBindTexture(kGlTexture2D, texOccluder_);
+        ops_.glBindImageTexture(5u, texSdf_, 0, 0, 0, kGlWriteOnly, kGlR16f);
+        if (locJfaWorldSpan_ >= 0) ops_.glUniform1f(locJfaWorldSpan_, 2.0f * kL2HalfExtent);
+        ops_.glDispatchCompute(16u, 16u, 1u);
+        ops_.glMemoryBarrier(kGlTextureFetchBarrier | kGlShaderImageAccessBarrier);
+
+        // ---- Compute Pass 2 (GI 2.0): 4-Level Direction-First JFA-SDF 2D Radiance Cascades ----
         ops_.glUseProgram(progCsCascade_);
         ops_.glActiveTexture(kGlTexture0);
         ops_.glBindTexture(kGlTexture2D, texEmissive_);
         ops_.glActiveTexture(kGlTexture0 + 1u);
         ops_.glBindTexture(kGlTexture2D, texOccluder_);
+        ops_.glActiveTexture(kGlTexture0 + 5u);
+        ops_.glBindTexture(kGlTexture2D, texSdf_);
 
         struct CascadeDesc {
             float probeCount;
@@ -1000,7 +1208,6 @@ public:
             {  64.0f,  8.0f,  6.0f, 16.0f, 12.0f }, // c=2
             {  32.0f, 16.0f, 16.0f, 38.0f, 14.0f }, // c=3
         };
-        // Ping-pong: c=3 -> A, c=2 (reads A) -> B, c=1 (reads B) -> A, c=0 (reads A) -> B
         uint32_t upperTex = 0u;
         uint32_t outTex   = texCascA_;
         for (int c = 3; c >= 0; --c) {
@@ -1015,14 +1222,13 @@ public:
             if (locCascRayParams_ >= 0) {
                 ops_.glUniform4f(locCascRayParams_, cd.tStart, cd.tEnd, cd.steps, invWorldSpan);
             }
-            ops_.glDispatchCompute(32u, 32u, 1u); // 512 / 16 = 32
+            ops_.glDispatchCompute(32u, 32u, 1u);
             ops_.glMemoryBarrier(kGlTextureFetchBarrier | kGlShaderImageAccessBarrier);
             upperTex = outTex;
             outTex   = (outTex == texCascA_) ? texCascB_ : texCascA_;
         }
-        // Final Cascade 0 result is in `upperTex` (texCascB_)
 
-        // ---- Compute Pass 3: Resolve Cascade 0 -> 256x256 RGBA16F IrradianceTex ----
+        // ---- Compute Pass 3 (GI 2.0): Resolve Direction-First Cascade 0 -> IrradianceTex ----
         ops_.glUseProgram(progCsResolve_);
         ops_.glActiveTexture(kGlTexture0);
         ops_.glBindTexture(kGlTexture2D, upperTex);
@@ -1033,13 +1239,26 @@ public:
             ops_.glUniform4f(locResGridBounds_, snapCx, snapCz, invWorldSpan, kL2HalfExtent);
         }
         if (locResCounts_ >= 0) {
-            ops_.glUniform4f(locResCounts_, static_cast<float>(lCnt), static_cast<float>(wCnt), 0.0f, 0.0f);
+            ops_.glUniform4f(locResCounts_, static_cast<float>(lCnt), static_cast<float>(wCnt), static_cast<float>(exCnt), 0.0f);
         }
         if (lCnt > 0u && locResLightPos_ >= 0) {
             ops_.glUniform4fv(locResLightPos_, static_cast<int32_t>(lCnt), lightPos);
         }
         ops_.glDispatchCompute(16u, 16u, 1u);
-        ops_.glMemoryBarrier(kGlTextureFetchBarrier);
+        ops_.glMemoryBarrier(kGlTextureFetchBarrier | kGlShaderImageAccessBarrier | kGlTextureUpdateBarrier);
+
+        // Save current irradiance for next frame's world-reprojected multi-bounce
+        if (texPrevIrr_ != 0u && ops_.glCopyImageSubData) {
+            ops_.glCopyImageSubData(texIrradiance_, kGlTexture2D, 0, 0, 0, 0,
+                                    texPrevIrr_,    kGlTexture2D, 0, 0, 0, 0,
+                                    kL2GridRes, kL2GridRes, 1);
+            prevGridBounds_[0] = snapCx;
+            prevGridBounds_[1] = snapCz;
+            prevGridBounds_[2] = invWorldSpan;
+            prevGridBounds_[3] = kL2HalfExtent;
+            hasPrevIrr_ = true;
+        }
+        ++l2Dispatches_;
 
         // ---- World-Space Ground Composite onto PrimaryRT (via curPV_, strictly BEFORE standing entities) ----
         ops_.glBindFramebuffer(kGlFramebuffer, primaryFbo);
@@ -1068,7 +1287,7 @@ public:
         ops_.glVertexAttribPointer(0u, 2, kGlFloat, 0, 8, nullptr);
 
         // Draw 1: Wall-occlusion shadow suppression (GL_ZERO, GL_SRC_COLOR) when walls are present
-        if (wCnt > 0u) {
+        if (wCnt > 0u || exCnt > 0u) {
             ops_.glBlendFunc(kGlZero, kGlSrcColor);
             if (locL2GroundParams_ >= 0) {
                 ops_.glUniform4f(locL2GroundParams_, std::clamp(l2Str, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f);
@@ -1106,6 +1325,8 @@ private:
         int32_t tex0           = 0;
         int32_t tex1           = 0;
         int32_t tex2           = 0;
+        int32_t tex5           = 0;
+        int32_t tex6           = 0;
         int32_t arrayBuf       = 0;
         int32_t colorMask[4]   = { 1, 1, 1, 1 };
         int32_t depthMask      = 1;
@@ -1151,6 +1372,10 @@ private:
         ops_.glGetIntegerv(kGlTextureBinding2D, &s.tex1);
         ops_.glActiveTexture(kGlTexture0 + 2u);
         ops_.glGetIntegerv(kGlTextureBinding2D, &s.tex2);
+        ops_.glActiveTexture(kGlTexture0 + 5u);
+        ops_.glGetIntegerv(kGlTextureBinding2D, &s.tex5);
+        ops_.glActiveTexture(kGlTexture0 + 6u);
+        ops_.glGetIntegerv(kGlTextureBinding2D, &s.tex6);
         return s;
     }
 
@@ -1203,6 +1428,10 @@ private:
             ops_.glDisableVertexAttribArray(0u);
             ops_.glBindBuffer(kGlArrayBuffer, static_cast<uint32_t>(s.arrayBuf));
         }
+        ops_.glActiveTexture(kGlTexture0 + 6u);
+        ops_.glBindTexture(kGlTexture2D, static_cast<uint32_t>(s.tex6));
+        ops_.glActiveTexture(kGlTexture0 + 5u);
+        ops_.glBindTexture(kGlTexture2D, static_cast<uint32_t>(s.tex5));
         ops_.glActiveTexture(kGlTexture0 + 2u);
         ops_.glBindTexture(kGlTexture2D, static_cast<uint32_t>(s.tex2));
         ops_.glActiveTexture(kGlTexture0 + 1u);
@@ -1443,18 +1672,26 @@ private:
         if (!EnsureQuadVbo()) return false;
 
         if (progCsBuildGrid_ == 0u) {
-            progCsBuildGrid_ = LinkComputeProgram(kCsGiBuildGrid, "GI_L2_BuildGrid");
-            progCsCascade_   = LinkComputeProgram(kCsGiCascade,   "GI_L2_Cascade");
-            progCsResolve_   = LinkComputeProgram(kCsGiResolve,   "GI_L2_Resolve");
+            progCsBuildGrid_ = LinkComputeProgram(kCsGiBuildGrid, "GI_L2_BuildGrid_v2");
+            progJfaSeed_     = LinkComputeProgram(kCsGiJfaSeed,   "GI_L2_JfaSeed");
+            progJfaStep_     = LinkComputeProgram(kCsGiJfaStep,   "GI_L2_JfaStep");
+            progJfaSdf_      = LinkComputeProgram(kCsGiJfaSdf,    "GI_L2_JfaSdf");
+            progCsCascade_   = LinkComputeProgram(kCsGiCascade,   "GI_L2_Cascade_v2");
+            progCsResolve_   = LinkComputeProgram(kCsGiResolve,   "GI_L2_Resolve_v2");
             progL2Ground_    = LinkGraphicsProgram(kL2GroundVs, kL2GroundFs, "GI_L2_Ground");
-            if (!progCsBuildGrid_ || !progCsCascade_ || !progCsResolve_ || !progL2Ground_) return false;
+            if (!progCsBuildGrid_ || !progJfaSeed_ || !progJfaStep_ || !progJfaSdf_ ||
+                !progCsCascade_ || !progCsResolve_ || !progL2Ground_) return false;
 
             locBuildGridBounds_   = ops_.glGetUniformLocation(progCsBuildGrid_, "uGridBounds");
             locBuildShadowBounds_ = ops_.glGetUniformLocation(progCsBuildGrid_, "uShadowBounds");
             locBuildCounts_       = ops_.glGetUniformLocation(progCsBuildGrid_, "uCounts");
+            locBuildPrevBounds_   = ops_.glGetUniformLocation(progCsBuildGrid_, "uPrevGridBounds");
             locBuildLightPos_     = ops_.glGetUniformLocation(progCsBuildGrid_, "uLightPos");
             locBuildLightCol_     = ops_.glGetUniformLocation(progCsBuildGrid_, "uLightCol");
             locBuildWallPos_      = ops_.glGetUniformLocation(progCsBuildGrid_, "uWallPos");
+
+            locJfaStep_           = ops_.glGetUniformLocation(progJfaStep_, "uJumpStep");
+            locJfaWorldSpan_      = ops_.glGetUniformLocation(progJfaSdf_,  "uWorldSpan");
 
             locCascParams_        = ops_.glGetUniformLocation(progCsCascade_, "uCascParams");
             locCascRayParams_     = ops_.glGetUniformLocation(progCsCascade_, "uRayParams");
@@ -1474,12 +1711,26 @@ private:
         if (texEmissive_ == 0u) {
             texEmissive_   = CreateStorageTex(kL2GridRes, kL2GridRes, kGlRgba16f, kGlLinear);
             texOccluder_   = CreateStorageTex(kL2GridRes, kL2GridRes, kGlR8,      kGlLinear);
-            texCascA_      = CreateStorageTex(kL2CascadeAtlas, kL2CascadeAtlas, kGlRgba16f, kGlNearest);
-            texCascB_      = CreateStorageTex(kL2CascadeAtlas, kL2CascadeAtlas, kGlRgba16f, kGlNearest);
+            texJfaA_       = CreateStorageTex(kL2GridRes, kL2GridRes, kGlRg16f,   kGlNearest);
+            texJfaB_       = CreateStorageTex(kL2GridRes, kL2GridRes, kGlRg16f,   kGlNearest);
+            texSdf_        = CreateStorageTex(kL2GridRes, kL2GridRes, kGlR16f,    kGlLinear);
+            texCascA_      = CreateStorageTex(kL2CascadeAtlas, kL2CascadeAtlas, kGlRgba16f, kGlLinear);
+            texCascB_      = CreateStorageTex(kL2CascadeAtlas, kL2CascadeAtlas, kGlRgba16f, kGlLinear);
             texIrradiance_ = CreateStorageTex(kL2GridRes, kL2GridRes, kGlRgba16f, kGlLinear);
-            if (!texEmissive_ || !texOccluder_ || !texCascA_ || !texCascB_ || !texIrradiance_) return false;
+            texPrevIrr_    = CreateStorageTex(kL2GridRes, kL2GridRes, kGlRgba16f, kGlLinear);
+            if (!texEmissive_ || !texOccluder_ || !texJfaA_ || !texJfaB_ || !texSdf_ ||
+                !texCascA_ || !texCascB_ || !texIrradiance_ || !texPrevIrr_) return false;
+            if (ssboWalls_ == 0u) {
+                ops_.glGenBuffers(1, &ssboWalls_);
+                if (ssboWalls_ == 0u) return false;
+                float zeroWalls[16]{};
+                ops_.glBindBuffer(kGlShaderStorageBuffer, ssboWalls_);
+                ops_.glBufferData(kGlShaderStorageBuffer, static_cast<intptr_t>(sizeof(zeroWalls)), zeroWalls, kGlDynamicDraw);
+                ops_.glBindBuffer(kGlShaderStorageBuffer, 0u);
+                extraWallsUploadedGen_ = 0u;
+            }
             if (ops_.logFn) {
-                ops_.logFn("[VISUAL][GI_L2] 4-Level 2D Radiance Cascades Compute GI ready (256x256 grid, 512x512 RGBA16F cascades, +/-32m)");
+                ops_.logFn("[VISUAL][GI_L2] GI 2.0 Ready (8-Pass JFA Euclidean SDF + Direction-First 4-Tap Bilinear RC + 4096-Wall SSBO + 1-Frame Multi-Bounce)");
             }
         }
         l2Ready_ = true;
@@ -1532,9 +1783,16 @@ private:
         auto delTex = [&](uint32_t& id) { if (id) { ops_.glDeleteTextures(1, &id); id = 0u; } };
         delTex(texEmissive_);
         delTex(texOccluder_);
+        delTex(texJfaA_);
+        delTex(texJfaB_);
+        delTex(texSdf_);
         delTex(texCascA_);
         delTex(texCascB_);
         delTex(texIrradiance_);
+        delTex(texPrevIrr_);
+        if (ssboWalls_) { ops_.glDeleteBuffers(1, &ssboWalls_); ssboWalls_ = 0u; }
+        hasPrevIrr_ = false;
+        extraWallsUploadedGen_ = 0u;
     }
 
     void DestroyAllResources() noexcept {
@@ -1546,6 +1804,9 @@ private:
         delProg(progL1Up_);
         delProg(progL1Comp_);
         delProg(progCsBuildGrid_);
+        delProg(progJfaSeed_);
+        delProg(progJfaStep_);
+        delProg(progJfaSdf_);
         delProg(progCsCascade_);
         delProg(progCsResolve_);
         delProg(progL2Ground_);
@@ -1559,14 +1820,19 @@ private:
     void ZeroTargetHandles() noexcept {
         fboL1Scene_ = fboL1_256A_ = fboL1_128_ = fboL1_64_ = fboL1_128Up_ = fboL1_256Up_ = 0u;
         texL1Scene_ = texL1_256A_ = texL1_128_ = texL1_64_ = texL1_128Up_ = texL1_256Up_ = 0u;
-        texEmissive_ = texOccluder_ = texCascA_ = texCascB_ = texIrradiance_ = 0u;
+        texEmissive_ = texOccluder_ = texJfaA_ = texJfaB_ = texSdf_ = 0u;
+        texCascA_ = texCascB_ = texIrradiance_ = texPrevIrr_ = 0u;
+        ssboWalls_ = 0u;
+        hasPrevIrr_ = false;
+        extraWallsUploadedGen_ = 0u;
         l1SceneW_ = l1SceneH_ = 0;
     }
 
     void ZeroHandles() noexcept {
         ZeroTargetHandles();
         progL1Extract_ = progL1Down_ = progL1Up_ = progL1Comp_ = 0u;
-        progCsBuildGrid_ = progCsCascade_ = progCsResolve_ = progL2Ground_ = 0u;
+        progCsBuildGrid_ = progJfaSeed_ = progJfaStep_ = progJfaSdf_ = 0u;
+        progCsCascade_ = progCsResolve_ = progL2Ground_ = 0u;
         quadVbo_ = 0u;
         for (int i = 0; i < 4; ++i) { queries_[i] = 0u; queryArmed_[i] = false; queryIsL2_[i] = false; }
     }
@@ -1603,20 +1869,32 @@ private:
     uint32_t progL1Comp_      = 0u;
     int32_t  locL1CompParams_ = -1;
 
-    // L2 textures & programs
+    // L2 textures & programs (GI 2.0 JFA-SDF + SSBO + Multi-Bounce)
     uint32_t texEmissive_   = 0u;
     uint32_t texOccluder_   = 0u;
+    uint32_t texJfaA_       = 0u;
+    uint32_t texJfaB_       = 0u;
+    uint32_t texSdf_        = 0u;
     uint32_t texCascA_      = 0u;
     uint32_t texCascB_      = 0u;
     uint32_t texIrradiance_ = 0u;
+    uint32_t texPrevIrr_    = 0u;
+    uint32_t ssboWalls_     = 0u;
 
     uint32_t progCsBuildGrid_      = 0u;
     int32_t  locBuildGridBounds_   = -1;
     int32_t  locBuildShadowBounds_ = -1;
     int32_t  locBuildCounts_       = -1;
+    int32_t  locBuildPrevBounds_   = -1;
     int32_t  locBuildLightPos_     = -1;
     int32_t  locBuildLightCol_     = -1;
     int32_t  locBuildWallPos_      = -1;
+
+    uint32_t progJfaSeed_     = 0u;
+    uint32_t progJfaStep_     = 0u;
+    uint32_t progJfaSdf_      = 0u;
+    int32_t  locJfaStep_      = -1;
+    int32_t  locJfaWorldSpan_ = -1;
 
     uint32_t progCsCascade_    = 0u;
     int32_t  locCascParams_    = -1;
@@ -1631,6 +1909,14 @@ private:
     int32_t  locL2GroundPV_     = -1;
     int32_t  locL2GroundBounds_ = -1;
     int32_t  locL2GroundParams_ = -1;
+
+    float              prevGridBounds_[4]     = { 0.0f, 0.0f, 1.0f / 64.0f, kL2HalfExtent };
+    bool               hasPrevIrr_            = false;
+    std::vector<float> extraWallsCpu_;
+    uint32_t           extraWallsCount_       = 0u;
+    uint32_t           extraWallsGen_         = 0u;
+    uint32_t           extraWallsUploadedGen_ = 0u;
+    uint64_t           l2Dispatches_          = 0ULL;
 
     uint32_t queries_[4]    = { 0u, 0u, 0u, 0u };
     bool     queryArmed_[4] = { false, false, false, false };

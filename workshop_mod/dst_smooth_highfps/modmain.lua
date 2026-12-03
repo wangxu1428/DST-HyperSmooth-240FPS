@@ -18,6 +18,11 @@ local string = GLOBAL.string
 local table = GLOBAL.table
 local tonumber = GLOBAL.tonumber
 local tostring = GLOBAL.tostring
+local _select = rawget(GLOBAL, "select")
+local _os_tbl = rawget(GLOBAL, "os")
+local _os_clock = (type(_os_tbl) == "table" and type(_os_tbl.clock) == "function") and _os_tbl.clock or nil
+local _ok_ib, ImageButton = pcall(GLOBAL.require, "widgets/imagebutton")
+if not _ok_ib then ImageButton = nil end
 
 if type(Asset) == "function" then
     Assets = {
@@ -1747,9 +1752,11 @@ do
         gc.wall_pz = pz
 
         local sim = rawget(GLOBAL, "TheSim")
+        local fnGiWEx = rawget(GLOBAL, "HyperSmooth_SetGiWallsEx")
+        local has_ex = (type(fnGiWEx) == "function")
         local wx, wz, wr, wd2 = gc.w_x, gc.w_z, gc.w_r, gc.w_d2
         local cnt = 0
-        local MAX_W = 128
+        local MAX_W = has_ex and 2048 or 128
         if sim and sim.FindEntities then
             local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 32, nil, HS_CFG.GI_WALL_CANT_TAGS, HS_CFG.GI_WALL_ONEOF_TAGS)
             if ok_f and type(ents) == "table" then
@@ -1791,16 +1798,40 @@ do
         gc.wall_cnt = cnt
         local unpack_fn = rawget(GLOBAL, "unpack")
         if cnt > 0 and type(unpack_fn) == "function" then
+            local base_cnt = (cnt > 128) and 128 or cnt
             local args = gc.wall_args
-            for i = 1, cnt do
+            for i = 1, base_cnt do
                 local b = (i - 1) * 3
                 args[b + 1] = wx[i]
                 args[b + 2] = wz[i]
                 args[b + 3] = wr[i]
             end
-            pcall(fnGiW, cnt, unpack_fn(args, 1, cnt * 3))
+            pcall(fnGiW, base_cnt, unpack_fn(args, 1, base_cnt * 3))
+            if has_ex then
+                if cnt > 128 then
+                    local extra_total = cnt - 128
+                    local page_sz = 128
+                    local off = 0
+                    while off < extra_total do
+                        local n_this = extra_total - off
+                        if n_this > page_sz then n_this = page_sz end
+                        for j = 1, n_this do
+                            local src_i = 128 + off + j
+                            local b = (j - 1) * 3
+                            args[b + 1] = wx[src_i]
+                            args[b + 2] = wz[src_i]
+                            args[b + 3] = wr[src_i]
+                        end
+                        pcall(fnGiWEx, off, extra_total, unpack_fn(args, 1, n_this * 3))
+                        off = off + n_this
+                    end
+                else
+                    pcall(fnGiWEx, 0, 0)
+                end
+            end
         else
             pcall(fnGiW, 0)
+            if has_ex then pcall(fnGiWEx, 0, 0) end
         end
     end
 
@@ -3230,7 +3261,7 @@ local function HasNativePlugin()
 end
 
 -- Minimum required native bin64/dinput8.dll semantic version (decoupled from beta/hotfix suffix e.g. 2.9.7-beta1)
-local EXPECTED_DLL_VERSION = "2.9.7"
+local EXPECTED_DLL_VERSION = "3.0.0"
 
 local function ParseSemVer(str)
     if type(str) ~= "string" then return nil, nil end
@@ -3997,8 +4028,8 @@ end
 local function PrintVisualReport()
     local ui_zh = ResolveUiIsZh()
     local names = ui_zh
-        and { [0] = "原版纯净(0)", [1] = "护眼高清(1)", [2] = "柔和绘本(2)", [3] = "自定义(3)" }
-        or { [0] = "Vanilla(0)", [1] = "EyeCareHD(1)", [2] = "SoftStorybook(2)", [3] = "Custom(3)" }
+        and { [0] = "原版纯净(0)", [1] = "护眼高清(1)", [2] = "官方手绘重制(2)", [3] = "自定义(3)" }
+        or { [0] = "Vanilla(0)", [1] = "EyeCareHD(1)", [2] = "HandPaintedRemaster(2)", [3] = "Custom(3)" }
     local fl = GetActiveVisualFlags()
     local fnV = rawget(GLOBAL, "HyperSmooth_GetVisualStats")
     local fnP = rawget(GLOBAL, "HyperSmooth_GetVisualPerf")
@@ -5810,6 +5841,9 @@ function HS_SHARE.Look.FormatError(err_code, ui_zh)
     return (ui_zh and "视觉分析失败：" or "Look match failed: ") .. e
 end
 
+local toast_timer = 0
+local toast_msg = nil
+
 function HS_SHARE.Look.ApplyFittedResult(res, opts)
     local ui_zh = ResolveUiIsZh()
     if type(res) ~= "table" or type(res.params) ~= "table" then
@@ -6428,7 +6462,7 @@ function HS_HITFEEL.NowSec()
         local v = fnReal()
         if type(v) == "number" then return v end
     end
-    local fnClk = (GLOBAL.os and GLOBAL.os.clock) or os.clock
+    local fnClk = _os_clock
     return (type(fnClk) == "function") and (fnClk() or 0.0) or 0.0
 end
 
@@ -7305,7 +7339,7 @@ if HS_CFG.SMOOTH_UI_240HZ then
 
         local GEO_IDLE_SENTINEL = { false, false }
         local fnRealSec = rawget(GLOBAL, "GetTimeRealSeconds")
-        local fnClock = (GLOBAL.os and GLOBAL.os.clock) or os.clock
+        local fnClock = _os_clock
         local function GeoNow()
             if type(fnRealSec) == "function" then
                 local v = fnRealSec()
@@ -7946,7 +7980,7 @@ if HS_CFG.REDUCE_240HZ_CHURN then
             local medal_memo = {}
             local NIL_MARK = {}
             medal_holder.IsActivated = function(self_m, key, ...)
-                if self_m == medal_holder and select("#", ...) == 0 and (type(key) == "string" or type(key) == "number") then
+                if self_m == medal_holder and (_select ~= nil and _select("#", ...) == 0 or (...) == nil) and (type(key) == "string" or type(key) == "number") then
                     local cached = medal_memo[key]
                     if cached ~= nil then
                         latency_stats.craft_has_saved = latency_stats.craft_has_saved + 1
@@ -8690,11 +8724,11 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
             local vis_opts = is_zh and {
                 { text = "原版纯净", data = 0 },
                 { text = "护眼高清", data = 1 },
-                { text = "柔和绘本", data = 2 },
+                { text = "官方手绘重制", data = 2 },
             } or {
                 { text = "Vanilla", data = 0 },
                 { text = "Eye-Care HD", data = 1 },
-                { text = "Storybook", data = 2 },
+                { text = "Hand-Painted", data = 2 },
             }
             if EncodeCustomVisMask(custom_vis_flags) > 0 or self.working.hc_visual == 3 then
                 vis_opts[#vis_opts + 1] = is_zh and { text = "自定义", data = 3 } or { text = "Custom", data = 3 }
@@ -8818,8 +8852,6 @@ end)
 --    Activates 60Hz ONLY when connected to a DST HyperCore Server v1.2.0+
 --    with opt_sim_60hz enabled AND user has auto_60hz_sim = true.
 --------------------------------------------------------------------------------
-local toast_timer = 0
-local toast_msg = nil
 local active_sim_tick_hz = 30
 
 local function TryActivate60HzSim(source_label)
@@ -9793,6 +9825,43 @@ local function CanTriggerInGameHotkey()
     return true
 end
 
+
+-- =============================================================================
+-- HyperShade v3.0.0 Studio Edition Diagnostics: c_hsleap()
+-- =============================================================================
+GLOBAL.c_hsleap = function()
+    local fnLeap = rawget(GLOBAL, "HyperSmooth_GetLeapStats")
+    local fnVer  = rawget(GLOBAL, "HyperSmooth_Version") or rawget(GLOBAL, "HyperSmooth_GetVersion")
+    local core_v = (type(fnVer) == "function" and fnVer()) or "missing"
+    if type(fnLeap) ~= "function" then
+        local msg = string.format("[HyperShade v3] Native Leap stats NOT detected (core=%s). Please update bin64\\dinput8.dll!", tostring(core_v))
+        GLOBAL.print(msg)
+        return nil
+    end
+    local ok, st = pcall(fnLeap)
+    if not ok or type(st) ~= "table" then
+        GLOBAL.print("[HyperShade v3] Failed to query HyperSmooth_GetLeapStats().")
+        return nil
+    end
+    local line = string.format(
+        "[HyperShade v3.0.0] Layer=%s | Core=%s | GI2_JFA_SDF=%s (dispatches=%d, ssbo_walls=%d) | HDR_R11F_FBOs=%d | Grade1Pass=%s | AZDO_MDI=%s",
+        tostring(st.version), tostring(core_v),
+        tostring(st.gi2_jfa_ready), tonumber(st.gi2_dispatches) or 0, tonumber(st.ssbo_walls) or 0,
+        tonumber(st.hdr_fbos_promoted) or 0,
+        tostring(st.grade_single_pass),
+        tostring(st.persistent_mdi_capable)
+    )
+    GLOBAL.print(line)
+    toast_msg = string.format("v3.0.0 OK | GI2=%s HDR=%d Grade1P=%s",
+        st.gi2_jfa_ready and "ON" or "WAIT",
+        tonumber(st.hdr_fbos_promoted) or 0,
+        st.grade_single_pass and "ON" or "OFF")
+    toast_timer = 4.0
+    hud_dirty_now = true
+    return st
+end
+
+
 AddClassPostConstruct("screens/playerhud", function(self)
     -- Re-sync on entering world so any session reload matches active config immediately
     SyncToNativePlugin(false)
@@ -9827,6 +9896,36 @@ AddClassPostConstruct("screens/playerhud", function(self)
     end
     fps_hud_text = txt
 
+    -- 1B Zero-Hotkey Conflict Studio Pill: sleek clickable micro-button right below FPS HUD
+    local studio_pill = nil
+    local studio_pill_last_zh = nil
+    if ImageButton ~= nil then
+        local ui_zh_init = ResolveUiIsZh()
+        studio_pill_last_zh = ui_zh_init
+        studio_pill = self:AddChild(ImageButton("images/global_redux.xml", "blank.tex", "spinner_focus.tex"))
+        studio_pill.scale_on_focus = false
+        studio_pill.move_on_click = false
+        studio_pill:ForceImageSize(96, 22)
+        studio_pill:SetHAnchor(GLOBAL.ANCHOR_RIGHT)
+        studio_pill:SetVAnchor(GLOBAL.ANCHOR_TOP)
+        studio_pill:SetPosition(-203, -43, 0)
+        studio_pill:SetFont(GLOBAL.BODYTEXTFONT or GLOBAL.NEWFONT_OUTLINE or GLOBAL.NUMBERFONT)
+        studio_pill:SetTextSize(16)
+        studio_pill:SetText(ui_zh_init and "[画质工坊]" or "[Studio]")
+        studio_pill:SetTextColour(0.76, 0.93, 1.0, 0.88)
+        studio_pill:SetTextFocusColour(1.0, 0.95, 0.68, 1.0)
+        studio_pill:SetOnClick(function()
+            if type(HS_TogglePanel) == "function" then
+                HS_TogglePanel()
+            elseif type(GLOBAL.HS_TogglePanel) == "function" then
+                GLOBAL.HS_TogglePanel()
+            end
+        end)
+        if not current_show_fps_hud then
+            studio_pill:Hide()
+        end
+    end
+
     local accum_time = 0
     local accum_frames = 0
     local hd2d_accum = 0
@@ -9843,6 +9942,18 @@ AddClassPostConstruct("screens/playerhud", function(self)
         end
         if not (fps_hud_text and fps_hud_text.inst and fps_hud_text.inst:IsValid()) then
             return
+        end
+        if studio_pill and studio_pill.inst and studio_pill.inst:IsValid() then
+            if current_show_fps_hud then
+                local cur_zh = ResolveUiIsZh()
+                if cur_zh ~= studio_pill_last_zh then
+                    studio_pill_last_zh = cur_zh
+                    studio_pill:SetText(cur_zh and "[画质工坊]" or "[Studio]")
+                end
+                studio_pill:Show()
+            else
+                studio_pill:Hide()
+            end
         end
         if dt and dt > 0 and dt < 1.0 then
             accum_time = accum_time + dt
@@ -9954,7 +10065,7 @@ AddClassPostConstruct("screens/playerhud", function(self)
                     local okP, _, _, _, wMs, _, bMs, _, vCur = pcall(fnPerf)
                     if okP then
                         local mode_tags = ui_zh
-                            and { [0] = "原版", [1] = "护眼高清", [2] = "柔和绘本", [3] = "自定义" }
+                            and { [0] = "原版", [1] = "护眼高清", [2] = "手绘重制", [3] = "自定义" }
                             or { [0] = "Vanilla", [1] = "EyeHD", [2] = "Storybook", [3] = "Custom" }
                         local tag = mode_tags[current_visual_preset] or mode_tags[0]
                         local vram_part = (type(vCur) == "number" and vCur > 0.5)

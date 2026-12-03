@@ -10,6 +10,11 @@ name = L("HyperShade · 饥荒超帧与视觉引擎（原 HyperSmooth）", "DST 
 description = L([[
 纯客户端 240 帧骨骼/位移/影子/粒子/动态光源/镜头全场景补帧、Native OpenGL 硬件加速（完整兼容 Steam 社区界面）、世界空间独立 ShadowMask FBO 流体阴影与 360° 多光源篝火/提灯动态投影 + 沿岸实景平面水面倒影 + 真·白名单植被风动与穿行拨草、原生崩溃侦探与双屏防甩出鼠标锁、全参数实时画质光影工坊、视觉风格闭环（任意截图吸色拟合自有管线参数 → HS1 分享码）与 HS_EXT_V1 标准 Shader 扩展管线（全自动识别官方中英文语言并支持局内热切换）。
 
+【v3.0.0 Studio Edition · 全链路真线性 HDR + GI 2.0 单引擎正式版】
+1. GI 2.0 欧氏距离场全局光照：8-Pass JFA 精确欧氏 SDF 球面追踪 + 方向优先 4-Tap 硬件双线性辐射度级联 + std430 SSBO 扩容至 2,048+ 墙体遮挡 + 单帧反照率二次暖光漫反射，彻底根治单格薄石墙漏光与百墙巨型基地超出 128 墙失效。
+2. 真线性浮点 HDR + 单次调色管线（-80% ALU）：后处理 FBO 零显存增量晋升 GL_R11F_G11F_B10F 线性浮点缓冲，解锁 [0, 16.0] 高动态范围火光平滑滚降，并将末端调色每像素计算从 5 次降至 1 次（保留全精度 FP32 预设与滑杆实时响应）。
+3. 零热键冲突交互与稳定性加固：右上角 HUD 新增「[画质工坊]」直达微胶囊（亦可输入 c_hsmenu() / c_hsleap()），并修复沙箱 os.clock 越界与能力勋章 select 兼容问题。
+
 【v2.9.7-beta5 测试版热更新 · 60~165Hz 极致丝滑专项】
 1. 原版热路径零负担旁路 & PBO 异步贴图回归直传：默认原版纯净模式下直接跳过渲染期重型特效检查，并默认关闭激进 PBO 异步压缩纹理环（彻底修复部分显卡人物/树木丢失贴图变深灰方块的问题），大幅提升水中木与大基地 1% Low 稳帧表现。
 2. 智能匹配显示器刷新率（默认推荐）：新增 `Auto Match Display Hz` 选项（60/75Hz 屏自动对齐 2× 整数倍 120/150 FPS，120/144/165/240Hz 屏精确 1:1 锁定），消除非整数倍微撕裂并减少无效空转。
@@ -109,7 +114,7 @@ Pure client-side 240Hz full-scene interpolation, Native OpenGL (ES2 + Steam Over
    - 1-click "Presets" gallery panel (Vanilla Pure / Eye-Care HD / Cinematic Storybook / Crisp Daylight / Cozy Firelight / Misty Canopy — 100% original HyperShade looks, editable & 1-click Undo); Vanilla Pure strictly keeps stock 0.25x BloomSampler & Magiluminescence brightness with zero added visual effects.
 ]])
 author = "Hakimi Tech Lab"
-version = "2.9.7-beta5"
+version = "3.0.0"
 dnh_github = "wangxu1428/DST-HyperSmooth-240FPS"
 dnh_github_asset = "dinput8.dll"
 
@@ -476,7 +481,7 @@ configuration_options = {
     {
         name = "hotkey_visual",
         label = L("循环切换画质方案热键", "Cycle Visual Preset Hotkey"),
-        hover = L("点击后按任意键盘按键或鼠标中键/侧键即可自由绑定（局内一键在原版纯净 / 护眼高清 / 柔和绘本间 0ms 同屏对比，关闭即完整恢复原版，默认禁用零冲突）",
+        hover = L("点击后按任意键盘按键或鼠标中键/侧键即可自由绑定（局内一键在原版纯净 / 护眼高清 / 官方手绘重制间 0ms 同屏对比，关闭即完整恢复原版，默认禁用零冲突）",
                   "Click to bind any key or mouse button for 0ms visual preset A/B comparison (disabled by default)"),
         options = keys_placeholder,
         default = "KEY_DISABLED",

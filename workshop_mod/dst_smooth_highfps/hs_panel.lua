@@ -1323,7 +1323,7 @@ local function CreateLiveCustomizerPanel(hud)
     -- Strict 3-Phase Transactional Import: Validate -> Atomic Apply -> Persist
     -- =========================================================================
     local SW, SH = 356, 480
-    share_card = panel:AddChild(Widget("HS_ShareCodeCard"))
+    local share_card = panel:AddChild(Widget("HS_ShareCodeCard"))
     share_card:SetPosition(-(W * 0.5 + SW * 0.5 + 10), -10, 0)
     share_card:Hide()
     local share_card_visible = false
@@ -3429,6 +3429,7 @@ G.rawset(G, "c_hsmenu", function(on)
         local ui_zh = IsChineseLocale()
         G.print(ui_zh
             and ("[HyperSmooth] 实时画质光影工坊 -> " .. (vis and "已打开" or "已关闭"))
-            or ("[HyperSmooth] Live Visual Studio Panel -> " .. (vis and "OPEN" or "CLOSED")))
+            or ("[HyperShade] Live Visual Studio Panel -> " .. (vis and "OPEN" or "CLOSED")))
     end
+    return vis
 end)

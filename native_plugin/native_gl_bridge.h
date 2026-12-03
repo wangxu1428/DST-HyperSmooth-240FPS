@@ -339,6 +339,7 @@ struct OptionalGlProcs {
     void* glGetQueryObjectiv      = nullptr;
     void* glGetQueryObjectui64v   = nullptr;
     void* glUniform4f             = nullptr;
+    void* glCopyImageSubData      = nullptr;
 };
 
 struct ProbeResult {
@@ -1084,6 +1085,7 @@ inline int ResolveLiveGlesTable(WglRuntime& rt, void* outProcs[76], OptionalGlPr
     outOpt.glGetQueryObjectiv      = rt.ResolveGlProc("glGetQueryObjectiv");
     outOpt.glGetQueryObjectui64v   = rt.ResolveGlProc("glGetQueryObjectui64v");
     outOpt.glUniform4f             = rt.ResolveGlProc("glUniform4f");
+    outOpt.glCopyImageSubData      = rt.ResolveGlProc("glCopyImageSubData");
     return count;
 }
 
