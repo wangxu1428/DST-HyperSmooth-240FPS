@@ -428,19 +428,19 @@ local PRESET_TUNE = {
         bloom_str = 0.42, bloom_thresh = 0.65, bloom_knee = 0.30, bloom_chr = 0.10, bloom_prot = 0.88,
         bloom_warmth = 0.32, bloom_spread = 0.48, bloom_compress = 0.20, glow_tail = 0.22, god_rays = 0.20,
         ao_str = 1.10, env_str = 1.00, dark_str = 0.00,
-        surface_light = 0.75, shade_warm = 0.62, shade_contrast = 0.52, shade_cool = 0.72, shade_dark = 0.45,
+        surface_light = 0.75, shade_warm = 0.58, shade_contrast = 0.52, shade_cool = 0.58, shade_dark = 0.45,
         shadow_density = 0.45, shadow_length = 1.05, shadow_soft = 1.30, shadow_fade = 0.60, shadow_sway = 0.50, shadow_smooth = 0.65,
         shadow_tint_r = 0.10, shadow_tint_g = 0.14, shadow_tint_b = 0.38, shadow_night = 1, shadow_hd = 1, shadow_skip_nightmare = 1,
         shadow_point_lights = 1, shadow_point_strength = 0.85,
         shadow_weather = 0.75, shadow_moon_blue = 0.45, shadow_dusk_point = 1.00, shadow_min_height = 0.00, shadow_flash_lights = 1,
-        water_refl_str = 0.48, water_refl_ripple = 0.55,
+        water_refl_str = 0.78, water_refl_ripple = 0.55,
         wind_sway_enabled = 1, wind_sway_strength = 0.55, wind_wake_strength = 0.70,
         anim_spline = 0.80, anim_crossfade = 55.00, sprite_detail = 0.40, ground_detail = 0.35,
         hitfeel_enabled = 1, hitfeel_hitstop = 1.00, hitfeel_recoil = 1.00, hitfeel_flash = 1.00, hitfeel_campunch = 0.95, hitfeel_vfx = 1.05,
         vfx_fire_embers = 1.05, vfx_ambient_motes = 0.80, vfx_footsteps = 1.00,
         vol_lightrays = 1.00, vol_cloud_shade = 1.00, vol_canopy_shade = 0.90,
-        ocean_pbr = 0.80, ocean_sky_refl = 0.70, ocean_sun_glow = 0.75, ocean_hide_waves = 0, vol_edge_fog = 0.85, vol_ground_fog = 0.70,
-        glint_str = 0.45, glint_density = 0.92, glint_grain = 0.85, glint_soft = 0.88,
+        ocean_pbr = 0.72, ocean_sky_refl = 0.48, ocean_sun_glow = 0.18, ocean_hide_waves = 0, vol_edge_fog = 0.85, vol_ground_fog = 0.70,
+        glint_str = 0.48, glint_density = 0.92, glint_grain = 0.85, glint_soft = 0.88,
         exposure = 0.00, temp = 0.14, tint = -0.01, contrast = 0.04, lightness = 0.00, gamma = 1.00,
         sat = 1.02, vibrance = 0.14, filmic = 0.60, hl_desat = 0.25, sun_fill = 0.00, tonemap_mode = 1, original_mix = 0.00,
         vignette = 0.08, grain = 0.00,
@@ -1692,13 +1692,19 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
     end
 
     -- Multi-Light Energy-Weighted Near-Field Point-Light Solver (4Hz FindEntities cache + 240Hz live eval!)
-    -- M2: Tracks Top-3 near-field point lights with physical height H_L, source size S_L, RGB tint & smooth fade.
+    -- M2/M3: Tracks Top-3 near-field point lights with physical height H_L, source size S_L, RGB tint & smooth fade.
+    -- Also feeds M3 ANIM multi-light warm fire side-lighting/rim and rainy GROUND GGX campfire streaks even if shadow_density == 0.
     local tn_cur = GetActiveVisTune()
+    local fl_cur = GetActiveVisualFlags()
     local has_pl_ex = (type(rawget(GLOBAL, "HyperSmooth_SetPointLightsEx")) == "function")
-    local pt_scan_needed = allow_night_light
-        and (current_visual_preset ~= 0) and (not IsExternalBcasActive())
+    local sl_cur = ClampTuneValue("surface_light", tn_cur.surface_light)
+    local env_cur = fl_cur.env and ClampTuneValue("env_str", tn_cur.env_str) or 0.0
+    local pt_shading_need = has_pl_ex and ((sl_cur > 0.001) or (env_cur > 0.001 and hd2d_smooth_wetness > 0.005))
+    local pt_shadow_need = allow_night_light
         and (ClampTuneValue("shadow_density", tn_cur.shadow_density) > 0.001)
         and (has_pl_ex or tgt_day < 0.90)
+    local pt_scan_needed = (current_visual_preset ~= 0) and (not IsExternalBcasActive())
+        and (pt_shadow_need or pt_shading_need)
     local nlc = studio_nl_cache
     if type(nlc.pt_slots) ~= "table" then nlc.pt_slots = {} end
     local pt_cand = {}
@@ -2159,14 +2165,16 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
         hs_native_van_synced = false
     end
 
+    local env_str_active = fl.env and ClampTuneValue("env_str", tn.env_str) or 0.0
     if not skip_van_visual_sync then
     local fnHd2d = rawget(GLOBAL, "HyperSmooth_SetHd2d")
     if type(fnHd2d) == "function" then
         local ao_str       = fl.ao and ClampTuneValue("ao_str", tn.ao_str) or 0.0
-        local env_str      = fl.env and ClampTuneValue("env_str", tn.env_str) or 0.0
+        local env_str      = env_str_active
         local dark_str     = fl.dark_clarity and ClampTuneValue("dark_str", tn.dark_str) or 0.0
         local light_dither = (fl.full_lm or (fl.cas and ClampTuneValue("dither", tn.dither) > 0.001)) and 1.0 or 0.0
         if ao_str <= 0.001 and env_str <= 0.001 and dark_str <= 0.001 and light_dither <= 0.001 then
+            hd2d_smooth_wetness = 0.0
             pcall(fnHd2d, 0.0, 0.0, 0.0, 0.70, 0.707, 0.707, 0.0, -1.0, 1.0, 0.94, 0.82, 0.0)
         else
             local target_wet = 0.0
@@ -2175,16 +2183,26 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                 local state = world and world.state or nil
                 local is_cave = world ~= nil and world.HasTag ~= nil and world:HasTag("cave") or false
                 if not is_cave and state then
+                    local raw_wet = type(state.wetness) == "number" and state.wetness or 0.0
+                    local wet_from_moist = (raw_wet > 2.0) and math.min(1.0, (raw_wet - 2.0) / 58.0) or 0.0
                     if state.israining then
                         local rate = type(state.precipitationrate) == "number" and state.precipitationrate or 0.6
-                        target_wet = math.min(1.0, math.max(0.35, rate))
-                    elseif type(state.wetness) == "number" and state.wetness > 5 then
-                        target_wet = math.min(1.0, state.wetness / 60.0)
+                        target_wet = math.min(1.0, math.max(0.35, rate, wet_from_moist))
+                    else
+                        target_wet = wet_from_moist
                     end
                 end
             end
-            local step = (type(dt_step) == "number" and dt_step > 0) and (1.0 - math.exp(-dt_step * 0.55)) or 1.0
-            hd2d_smooth_wetness = hd2d_smooth_wetness + (target_wet - hd2d_smooth_wetness) * step
+            if env_str <= 0.001 then
+                hd2d_smooth_wetness = 0.0
+            else
+                local rate_k = (target_wet > hd2d_smooth_wetness) and 1.15 or 0.75
+                local step = (type(dt_step) == "number" and dt_step > 0) and (1.0 - math.exp(-dt_step * rate_k)) or 1.0
+                hd2d_smooth_wetness = hd2d_smooth_wetness + (target_wet - hd2d_smooth_wetness) * step
+                if target_wet <= 0.001 and hd2d_smooth_wetness < 0.004 then
+                    hd2d_smooth_wetness = 0.0
+                end
+            end
             pcall(fnHd2d, ao_str, env_str, dark_str, 0.70, 0.707, 0.707, light_dither, -1.0, 1.0, 0.94, 0.82, hd2d_smooth_wetness)
         end
     end
@@ -2301,7 +2319,10 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
             local send_pts = {}
             local max_pt_str = 0.0
             local pt_cap = has_pl_ex and 2.0 or 1.0
-            if has_fn_pl and sh_den > 0.001 and type(pts) == "table" then
+            local pt_wet_need = (env_str_active > 0.001) and (hd2d_smooth_wetness > 0.005)
+            local pt_send_needed = (sh_den > 0.001) or (sl_str > 0.001) or pt_wet_need
+            if has_fn_pl and pt_send_needed and type(pts) == "table" then
+                local shade_only_scale = (sh_den <= 0.001) and math.max(pt_user_str, 0.85) or 0.0
                 for i = 1, math.min(#pts, 3) do
                     local p = pts[i]
                     local s
@@ -2309,6 +2330,8 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                         s = (p.strength or 0.0) * math.max(pt_user_str, 0.75)
                     elseif pt_on and eff_pt_scale > 0.008 then
                         s = (p.strength or 0.0) * eff_pt_scale
+                    elseif has_pl_ex and shade_only_scale > 0.008 then
+                        s = (p.strength or 0.0) * shade_only_scale
                     else
                         s = 0.0
                     end
@@ -5172,8 +5195,8 @@ do
             en        = "Cinematic Storybook",
             tag_zh    = "主力推荐 · 全3D光影",
             tag_en    = "Signature · Full 3D",
-            desc_zh   = "官方实调主力档：暖阳 ACES、3D 立体受光、流体长影、PBR 海洋、倒影与风动。",
-            desc_en   = "Signature studio look: warm ACES, 3D relief, fluid shadows, PBR sea & wind.",
+            desc_zh   = "官方实调主力档：绘本多光源受光、真日晷4通道影、物理湿面与 1024 倒影、清透海洋。",
+            desc_en   = "Signature studio look: painterly multi-light, 4-ch shadows, physical wet turf, 1024 refl & clean sea.",
             accent    = { 0.96, 0.76, 0.36 },
             flags     = CopyFlags(2),
             tune      = BuildGalleryTune(2),
@@ -5192,13 +5215,13 @@ do
             tune      = BuildGalleryTune(2, {
                 sharp = 0.55, ink = 0.50, sprite_detail = 0.35, ground_detail = 0.30,
                 bloom_str = 0.36, bloom_thresh = 0.68, bloom_knee = 0.28, bloom_warmth = 0.12, bloom_spread = 0.45, glow_tail = 0.18, god_rays = 0.18,
-                ao_str = 0.95, surface_light = 0.58, shade_warm = 0.55, shade_contrast = 0.45, shade_cool = 0.65, shade_dark = 0.35,
+                ao_str = 0.95, env_str = 0.92, surface_light = 0.68, shade_warm = 0.52, shade_contrast = 0.45, shade_cool = 0.56, shade_dark = 0.35,
                 shadow_density = 0.36, shadow_soft = 1.35, shadow_point_lights = 1, shadow_point_strength = 0.72,
                 shadow_weather = 0.75, shadow_moon_blue = 0.50,
                 vol_lightrays = 0.90, vol_lightrays_everywhere = 1, vol_cloud_shade = 0.75, vol_canopy_shade = 0.75,
                 vol_ground_fog = 0.00, vol_edge_fog = 0.65,
-                ocean_pbr = 0.75, ocean_sky_refl = 0.75, ocean_sun_glow = 0.70, water_refl_str = 0.45,
-                wind_sway_enabled = 1, wind_sway_strength = 0.45, wind_wake_strength = 0.60, glint_str = 0.40,
+                ocean_pbr = 0.68, ocean_sky_refl = 0.50, ocean_sun_glow = 0.15, ocean_hide_waves = 0, water_refl_str = 0.72,
+                wind_sway_enabled = 1, wind_sway_strength = 0.45, wind_wake_strength = 0.60, glint_str = 0.45,
                 vfx_fire_embers = 0.80, vfx_ambient_motes = 0.75, vfx_footsteps = 0.85, hitfeel_enabled = 1,
                 exposure = 0.04, temp = -0.06, tint = 0.01, contrast = 0.02, lightness = 0.01, gamma = 1.00,
                 sat = 1.04, vibrance = 0.14, filmic = 0.35, hl_desat = 0.20, sun_fill = 0.00, tonemap_mode = 0,
@@ -5219,13 +5242,13 @@ do
             tune      = BuildGalleryTune(2, {
                 sharp = 0.60, ink = 0.55, sprite_detail = 0.40, ground_detail = 0.35, dark_str = 0.55,
                 bloom_str = 0.48, bloom_thresh = 0.62, bloom_knee = 0.30, bloom_warmth = 0.52, bloom_spread = 0.55, bloom_prot = 0.88, glow_tail = 0.35, light_wrap = 0.18, god_rays = 0.20,
-                ao_str = 1.15, surface_light = 0.82, shade_warm = 0.74, shade_contrast = 0.58, shade_cool = 0.76, shade_dark = 0.50,
+                ao_str = 1.15, env_str = 1.00, surface_light = 0.82, shade_warm = 0.64, shade_contrast = 0.58, shade_cool = 0.58, shade_dark = 0.50,
                 shadow_density = 0.52, shadow_length = 1.12, shadow_soft = 1.25, shadow_point_lights = 1, shadow_point_strength = 0.98,
                 shadow_dusk_point = 1.15, shadow_weather = 0.75, shadow_moon_blue = 0.65, shadow_flash_lights = 1,
                 vol_lightrays = 0.85, vol_lightrays_everywhere = 0, vol_cloud_shade = 0.85, vol_canopy_shade = 0.85,
                 vol_ground_fog = 0.65, vol_edge_fog = 0.80,
-                ocean_pbr = 0.75, ocean_sky_refl = 0.60, ocean_sun_glow = 0.70, water_refl_str = 0.45,
-                wind_sway_enabled = 1, wind_sway_strength = 0.50, wind_wake_strength = 0.65, glint_str = 0.35,
+                ocean_pbr = 0.65, ocean_sky_refl = 0.42, ocean_sun_glow = 0.12, ocean_hide_waves = 0, water_refl_str = 0.72,
+                wind_sway_enabled = 1, wind_sway_strength = 0.50, wind_wake_strength = 0.65, glint_str = 0.38,
                 vfx_fire_embers = 1.20, vfx_ambient_motes = 0.80, vfx_footsteps = 0.90, hitfeel_enabled = 1,
                 exposure = 0.02, temp = 0.28, tint = -0.02, contrast = 0.05, lightness = 0.00, gamma = 0.98,
                 sat = 1.02, vibrance = 0.18, filmic = 0.55, hl_desat = 0.30, sun_fill = 0.00, tonemap_mode = 1,
@@ -5246,12 +5269,12 @@ do
             tune      = BuildGalleryTune(2, {
                 sharp = 0.58, ink = 0.50, sprite_detail = 0.38, ground_detail = 0.35,
                 bloom_str = 0.44, bloom_thresh = 0.65, bloom_knee = 0.30, bloom_warmth = 0.28, bloom_spread = 0.52, glow_tail = 0.28, light_wrap = 0.14, god_rays = 0.35,
-                ao_str = 1.05, surface_light = 0.78, shade_warm = 0.60, shade_contrast = 0.50, shade_cool = 0.78, shade_dark = 0.45,
+                ao_str = 1.05, env_str = 1.08, surface_light = 0.76, shade_warm = 0.55, shade_contrast = 0.50, shade_cool = 0.62, shade_dark = 0.45,
                 shadow_density = 0.46, shadow_length = 1.10, shadow_soft = 1.38, shadow_point_lights = 1, shadow_point_strength = 0.85,
                 shadow_weather = 0.85, shadow_moon_blue = 0.60, shadow_flash_lights = 1,
                 vol_lightrays = 1.20, vol_lightrays_everywhere = 1, vol_cloud_shade = 1.15, vol_canopy_shade = 1.15,
                 vol_ground_fog = 0.95, vol_edge_fog = 1.00,
-                ocean_pbr = 1.00, ocean_sky_refl = 0.90, ocean_sun_glow = 0.90, water_refl_str = 0.62, water_refl_ripple = 0.60,
+                ocean_pbr = 0.82, ocean_sky_refl = 0.58, ocean_sun_glow = 0.22, ocean_hide_waves = 0, water_refl_str = 0.85, water_refl_ripple = 0.60,
                 wind_sway_enabled = 1, wind_sway_strength = 0.72, wind_wake_strength = 0.80, glint_str = 0.55,
                 vfx_fire_embers = 1.00, vfx_ambient_motes = 1.00, vfx_footsteps = 0.95, hitfeel_enabled = 1,
                 exposure = 0.02, temp = 0.12, tint = 0.02, contrast = 0.02, lightness = 0.01, gamma = 1.00,

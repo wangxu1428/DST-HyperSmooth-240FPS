@@ -35,14 +35,16 @@
 
 namespace hs_water_refl {
 
-inline constexpr uint32_t kReflTexUnit    = 12u;   // Unused by ocean_combined (0..3) & Shadow (14..15)
-inline constexpr uint32_t kReflRes        = 512u;  // 512x512 RGBA8 + DEPTH16 (~3 MB ping-pong)
-inline constexpr float    kReflHalfExtent = 48.0f; // 96x96 world units centered on camera
+inline constexpr uint32_t kReflTexUnit    = 12u;   // Unused by ocean_combined/ground (0..3) & Shadow (14..15)
+inline constexpr uint32_t kReflRes        = 1024u; // M3: 1024x1024 RGBA8 + DEPTH16 premultiplied (~12 MB ping-pong)
+inline constexpr float    kReflHalfExtent = 40.0f; // M3: +/-40m (80x80 world units -> 2.4x higher texel density!)
 
 struct WaterReflConfig {
     float strength      = 0.0f; // [0.0, 1.2], 0.0 in Preset 0 Vanilla Pure
     float rippleAmp     = 0.55f; // [0.0, 1.5]
     float lengthScale   = 1.00f; // [0.5, 1.6]
+    float rainWetness   = 0.0f; // [0.0, 1.0] from HS_HD2D_TINT.a (enables inland rain puddle reflections)
+    float envStr        = 0.0f; // [0.0, 1.5] from HS_HD2D_PARAMS.y
     bool  skipNightmare = true;
     bool  hasLuaCam     = false;
     float luaCamX       = 0.0f;
@@ -50,8 +52,15 @@ struct WaterReflConfig {
     float luaCamRightX  = 0.707f;
     float luaCamRightZ  = -0.707f;
 
-    bool IsEnabled() const noexcept {
+    bool IsOceanEnabled() const noexcept {
         return std::isfinite(strength) && strength > 0.001f;
+    }
+    bool IsRainPuddleEnabled() const noexcept {
+        return std::isfinite(rainWetness) && rainWetness > 0.005f &&
+               std::isfinite(envStr) && envStr > 0.001f;
+    }
+    bool IsEnabled() const noexcept {
+        return IsOceanEnabled() || IsRainPuddleEnabled();
     }
 };
 
@@ -122,14 +131,15 @@ inline constexpr const char* kReflBatchFs =
     "\telse if (s < 6.5) c = texture2D(HS_BATCH_TEX6, v_tc.xy);\n"
     "\telse              c = texture2D(HS_BATCH_TEX7, v_tc.xy);\n"
     "\tfloat a = c.a * v_cmult.a;\n"
-    "\tif (a < 0.28) {\n"
+    "\tif (a < 0.15) {\n"
     "\t\tdiscard;\n"
     "\t}\n"
     "\tvec3 premul = c.rgb * v_cmult.rgb + c.a * v_cadd.rgb;\n"
     "\tvec3 rgb = clamp(premul / max(a, 0.001), vec3(0.0), vec3(1.25));\n"
     "\tfloat h = v_cadd.w;\n"
     "\tfloat fade = smoothstep(0.02, 0.16, h) * (1.0 - smoothstep(1.40, 7.80, h));\n"
-    "\tgl_FragColor = vec4(rgb, clamp(fade * smoothstep(0.28, 0.65, a), 0.0, 1.0));\n"
+    "\tfloat outA = clamp(fade * smoothstep(0.15, 0.55, a), 0.0, 1.0);\n"
+    "\tgl_FragColor = vec4(rgb * outA, outA);\n"
     "}\n";
 
 inline constexpr const char* kReflBatchFs16 =
@@ -176,14 +186,15 @@ inline constexpr const char* kReflBatchFs16 =
     "\t\t}\n"
     "\t}\n"
     "\tfloat a = c.a * v_cmult.a;\n"
-    "\tif (a < 0.28) {\n"
+    "\tif (a < 0.15) {\n"
     "\t\tdiscard;\n"
     "\t}\n"
     "\tvec3 premul = c.rgb * v_cmult.rgb + c.a * v_cadd.rgb;\n"
     "\tvec3 rgb = clamp(premul / max(a, 0.001), vec3(0.0), vec3(1.25));\n"
     "\tfloat h = v_cadd.w;\n"
     "\tfloat fade = smoothstep(0.02, 0.16, h) * (1.0 - smoothstep(1.40, 7.80, h));\n"
-    "\tgl_FragColor = vec4(rgb, clamp(fade * smoothstep(0.28, 0.65, a), 0.0, 1.0));\n"
+    "\tfloat outA = clamp(fade * smoothstep(0.15, 0.55, a), 0.0, 1.0);\n"
+    "\tgl_FragColor = vec4(rgb * outA, outA);\n"
     "}\n";
 
 inline constexpr const char* kReflBatchGpuVs =
@@ -258,14 +269,15 @@ inline constexpr const char* kReflBatchGpuFs =
     "void main() {\n"
     "\tvec4 c = texture2D(sampler2D(v_btex), v_tc);\n"
     "\tfloat a = c.a * v_cmult.a;\n"
-    "\tif (a < 0.28) {\n"
+    "\tif (a < 0.15) {\n"
     "\t\tdiscard;\n"
     "\t}\n"
     "\tvec3 premul = c.rgb * v_cmult.rgb + c.a * v_cadd.rgb;\n"
     "\tvec3 rgb = clamp(premul / max(a, 0.001), vec3(0.0), vec3(1.25));\n"
     "\tfloat h = v_cadd.w;\n"
     "\tfloat fade = smoothstep(0.02, 0.16, h) * (1.0 - smoothstep(1.40, 7.80, h));\n"
-    "\tgl_FragColor = vec4(rgb, clamp(fade * smoothstep(0.28, 0.65, a), 0.0, 1.0));\n"
+    "\tfloat outA = clamp(fade * smoothstep(0.15, 0.55, a), 0.0, 1.0);\n"
+    "\tgl_FragColor = vec4(rgb * outA, outA);\n"
     "}\n";
 
 class WaterReflectionEngine {
@@ -280,6 +292,7 @@ public:
     bool IsReady() const noexcept { return ready_ && !failed_; }
     bool IsFailed() const noexcept { return failed_; }
     bool SawOceanThisFrame() const noexcept { return sawOceanThisFrame_; }
+    bool SawGroundThisFrame() const noexcept { return sawGroundThisFrame_; }
     bool BeganWriteThisFrame() const noexcept { return beganWriteThisFrame_; }
     bool HasPrevMap() const noexcept { return ready_ && hasPrevMap_; }
     uint32_t LastFrameReflDraws() const noexcept { return lastFrameDraws_; }
@@ -288,15 +301,36 @@ public:
     float    CamEyeX() const noexcept { return camEyeX_; }
     float    CamEyeY() const noexcept { return camEyeY_; }
     float    CamEyeZ() const noexcept { return camEyeZ_; }
+    bool     HasCamRight() const noexcept { return hasCamRight_; }
+    float    CamRightX() const noexcept { return camRightX_; }
+    float    CamRightZ() const noexcept { return camRightZ_; }
+    bool     HasCamBack() const noexcept { return hasCamBack_; }
+    float    CamBackX() const noexcept { return camBackX_; }
+    float    CamBackZ() const noexcept { return camBackZ_; }
+
+    bool ShouldCaptureThisFrame(const WaterReflConfig& cfg) const noexcept {
+        return (sawOceanThisFrame_ && cfg.IsOceanEnabled()) ||
+               ((sawGroundThisFrame_ || sawOceanThisFrame_) && cfg.IsRainPuddleEnabled());
+    }
 
     bool IsInsideWorldPass(uint32_t curFbo) const noexcept {
-        return sawOceanThisFrame_ && curFbo == worldFbo_ && worldVp_[2] > 0 && worldVp_[3] > 0;
+        return (sawOceanThisFrame_ || sawGroundThisFrame_) &&
+               curFbo == worldFbo_ && worldVp_[2] > 0 && worldVp_[3] > 0;
     }
 
     bool NeedsBeginWrite(uint32_t curFbo, const WaterReflConfig& cfg) const noexcept {
-        if (failed_ || !cfg.IsEnabled()) return false;
+        if (failed_ || !ShouldCaptureThisFrame(cfg)) return false;
         if (!IsInsideWorldPass(curFbo)) return false;
         return !beganWriteThisFrame_;
+    }
+
+    void OnGroundDraw(uint32_t curFbo, const int32_t vp[4]) noexcept {
+        worldFbo_ = curFbo;
+        worldVp_[0] = vp[0];
+        worldVp_[1] = vp[1];
+        worldVp_[2] = vp[2];
+        worldVp_[3] = vp[3];
+        sawGroundThisFrame_ = true;
     }
 
     void OnOceanDraw(uint32_t curFbo, const int32_t vp[4]) noexcept {
@@ -368,15 +402,17 @@ public:
         ResetFrameFlags();
     }
 
-    // Bind previous frame's reflection texture to GL_TEXTURE12 for ocean_combined.ksh!
+    // Bind previous frame's reflection texture to GL_TEXTURE12 for ocean_combined.ksh or rainy ground.ksh!
     // Restores host active texture unit cleanly so DST texture state is never disturbed.
     bool BindForOceanSampling(const WaterReflConfig& cfg,
                               uint32_t hostActiveUnit,
                               hs_gl_cache::ThreadState& glCache,
                               bool glCacheTrusted,
                               float outBounds[4],
-                              float outCfg[4]) noexcept {
-        if (ready_ && !failed_ && hasPrevMap_ && cfg.IsEnabled() &&
+                              float outCfg[4],
+                              bool forOcean = true) noexcept {
+        const bool active = forOcean ? cfg.IsOceanEnabled() : cfg.IsRainPuddleEnabled();
+        if (ready_ && !failed_ && hasPrevMap_ && active &&
             ops_.glActiveTexture && ops_.glBindTexture) {
             if (!boundForOceanThisFrame_ ||
                 !glCacheTrusted ||
@@ -394,7 +430,8 @@ public:
             outBounds[1] = prevCenterZ_;
             outBounds[2] = 1.0f / kReflHalfExtent;
             outBounds[3] = 1.0f;
-            outCfg[0]    = std::clamp(cfg.strength, 0.0f, 1.2f);
+            outCfg[0]    = forOcean ? std::clamp(cfg.strength, 0.0f, 1.2f)
+                                    : std::clamp(cfg.envStr, 0.0f, 1.2f);
             outCfg[1]    = std::clamp(cfg.rippleAmp, 0.0f, 1.5f);
             outCfg[2]    = 0.0f;
             outCfg[3]    = 0.0f;
@@ -415,7 +452,7 @@ public:
                                      const hs_world_shadow::ShadowPassState& saved,
                                      hs_gl_cache::ThreadState& glCache) noexcept {
         if (beganWriteThisFrame_) return ready_;
-        if (!cfg.IsEnabled() || !ops_.IsComplete() || !IsInsideWorldPass(saved.dstFbo)) {
+        if (!ShouldCaptureThisFrame(cfg) || !ops_.IsComplete() || !IsInsideWorldPass(saved.dstFbo)) {
             return false;
         }
         if (!EnsureResources(saved, glCache)) {
@@ -462,7 +499,7 @@ public:
                               hs_gl_cache::ThreadState& glCache,
                               uintptr_t indexByteOffset = 0u) noexcept {
         if (!ready_ || !beganWriteThisFrame_ || indexCount == 0u || !ops_.IsComplete()) return;
-        if (!cfg.IsEnabled() || !IsInsideWorldPass(saved.dstFbo)) return;
+        if (!ShouldCaptureThisFrame(cfg) || !IsInsideWorldPass(saved.dstFbo)) return;
 
         const SavedRasterState savedRaster = CaptureRasterState(glCache, saved.glCacheTrusted);
         const uint32_t restoreProg = ResolveHostProgram(saved, glCache);
@@ -507,7 +544,7 @@ public:
             !ops_.glBindBufferBase || !ops_.glDrawElementsBaseVertex) {
             return;
         }
-        if (!cfg.IsEnabled() || !IsInsideWorldPass(saved.dstFbo)) return;
+        if (!ShouldCaptureThisFrame(cfg) || !IsInsideWorldPass(saved.dstFbo)) return;
 
         const SavedRasterState savedRaster = CaptureRasterState(glCache, saved.glCacheTrusted);
         const uint32_t restoreProg = ResolveHostProgram(saved, glCache);
@@ -552,7 +589,7 @@ public:
                                   hs_gl_cache::ThreadState& glCache,
                                   DrawFn&& issueDraw) noexcept {
         if (!ready_ || !beganWriteThisFrame_ || locShadowPass < 0 || !ops_.IsComplete()) return;
-        if (!cfg.IsEnabled() || !IsInsideWorldPass(saved.dstFbo)) return;
+        if (!ShouldCaptureThisFrame(cfg) || !IsInsideWorldPass(saved.dstFbo)) return;
 
         const SavedRasterState savedRaster = CaptureRasterState(glCache, saved.glCacheTrusted);
 
@@ -603,6 +640,7 @@ public:
 private:
     void ResetFrameFlags() noexcept {
         sawOceanThisFrame_        = false;
+        sawGroundThisFrame_       = false;
         beganWriteThisFrame_      = false;
         wroteAnyThisFrame_        = false;
         batchUniUploadedFrame_    = false;
@@ -1006,8 +1044,8 @@ private:
         if (ops_.logFn) {
             char msg[200]{};
             std::snprintf(msg, sizeof(msg),
-                          "[VISUAL][WATER_REFL] Planar Water Reflection FBO ready (%ux%u RGBA8+DEPTH16, unit=TEXTURE%u, coastal-only)",
-                          kReflRes, kReflRes, kReflTexUnit);
+                          "[VISUAL][WATER_REFL] Planar Water Reflection FBO ready (%ux%u RGBA8+DEPTH16 premul, +/-%.0fm, unit=TEXTURE%u, coastal+rain)",
+                          kReflRes, kReflRes, static_cast<double>(kReflHalfExtent), kReflTexUnit);
             ops_.logFn(msg);
         }
         return true;
@@ -1080,6 +1118,7 @@ private:
     float    writeBounds_[4] = { 0.0f, 0.0f, 1.0f / kReflHalfExtent, 1.0f };
 
     bool     sawOceanThisFrame_      = false;
+    bool     sawGroundThisFrame_     = false;
     bool     beganWriteThisFrame_    = false;
     bool     wroteAnyThisFrame_      = false;
     bool     batchUniUploadedFrame_    = false;

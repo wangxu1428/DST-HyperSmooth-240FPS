@@ -498,6 +498,9 @@ struct Hd2dProgSlot {
     int32_t       locShadDyn;
     int32_t       locDetail;
     int32_t       locSplatPt[hs_world_shadow::kMaxPointShadowLights];
+    int32_t       locAnimPtPos[hs_world_shadow::kMaxPointShadowLights];
+    int32_t       locAnimPtCol[hs_world_shadow::kMaxPointShadowLights];
+    int32_t       locAnimCamR;
     uint32_t      lastGen;
 };
 constexpr uint32_t kMaxHd2dProgs = 4096u;
@@ -7325,7 +7328,7 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
         }
     }
 
-    // 1. OCEAN_COMB (ocean_combined.ksh): whisper-soft coastal blend + Zero-Overdraw Procedural Ocean Caustics & Sandy Shallows!
+    // 1. OCEAN_COMB (ocean_combined.ksh): M3 Energy-Conserving Fresnel Ocean + Shallow-Only Caustics + 1024 Premultiplied Reflection!
     if (src.find("OCEAN_UV0_PARAMS") != std::string::npos &&
         src.find("LIGHTMAP_TEXTURE") != std::string::npos &&
         src.find("gl_FragColor = vec4( colour.rgb, alpha );") != std::string::npos) {
@@ -7372,11 +7375,6 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                 "\treturn vec3(h.x + k1 * u.x + k2 * u.y + k3 * u.x * u.y,\n"
                 "\t            du * vec2(k1 + k3 * u.y, k2 + k3 * u.x));\n"
                 "}\n"
-                "float hs_omie(float cth, float g) {\n"
-                "\tfloat g2 = g * g;\n"
-                "\tfloat d = max(1.0 + g2 - 2.0 * g * cth, 0.004);\n"
-                "\treturn (1.0 - g2) / (12.56637 * d * sqrt(d));\n"
-                "}\n"
                 "float hs_caustic_web(vec2 p, vec2 drift) {\n"
                 "\tvec2 w = vec2(hs_onoise(p * 0.45 + drift * 0.35), hs_onoise(p * 0.45 - drift * 0.28 + vec2(7.3, 4.1)));\n"
                 "\tvec2 q = p + (w - 0.5) * 1.45;\n"
@@ -7390,84 +7388,66 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
             s.replace(posLm, strlen(kLmCall), "vec3 hs_lm_c = CalculateLightingContribution();\n\tcolour.rgb *= hs_lm_c;");
             posEnc = s.find(kEncLine);
             static constexpr const char* kOceanBody =
-                "\tif (HS_HD2D_PARAMS.y > 0.001) {\n"
-                "\t\tfloat hs_s = min(HS_HD2D_PARAMS.y, 1.25);\n"
-                "\t\tfloat hs_lmLuma = dot(hs_lm_c, vec3(0.299, 0.587, 0.114));\n"
-                "\t\tfloat hs_shallow = clamp(1.0 - noise_opacity, 0.0, 1.0);\n"
-                "\t\tvec3 hs_coastal = vec3(0.008, 0.022, 0.026) * (hs_shallow * 0.85 * hs_s * hs_lmLuma);\n"
-                "\t\tcolour.rgb += hs_coastal;\n"
-                "\t}\n"
-                "\tif (HS_HD2D_OCEAN.x > 0.001) {\n"
-                "\t\tfloat hs_gstr = clamp(HS_HD2D_OCEAN.x, 0.0, 2.0);\n"
+                "\tvec3 hs_sub = colour.rgb;\n"
+                "\tfloat hs_shMask = 1.0 - smoothstep(0.06, 0.42, noise_opacity);\n"
+                "\tif (HS_HD2D_OCEAN.x > 0.001 && hs_shMask > 0.001) {\n"
+                "\t\tfloat hs_gstr = clamp(HS_HD2D_OCEAN.x, 0.0, 1.5);\n"
                 "\t\tfloat hs_gden = clamp(HS_HD2D_OCEAN.y, 0.50, 0.998);\n"
                 "\t\tfloat hs_ggrn = clamp(HS_HD2D_OCEAN.z, 0.35, 2.50);\n"
                 "\t\tfloat hs_gsft = clamp(HS_HD2D_OCEAN.w, 0.0, 1.0);\n"
-                "\t\tfloat hs_sh = clamp(1.0 - noise_opacity, 0.0, 1.0);\n"
                 "\t\tvec2 hs_drift = OCEAN_UV0_PARAMS.xy * 18.0;\n"
                 "\t\tvec2 hs_wp = PS_POS.xz * (0.42 * hs_ggrn);\n"
-                "\t\tvec2 hs_stretch = mix(vec2(1.0, 1.0), vec2(1.35, 0.65), noise_opacity);\n"
-                "\t\tfloat hs_web = hs_caustic_web(hs_wp * hs_stretch, hs_drift);\n"
-                "\t\tfloat hs_gate = smoothstep(0.22, 0.78, hs_onoise(PS_POS.xz * 0.09 + hs_drift * 0.15));\n"
-                "\t\tfloat hs_pow = mix(3.8, 1.4, (hs_gden - 0.50) / 0.498);\n"
+                "\t\tfloat hs_web = hs_caustic_web(hs_wp, hs_drift);\n"
+                "\t\tfloat hs_gate = smoothstep(0.24, 0.78, hs_onoise(PS_POS.xz * 0.09 + hs_drift * 0.15));\n"
+                "\t\tfloat hs_pow = mix(3.6, 1.6, (hs_gden - 0.50) / 0.498);\n"
                 "\t\tfloat hs_glint = pow(hs_web, hs_pow) * (0.45 + 0.55 * hs_gate);\n"
                 "\t\tfloat hs_sand = hs_onoise(PS_POS.xz * 0.25) * 0.55 + hs_onoise(PS_POS.xz * 1.15) * 0.45;\n"
-                "\t\tvec3 hs_sand_col = mix(vec3(0.18, 0.32, 0.30), vec3(0.42, 0.48, 0.36), hs_sand);\n"
-                "\t\tvec3 hs_caustic_col = mix(vec3(0.45, 0.85, 0.88), vec3(1.00, 0.90, 0.62), hs_sh);\n"
-                "\t\tvec3 hs_blended_col = mix(hs_caustic_col, mix(hs_caustic_col, colour.rgb * 1.6 + vec3(0.12, 0.20, 0.18), 0.45), hs_gsft);\n"
-                "\t\tfloat hs_depth_fade = mix(1.0, 0.32, smoothstep(0.15, 0.92, noise_opacity));\n"
-                "\t\tvec3 hs_lm_scale = hs_lm_c * (0.55 + 0.45 * clamp(dot(hs_lm_c, vec3(0.3, 0.6, 0.1)), 0.0, 1.0));\n"
-                "\t\tcolour.rgb += hs_sand_col * (hs_sh * hs_sh * 0.16 * hs_gstr * hs_gsft) * hs_lm_c;\n"
-                "\t\tcolour.rgb += hs_blended_col * (hs_glint * 0.42 * hs_gstr * hs_depth_fade) * hs_lm_scale;\n"
+                "\t\tvec3 hs_sandCol = mix(vec3(0.22, 0.36, 0.34), vec3(0.46, 0.50, 0.38), hs_sand) * hs_lm_c;\n"
+                "\t\tvec3 hs_caustCol = mix(vec3(0.55, 0.88, 0.90), vec3(1.00, 0.92, 0.68), hs_shMask) * hs_lm_c;\n"
+                "\t\ths_sub = mix(hs_sub, hs_sandCol, clamp(hs_shMask * hs_shMask * 0.18 * hs_gstr * hs_gsft, 0.0, 0.32));\n"
+                "\t\ths_sub += hs_caustCol * (hs_glint * 0.22 * hs_gstr * hs_shMask);\n"
                 "\t}\n"
-                "\tif (HS_OCEAN_PBR.x > 0.001 || HS_OCEAN_PBR.y > 0.001 || HS_OCEAN_PBR.z > 0.001) {\n"
-                "\t\tfloat hs_pbr  = clamp(HS_OCEAN_PBR.x, 0.0, 1.5);\n"
-                "\t\tfloat hs_sky  = clamp(HS_OCEAN_PBR.y, 0.0, 1.5);\n"
-                "\t\tfloat hs_mieS = clamp(HS_OCEAN_PBR.z, 0.0, 1.5);\n"
-                "\t\tfloat hs_ot   = HS_OCEAN_EYE.w;\n"
-                "\t\tvec3  hs_eye  = vec3(HS_OCEAN_EYE.x, max(HS_OCEAN_EYE.y, 6.0), HS_OCEAN_EYE.z);\n"
-                "\t\tvec3  hs_V    = normalize(hs_eye - PS_POS);\n"
+                "\tfloat hs_F = 0.04;\n"
+                "\tvec3 hs_out = hs_sub;\n"
+                "\tif (HS_OCEAN_PBR.x > 0.001 || HS_OCEAN_PBR.y > 0.001) {\n"
+                "\t\tfloat hs_pbr = clamp(HS_OCEAN_PBR.x, 0.0, 1.5);\n"
+                "\t\tfloat hs_sky = clamp(HS_OCEAN_PBR.y, 0.0, 1.5);\n"
+                "\t\tfloat hs_ot  = HS_OCEAN_EYE.w;\n"
+                "\t\tvec3  hs_eye = vec3(HS_OCEAN_EYE.x, max(HS_OCEAN_EYE.y, 6.0), HS_OCEAN_EYE.z);\n"
+                "\t\tvec3  hs_V   = normalize(hs_eye - PS_POS);\n"
                 "\t\tfloat hs_elev = clamp(HS_HD2D_SHADE2.z, 0.22, 1.25);\n"
                 "\t\tvec2  hs_s2   = normalize(-HS_HD2D_SHAD_PROJ.xy + vec2(1e-5, 0.0));\n"
                 "\t\tvec3  hs_L    = normalize(vec3(hs_s2.x * cos(hs_elev), sin(hs_elev), hs_s2.y * cos(hs_elev)));\n"
                 "\t\tfloat hs_day  = clamp(HS_HD2D_SHADE2.w, 0.0, 1.0);\n"
                 "\t\tif (hs_pbr > 0.001) {\n"
-                "\t\t\tfloat hs_sh0 = clamp(1.0 - noise_opacity, 0.0, 1.0);\n"
-                "\t\t\tfloat hs_dp0 = smoothstep(0.18, 0.92, noise_opacity);\n"
-                "\t\t\tvec3 hs_bm = mix(vec3(0.92, 1.12, 1.04), vec3(0.84, 0.94, 1.22), hs_dp0);\n"
-                "\t\t\tcolour.rgb = mix(colour.rgb, colour.rgb * hs_bm, clamp(hs_pbr * 0.55, 0.0, 0.85));\n"
-                "\t\t\tcolour.rgb += vec3(0.014, 0.036, 0.034) * (hs_sh0 * hs_sh0 * hs_pbr) * hs_lm_c;\n"
+                "\t\t\tfloat hs_dp0 = smoothstep(0.18, 0.90, noise_opacity);\n"
+                "\t\t\tvec3 hs_absTint = mix(vec3(0.95, 1.08, 1.03), vec3(0.80, 0.90, 1.12), hs_dp0);\n"
+                "\t\t\ths_sub = mix(hs_sub, hs_sub * hs_absTint, clamp(hs_pbr * 0.48, 0.0, 0.72));\n"
                 "\t\t}\n"
-                "\t\tfloat hs_pAmp = max(hs_pbr, max(hs_sky, hs_mieS) * 0.55);\n"
+                "\t\tfloat hs_pAmp = max(hs_pbr, hs_sky * 0.55);\n"
                 "\t\tvec2  hs_sp   = PS_POS.xz * 0.22;\n"
                 "\t\tvec3  hs_w1   = hs_onoise_d(hs_sp + vec2(hs_ot * 0.115, hs_ot * 0.048));\n"
-                "\t\tvec2  hs_pp   = hs_sp - (hs_V.xz / max(hs_V.y, 0.18)) * ((hs_w1.x - 0.5) * 0.14 * hs_pAmp);\n"
+                "\t\tvec2  hs_pp   = hs_sp - (hs_V.xz / max(hs_V.y, 0.18)) * ((hs_w1.x - 0.5) * 0.12 * hs_pAmp);\n"
                 "\t\tvec3  hs_w2   = hs_onoise_d(hs_pp * 1.95 + vec2(-hs_ot * 0.085, hs_ot * 0.125) + vec2(3.1, 1.7));\n"
-                "\t\tvec3  hs_w3   = hs_onoise_d(hs_pp * 4.35 + vec2(hs_ot * 0.22, -hs_ot * 0.17) + vec2(7.4, 5.2));\n"
                 "\t\tvec2  hs_gLo  = hs_w1.yz * 0.55 + hs_w2.yz * 0.45;\n"
-                "\t\tvec2  hs_gHi  = hs_gLo * 0.65 + hs_w3.yz * 0.55;\n"
-                "\t\tvec3  hs_N    = normalize(vec3(-hs_gLo.x * 0.16 * hs_pAmp, 1.0, -hs_gLo.y * 0.16 * hs_pAmp));\n"
-                "\t\tvec3  hs_Nd   = normalize(vec3(-hs_gLo.x * 0.72 * hs_pAmp, 1.0, -hs_gLo.y * 0.72 * hs_pAmp));\n"
-                "\t\tfloat hs_NdV  = clamp(dot(hs_V, hs_Nd), 0.0, 1.0);\n"
-                "\t\tfloat hs_F    = 0.02 + 0.98 * pow(1.0 - hs_NdV, 5.0);\n"
+                "\t\tvec3  hs_N    = normalize(vec3(-hs_gLo.x * 0.22 * hs_pAmp, 1.0, -hs_gLo.y * 0.22 * hs_pAmp));\n"
+                "\t\tfloat hs_NdV  = clamp(dot(hs_V, hs_N), 0.0, 1.0);\n"
+                "\t\ths_F = 0.02 + 0.98 * pow(1.0 - hs_NdV, 5.0);\n"
                 "\t\tif (hs_pbr > 0.001) {\n"
-                "\t\t\tfloat hs_NdL = clamp(dot(hs_Nd, hs_L), 0.0, 1.0);\n"
-                "\t\t\tfloat hs_wDiff = mix(-0.12, 0.34, hs_NdL) * (1.0 - hs_F) * hs_pbr;\n"
-                "\t\t\tcolour.rgb = max(colour.rgb + vec3(0.20, 0.34, 0.40) * (hs_wDiff * (0.28 + 0.72 * hs_day)) * hs_lm_c, vec3(0.0));\n"
+                "\t\t\tfloat hs_NdL = clamp(dot(hs_N, hs_L), 0.0, 1.0);\n"
+                "\t\t\tfloat hs_wMod = mix(0.92, 1.08, hs_NdL) * (1.0 - 0.15 * hs_F);\n"
+                "\t\t\ths_sub *= mix(1.0, hs_wMod, clamp(hs_pbr * (0.35 + 0.65 * hs_day), 0.0, 0.85));\n"
                 "\t\t}\n"
-                "\t\tif (hs_sky > 0.001 || hs_mieS > 0.001) {\n"
+                "\t\ths_out = hs_sub;\n"
+                "\t\tif (hs_sky > 0.001) {\n"
                 "\t\t\tvec3  hs_R = reflect(-hs_V, hs_N);\n"
                 "\t\t\tvec2  hs_skyUv = hs_R.xz / max(hs_R.y, 0.25);\n"
                 "\t\t\tvec2  hs_cOff = vec2(hs_ot * 0.020, hs_ot * 0.007);\n"
                 "\t\t\tfloat hs_cNoise = hs_onoise(hs_skyUv * 1.40 + hs_cOff) * 0.65 + hs_onoise(hs_skyUv * 2.95 + hs_cOff * 1.6 + vec2(4.2, 2.8)) * 0.35;\n"
-                "\t\t\tfloat hs_skyC = smoothstep(0.26, 0.78, hs_cNoise);\n"
-                "\t\t\tvec3  hs_Ng  = normalize(vec3(-hs_gHi.x * 0.32 * hs_pAmp, 1.0, -hs_gHi.y * 0.32 * hs_pAmp));\n"
-                "\t\t\tvec3  hs_Rg  = reflect(-hs_V, hs_Ng);\n"
-                "\t\t\tfloat hs_mie = hs_omie(max(dot(hs_Rg, hs_L), 0.0), 0.90) * (0.14 * hs_mieS * hs_day);\n"
-                "\t\t\tfloat hs_fBoost = 0.55 + 1.45 * hs_F;\n"
-                "\t\t\tvec3  hs_cloudCol = mix(vec3(0.26, 0.34, 0.44), vec3(0.92, 0.95, 0.98), hs_skyC);\n"
-                "\t\t\tcolour.rgb += hs_cloudCol * (hs_sky * 0.20 * (0.25 + 0.75 * hs_skyC) * hs_fBoost) * hs_lm_c;\n"
-                "\t\t\tvec3  hs_sunCol = mix(vec3(0.74, 0.86, 1.00), vec3(1.00, 0.92, 0.74), clamp(hs_elev * 1.2, 0.0, 1.0));\n"
-                "\t\t\tcolour.rgb += hs_sunCol * (min(hs_mie, 2.2) * 0.38 * hs_fBoost) * hs_lm_c;\n"
+                "\t\t\tfloat hs_skyC = smoothstep(0.28, 0.78, hs_cNoise);\n"
+                "\t\t\tvec3  hs_skyCol = mix(vec3(0.28, 0.38, 0.50), vec3(0.84, 0.90, 0.96), hs_skyC) * hs_lm_c;\n"
+                "\t\t\tfloat hs_fSky = clamp((0.08 + 0.42 * hs_F + 0.14 * (1.0 - hs_NdV)) * hs_sky, 0.0, 0.38);\n"
+                "\t\t\ths_out = (1.0 - hs_fSky) * hs_sub + hs_fSky * hs_skyCol;\n"
                 "\t\t}\n"
                 "\t}\n"
                 "\tif (HS_REFL_CFG.x > 0.001 && HS_REFL_BOUNDS.w > 0.5) {\n"
@@ -7475,14 +7455,15 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                 "\t\tvec2 hs_redge = abs(hs_ruv0 * 2.0 - 1.0);\n"
                 "\t\tfloat hs_rin = 1.0 - smoothstep(0.88, 1.0, max(hs_redge.x, hs_redge.y));\n"
                 "\t\tif (hs_rin > 0.001) {\n"
-                "\t\t\tvec2 hs_rwave = vec2((noise0 - noise1), (noise1 - noise2)) * (0.011 * clamp(HS_REFL_CFG.y, 0.0, 1.5));\n"
+                "\t\t\tvec2 hs_rwave = vec2((noise0 - noise1), (noise1 - noise2)) * (0.010 * clamp(HS_REFL_CFG.y, 0.0, 1.5));\n"
                 "\t\t\tvec4 hs_rc = texture2D(HS_REFL_TEX, clamp(hs_ruv0 + hs_rwave, vec2(0.002), vec2(0.998)));\n"
-                "\t\t\tfloat hs_rmask = hs_rc.a * hs_rin * smoothstep(0.04, 0.36, base_colour.a + noise_opacity);\n"
-                "\t\t\tfloat hs_rstr = clamp(HS_REFL_CFG.x, 0.0, 1.2) * 0.58 * hs_rmask;\n"
-                "\t\t\tvec3 hs_rcol = hs_rc.rgb * hs_lm_c * vec3(0.84, 0.94, 1.04);\n"
-                "\t\t\tcolour.rgb = mix(colour.rgb, hs_rcol, clamp(hs_rstr, 0.0, 0.72));\n"
+                "\t\t\tfloat hs_rmask = hs_rin * smoothstep(0.04, 0.36, base_colour.a + noise_opacity) * clamp(HS_REFL_CFG.x, 0.0, 1.2);\n"
+                "\t\t\tfloat hs_entK = clamp(hs_rmask * (0.50 + 0.38 * hs_F), 0.0, 0.68);\n"
+                "\t\t\tfloat hs_entA = clamp(hs_rc.a * hs_entK, 0.0, 0.68);\n"
+                "\t\t\ths_out = (1.0 - hs_entA) * hs_out + (hs_rc.rgb * hs_lm_c * vec3(0.88, 0.95, 1.04)) * hs_entK;\n"
                 "\t\t}\n"
-                "\t}\n\t";
+                "\t}\n"
+                "\tcolour.rgb = hs_out;\n\t";
             s.insert(posEnc, kOceanBody);
             outSrc = std::move(s);
             outTag = "OCEAN_COMB";
@@ -7491,10 +7472,9 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
     }
 
     // 2. GROUND (ground.ksh, ground_underground.ksh):
-    //    a) Subtle matte rain-dampening ONLY while raining (HS_HD2D_PARAMS.y & HS_HD2D_TINT.a)
-    //    b) v2.9.5-A Bandwidth-limited 2-octave procedural parchment/turf micro-grain (HS_DETAIL_PARAMS.x):
-    //       eliminates 512x512 Ground_noise magnification blur on 1440p/4K with fwidth() anti-shimmer fade
-    //       and zero brightness/tint drift in caves or bright snow!
+    //    M3 Physical Rainy 4-Turf Wet BRDF + Real 1024 Premultiplied Puddle Reflections + Rain Ripples + GGX Campfire Streaks
+    //    a) Dry fast-skip: when HS_HD2D_TINT.a <= 0.005, entire wet BRDF branch is skipped (0.00ms dry cost!)
+    //    b) Seamless 2D Simplex noise (no 128m mod seam, no 13.5/m sandpaper; subtle <=5% low-freq paper texture only)
     if (src.find("NOISE_REPEAT_SIZE") != std::string::npos &&
         src.find("BASE_TEXTURE") != std::string::npos &&
         src.find("NOISE_TEXTURE") != std::string::npos &&
@@ -7508,47 +7488,141 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
             "uniform vec4 HS_HD2D_SUN;\n"
             "uniform vec4 HS_HD2D_TINT;\n"
             "uniform vec4 HS_DETAIL_PARAMS;\n"
-            "float hs_ghash(vec2 p) {\n"
-            "\tvec3 p3 = fract(vec3(p.xyx) * 0.1031);\n"
-            "\tp3 += dot(p3, p3.yzx + 33.33);\n"
-            "\treturn fract((p3.x + p3.y) * p3.z);\n"
+            "uniform vec4 HS_OCEAN_EYE;\n"
+            "uniform sampler2D HS_REFL_TEX;\n"
+            "uniform vec4 HS_REFL_BOUNDS;\n"
+            "uniform vec4 HS_REFL_CFG;\n"
+            "uniform vec4 HS_ANIM_PT_POS0;\n"
+            "uniform vec4 HS_ANIM_PT_POS1;\n"
+            "uniform vec4 HS_ANIM_PT_POS2;\n"
+            "uniform vec4 HS_ANIM_PT_COL0;\n"
+            "uniform vec4 HS_ANIM_PT_COL1;\n"
+            "uniform vec4 HS_ANIM_PT_COL2;\n"
+            "vec2 hs_sgrad(vec2 i) {\n"
+            "\tfloat h = fract(sin(dot(i, vec2(127.1, 311.7))) * 43758.5453);\n"
+            "\tfloat a = h * 6.2831853;\n"
+            "\treturn vec2(cos(a), sin(a));\n"
             "}\n"
-            "float hs_gnoise(vec2 p) {\n"
-            "\tvec2 i = floor(p);\n"
-            "\tvec2 f = fract(p);\n"
-            "\tvec2 u = f * f * (3.0 - 2.0 * f);\n"
-            "\treturn mix(mix(hs_ghash(i), hs_ghash(i + vec2(1.0, 0.0)), u.x),\n"
-            "\t           mix(hs_ghash(i + vec2(0.0, 1.0)), hs_ghash(i + vec2(1.0, 1.0)), u.x), u.y);\n"
+            "float hs_snoise(vec2 v) {\n"
+            "\tconst float K1 = 0.366025404;\n"
+            "\tconst float K2 = 0.211324865;\n"
+            "\tvec2 i = floor(v + (v.x + v.y) * K1);\n"
+            "\tvec2 a = v - i + (i.x + i.y) * K2;\n"
+            "\tfloat m = step(a.y, a.x);\n"
+            "\tvec2 o = vec2(m, 1.0 - m);\n"
+            "\tvec2 b = a - o + K2;\n"
+            "\tvec2 c = a - 1.0 + 2.0 * K2;\n"
+            "\tvec3 h = max(0.5 - vec3(dot(a, a), dot(b, b), dot(c, c)), 0.0);\n"
+            "\tvec3 h4 = h * h * h * h;\n"
+            "\tvec3 n = h4 * vec3(dot(a, hs_sgrad(i)), dot(b, hs_sgrad(i + o)), dot(c, hs_sgrad(i + 1.0)));\n"
+            "\treturn dot(n, vec3(70.0));\n"
+            "}\n"
+            "vec2 hs_ripple_layer(vec2 p, float t) {\n"
+            "\tvec2 ci = floor(p);\n"
+            "\tvec2 cf = fract(p) - 0.5;\n"
+            "\tfloat h1 = fract(sin(dot(ci, vec2(41.7, 289.3))) * 43758.5453);\n"
+            "\tfloat h2 = fract(sin(dot(ci, vec2(113.1, 79.7))) * 28461.7131);\n"
+            "\tvec2 ctr = vec2(h1 - 0.5, h2 - 0.5) * 0.42;\n"
+            "\tfloat ph = fract(t * 0.85 + h1);\n"
+            "\tvec2 d = cf - ctr;\n"
+            "\tfloat r = length(d);\n"
+            "\tfloat ring = r - ph * 0.46;\n"
+            "\tfloat env = exp(-ring * ring * 95.0) * (1.0 - ph) * smoothstep(0.0, 0.08, ph);\n"
+            "\tfloat wv = cos(ring * 34.0) * env;\n"
+            "\treturn (d / max(r, 0.015)) * wv;\n"
+            "}\n"
+            "vec3 hs_eval_ggx_fire(vec4 pp, vec4 pc, vec3 wpos, vec3 N, vec3 V, float rough, float wet) {\n"
+            "\tif (pc.w <= 0.005) return vec3(0.0);\n"
+            "\tvec3 ld = pp.xyz - wpos;\n"
+            "\tfloat dist = length(ld);\n"
+            "\tfloat rad = max(pp.w, 1.0);\n"
+            "\tfloat att = pc.w * (1.0 - smoothstep(rad * 0.15, rad, dist)) / (1.0 + 0.10 * dist * dist);\n"
+            "\tif (att <= 0.002) return vec3(0.0);\n"
+            "\tvec3 L = ld / max(dist, 0.001);\n"
+            "\tvec3 H = normalize(L + V);\n"
+            "\tfloat NdH = max(dot(N, H), 0.0);\n"
+            "\tfloat NdL = max(dot(N, L), 0.0);\n"
+            "\tfloat a2 = max(rough * rough, 0.004);\n"
+            "\tfloat a4 = a2 * a2;\n"
+            "\tfloat denom = NdH * NdH * (a4 - 1.0) + 1.0;\n"
+            "\tfloat D = a4 / max(3.14159 * denom * denom, 0.0005);\n"
+            "\treturn pc.rgb * (min(D * NdL * 0.22, 1.65) * att * wet);\n"
             "}\n";
         s.insert(uOff, kGroundDecls);
         size_t posL = s.find(kLmLine);
         if (posL != std::string::npos) {
             static constexpr const char* kGroundBody =
-                "base_colour.rgb *= CalculateLightingContribution();\n"
+                "vec3 hs_albedo = base_colour.rgb;\n"
+                "\tvec3 hs_lm = CalculateLightingContribution();\n"
+                "\tbase_colour.rgb = hs_albedo * hs_lm;\n"
                 "\tif (HS_HD2D_PARAMS.y > 0.001 && HS_HD2D_TINT.a > 0.005) {\n"
-                "\t\tfloat hs_wet = clamp(HS_HD2D_TINT.a * min(HS_HD2D_PARAMS.y, 1.2), 0.0, 1.0);\n"
+                "\t\tfloat hs_w = clamp(HS_HD2D_TINT.a * min(HS_HD2D_PARAMS.y, 1.2), 0.0, 1.0);\n"
                 "\t\tfloat hs_edge = smoothstep(0.15, 0.85, base_colour.a);\n"
-                "\t\tbase_colour.rgb *= mix(1.0, 1.0 - 0.09 * hs_wet, hs_edge);\n"
+                "\t\tfloat hs_cmax = max(hs_albedo.r, max(hs_albedo.g, hs_albedo.b));\n"
+                "\t\tfloat hs_cmin = min(hs_albedo.r, min(hs_albedo.g, hs_albedo.b));\n"
+                "\t\tfloat hs_L = dot(hs_albedo, vec3(0.299, 0.587, 0.114));\n"
+                "\t\tfloat hs_S = (hs_cmax - hs_cmin) / max(hs_cmax, 0.001);\n"
+                "\t\tfloat hs_wSnow  = smoothstep(0.68, 0.76, hs_L) * (1.0 - smoothstep(0.14, 0.24, hs_S));\n"
+                "\t\tfloat hs_wStone = (1.0 - smoothstep(0.18, 0.25, hs_S)) * smoothstep(0.18, 0.26, hs_L) * (1.0 - hs_wSnow);\n"
+                "\t\tfloat hs_wWood  = smoothstep(0.015, 0.06, hs_albedo.r - hs_albedo.g) * smoothstep(0.015, 0.06, hs_albedo.g - hs_albedo.b) * smoothstep(0.14, 0.20, hs_S) * (1.0 - smoothstep(0.46, 0.56, hs_S)) * (1.0 - hs_wSnow) * (1.0 - hs_wStone);\n"
+                "\t\tfloat hs_wOrg   = max(1.0 - hs_wSnow - hs_wStone - hs_wWood, 0.0);\n"
+                "\t\tfloat hs_pN = hs_snoise(PS_POS.xz * 0.22) * 0.65 + hs_snoise(PS_POS.xz * 0.58 + vec2(17.3, 9.1)) * 0.35;\n"
+                "\t\tfloat hs_pStone = smoothstep(0.08, 0.42, hs_pN);\n"
+                "\t\tfloat hs_pWood  = smoothstep(0.42, 0.68, hs_pN);\n"
+                "\t\tfloat hs_pOrg   = smoothstep(0.30, 0.52, hs_pN);\n"
+                "\t\tfloat hs_puddle = (hs_wStone * hs_pStone + hs_wWood * hs_pWood + hs_wOrg * hs_pOrg) * hs_edge;\n"
+                "\t\tfloat hs_kdark  = hs_wSnow * 0.04 + hs_wStone * 0.18 + hs_wWood * 0.24 + hs_wOrg * 0.22;\n"
+                "\t\tfloat hs_poros  = hs_wSnow * 0.15 + hs_wStone * 0.85 + hs_wWood * 1.00 + hs_wOrg * 0.90;\n"
+                "\t\tfloat hs_rStone = mix(0.22, 0.04, hs_pStone);\n"
+                "\t\tfloat hs_rWood  = mix(0.34, 0.12, hs_pWood);\n"
+                "\t\tfloat hs_rOrg   = mix(0.85, 0.04, hs_pOrg);\n"
+                "\t\tfloat hs_r      = hs_wSnow * 0.25 + hs_wStone * hs_rStone + hs_wWood * hs_rWood + hs_wOrg * hs_rOrg;\n"
+                "\t\tvec3 hs_awet = pow(max(hs_albedo, vec3(0.0001)), vec3(1.0 + 0.28 * hs_poros * hs_w)) * (1.0 - hs_kdark * hs_w);\n"
+                "\t\tvec3 hs_eye  = vec3(HS_OCEAN_EYE.x, max(HS_OCEAN_EYE.y, 6.0), HS_OCEAN_EYE.z);\n"
+                "\t\tvec3 hs_V    = normalize(hs_eye - PS_POS);\n"
+                "\t\tvec2 hs_ripG = vec2(0.0);\n"
+                "\t\tif (hs_puddle > 0.02) {\n"
+                "\t\t\tfloat hs_rt = HS_OCEAN_EYE.w;\n"
+                "\t\t\ths_ripG = (hs_ripple_layer(PS_POS.xz * 0.85, hs_rt) + hs_ripple_layer(PS_POS.xz * 1.35 + vec2(5.7, 3.1), hs_rt * 1.15 + 0.37)) * (0.22 * hs_puddle * hs_w);\n"
+                "\t\t}\n"
+                "\t\tvec3 hs_N = normalize(vec3(hs_ripG.x, 1.0, hs_ripG.y));\n"
+                "\t\tfloat hs_NdV = clamp(dot(hs_N, hs_V), 0.0, 1.0);\n"
+                "\t\tfloat hs_sm2 = (1.0 - hs_r) * (1.0 - hs_r);\n"
+                "\t\tfloat hs_Feff = clamp((0.02 + 0.98 * pow(1.0 - hs_NdV, 5.0) + 0.44 * hs_puddle) * hs_sm2 * hs_w, 0.0, 0.62);\n"
+                "\t\tvec3 hs_crefl = mix(vec3(0.20, 0.26, 0.36), vec3(0.32, 0.40, 0.50), hs_wSnow) * hs_lm;\n"
+                "\t\tif (HS_REFL_BOUNDS.w > 0.5 && hs_Feff > 0.005) {\n"
+                "\t\t\tvec2 hs_ruv = (PS_POS.xz - HS_REFL_BOUNDS.xy) * (HS_REFL_BOUNDS.z * 0.5) + 0.5;\n"
+                "\t\t\tvec2 hs_re = abs(hs_ruv * 2.0 - 1.0);\n"
+                "\t\t\tfloat hs_rin = 1.0 - smoothstep(0.88, 1.0, max(hs_re.x, hs_re.y));\n"
+                "\t\t\tif (hs_rin > 0.001) {\n"
+                "\t\t\t\tvec2 hs_ruvD = clamp(hs_ruv + hs_ripG * 0.024, vec2(0.002), vec2(0.998));\n"
+                "\t\t\t\tvec4 hs_rc = texture2D(HS_REFL_TEX, hs_ruvD);\n"
+                "\t\t\t\tfloat hs_ra = clamp(hs_rc.a * hs_rin, 0.0, 1.0);\n"
+                "\t\t\t\ths_crefl = hs_crefl * (1.0 - hs_ra) + (hs_rc.rgb * hs_lm) * hs_rin;\n"
+                "\t\t\t}\n"
+                "\t\t}\n"
+                "\t\tvec3 hs_fireSpec = vec3(0.0);\n"
+                "\t\tif (HS_ANIM_PT_COL0.w > 0.005 || HS_ANIM_PT_COL1.w > 0.005 || HS_ANIM_PT_COL2.w > 0.005) {\n"
+                "\t\t\ths_fireSpec += hs_eval_ggx_fire(HS_ANIM_PT_POS0, HS_ANIM_PT_COL0, PS_POS, hs_N, hs_V, hs_r, hs_w);\n"
+                "\t\t\ths_fireSpec += hs_eval_ggx_fire(HS_ANIM_PT_POS1, HS_ANIM_PT_COL1, PS_POS, hs_N, hs_V, hs_r, hs_w);\n"
+                "\t\t\ths_fireSpec += hs_eval_ggx_fire(HS_ANIM_PT_POS2, HS_ANIM_PT_COL2, PS_POS, hs_N, hs_V, hs_r, hs_w);\n"
+                "\t\t}\n"
+                "\t\tvec3 hs_cwet = (1.0 - hs_Feff) * (hs_awet * hs_lm) + hs_Feff * hs_crefl + hs_fireSpec;\n"
+                "\t\tbase_colour.rgb = mix(base_colour.rgb, min(hs_cwet, vec3(1.25)), hs_edge);\n"
                 "\t}\n"
                 "\tif (HS_DETAIL_PARAMS.x > 0.001) {\n"
-                "\t\tfloat hs_gd = clamp(HS_DETAIL_PARAMS.x, 0.0, 1.5);\n"
+                "\t\tfloat hs_gd = clamp(HS_DETAIL_PARAMS.x, 0.0, 1.0);\n"
                 "#ifdef GL_OES_standard_derivatives\n"
                 "\t\tfloat hs_wpix = length(fwidth(PS_POS.xz));\n"
                 "#else\n"
                 "\t\tfloat hs_wpix = 0.045;\n"
                 "#endif\n"
                 "\t\tfloat hs_w1 = 1.0 - smoothstep(0.055, 0.155, hs_wpix);\n"
-                "\t\tfloat hs_w2 = 1.0 - smoothstep(0.020, 0.058, hs_wpix);\n"
                 "\t\tif (hs_w1 > 0.005) {\n"
-                "\t\t\tvec2 hs_wp = mod(PS_POS.xz, 128.0);\n"
-                "\t\t\tvec2 hs_rp1 = vec2(hs_wp.x * 0.883 - hs_wp.y * 0.469, hs_wp.x * 0.469 + hs_wp.y * 0.883);\n"
-                "\t\t\tvec2 hs_rp2 = vec2(hs_wp.x * 0.469 + hs_wp.y * 0.883, -hs_wp.x * 0.883 + hs_wp.y * 0.469);\n"
-                "\t\t\tfloat hs_gn1 = hs_gnoise(hs_rp1 * vec2(3.4, 4.25)) - 0.5;\n"
-                "\t\t\tfloat hs_gn2 = (hs_w2 > 0.005) ? (hs_gnoise(hs_rp2 * vec2(10.8, 13.5)) - 0.5) : 0.0;\n"
-                "\t\t\tfloat hs_gtex = hs_gn1 * (0.62 * hs_w1) + hs_gn2 * (0.38 * hs_w2);\n"
+                "\t\t\tfloat hs_gtex = hs_snoise(PS_POS.xz * 2.2) * (0.045 * hs_w1);\n"
                 "\t\t\tfloat hs_gl = dot(base_colour.rgb, vec3(0.299, 0.587, 0.114));\n"
-                "\t\t\tfloat hs_gm = smoothstep(0.018, 0.14, hs_gl) * (1.0 - 0.32 * smoothstep(0.72, 0.98, hs_gl));\n"
-                "\t\t\tbase_colour.rgb = clamp(base_colour.rgb * (1.0 + hs_gtex * (0.16 * hs_gd * hs_gm)), vec3(0.0), vec3(1.0));\n"
+                "\t\t\tfloat hs_gm = smoothstep(0.018, 0.14, hs_gl) * (1.0 - 0.35 * smoothstep(0.72, 0.98, hs_gl));\n"
+                "\t\t\tbase_colour.rgb = clamp(base_colour.rgb * (1.0 + hs_gtex * hs_gd * hs_gm), vec3(0.0), vec3(1.0));\n"
                 "\t\t}\n"
                 "\t}";
             s.replace(posL, strlen(kLmLine), kGroundBody);
@@ -7561,8 +7635,12 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
     // 3. ANIM (anim, anim_skinned; strictly excludes BLOOM, UI_CC, FADE_OUT, HOLO, and HAUNT shaders!):
     //    Keeping anim_fade, anim_haunted, anim_fade_haunted, and anim_holo 100% vanilla pass-through
     //    ensures zero HD-2D alpha mutation or HS_SHADOW_PASS mutation on hologram/erosion/haunted entities.
-    //    a) Ground Contact AO + post-lighting highlight shoulder compression (HS_HD2D_PARAMS.x)
-    //    b) 3D Rounded-Relief Directional Surface Lighting (HS_HD2D_SHADE & HS_HD2D_SHADE2)
+    //    M3: Multi-Light Painterly Sprite Shading:
+    //      a) Premultiplied 1024 water/puddle reflection write (HS_SHADOW_PASS > 1.75)
+    //      b) Soft Ground Contact AO (0..0.42m, max -16%, ink-protected)
+    //      c) Width-adaptive soft ellipsoid normal + Valve Half-Lambert daylight wrap diffuse
+    //      d) Real-time Top-3 Point-Light warm fire side-lighting & warm silhouette rim
+    //      e) M2 ShadowVis.r-only entity shadow receive + post-lighting highlight shoulder compression
     static constexpr const char* kAnimAnchor =
         "gl_FragColor.rgb *= max( light.rgb, vec3( LIGHT_OVERRIDE, LIGHT_OVERRIDE, LIGHT_OVERRIDE ) );";
     if (!hs_sprite_batch::HasDefineLine(src, "FADE_OUT") &&
@@ -7594,10 +7672,31 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
             "uniform sampler2D HS_SHADOW_HEIGHT;\n"
             "uniform vec4 HS_RECV_BOUNDS;\n"
             "uniform vec4 HS_RECV_TINT;\n"
+            "uniform vec4 HS_ANIM_PT_POS0;\n"
+            "uniform vec4 HS_ANIM_PT_POS1;\n"
+            "uniform vec4 HS_ANIM_PT_POS2;\n"
+            "uniform vec4 HS_ANIM_PT_COL0;\n"
+            "uniform vec4 HS_ANIM_PT_COL1;\n"
+            "uniform vec4 HS_ANIM_PT_COL2;\n"
+            "uniform vec4 HS_ANIM_CAM_R;\n"
             "#ifdef SKINNED\n"
             "uniform mat4 fastanim_xform;\n"
             "#endif\n"
-            "varying vec2 HS_LOCAL_METRES;\n";
+            "varying vec2 HS_LOCAL_METRES;\n"
+            "vec3 hs_eval_pt_fire(vec4 pp, vec4 pc, vec3 wpos, vec3 N, vec2 cr, vec2 cb) {\n"
+            "\tif (pc.w <= 0.005) return vec3(0.0);\n"
+            "\tvec3 d = pp.xyz - wpos;\n"
+            "\tfloat dist = length(d);\n"
+            "\tfloat rad = max(pp.w, 1.0);\n"
+            "\tfloat rfade = 1.0 - smoothstep(rad * 0.20, rad, dist);\n"
+            "\tfloat ak = pc.w * rfade / (1.0 + 0.08 * dist * dist);\n"
+            "\tif (ak <= 0.002) return vec3(0.0);\n"
+            "\tvec3 lh = normalize(vec3(dot(d.xz, cr), d.y, dot(d.xz, cb)) + vec3(0.0, 0.0, 1e-4));\n"
+            "\tfloat ndl = clamp(dot(N, lh), -1.0, 1.0);\n"
+            "\tfloat wrap = pow(0.55 + 0.45 * ndl, 1.3);\n"
+            "\tfloat rim = (1.0 - N.z) * (1.0 - N.z) * max(ndl, 0.0);\n"
+            "\treturn ak * pc.rgb * (0.28 * wrap + 0.14 * rim);\n"
+            "}\n";
         s.insert(uOff, kAnimDecls);
         size_t pos = s.find(kAnimAnchor);
         if (pos != std::string::npos) {
@@ -7606,10 +7705,11 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                 "\t\t\tfloat hs_sa = gl_FragColor.a;\n"
                 "\t\t\tfloat hs_sh = HS_LOCAL_METRES.y;\n"
                 "\t\t\tif (HS_SHADOW_PASS > 1.75) {\n"
-                "\t\t\t\tif (hs_sa < 0.28) { discard; }\n"
+                "\t\t\t\tif (hs_sa < 0.15) { discard; }\n"
                 "\t\t\t\tvec3 hs_rrgb = clamp(gl_FragColor.rgb / max(hs_sa, 0.001), vec3(0.0), vec3(1.25));\n"
                 "\t\t\t\tfloat hs_rfade = smoothstep(0.02, 0.16, hs_sh) * (1.0 - smoothstep(1.40, 7.80, hs_sh));\n"
-                "\t\t\t\tgl_FragColor = vec4(hs_rrgb, clamp(hs_rfade * smoothstep(0.28, 0.65, hs_sa), 0.0, 1.0));\n"
+                "\t\t\t\tfloat hs_ra = clamp(hs_rfade * smoothstep(0.15, 0.55, hs_sa), 0.0, 1.0);\n"
+                "\t\t\t\tgl_FragColor = vec4(hs_rrgb * hs_ra, hs_ra);\n"
                 "\t\t\t} else {\n"
                 "\t\t\t\tfloat hs_hf = clamp(HS_HD2D_SHAD_DYN.z, 0.0, 1.0);\n"
                 "\t\t\t\tfloat hs_hfade = mix(1.0, 1.0 - 0.58 * smoothstep(0.60, 5.80, hs_sh), hs_hf);\n"
@@ -7648,7 +7748,8 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                   "\t\t\t\t\tfloat hs_lx = dot(hs_fd, hs_fr);\n"
                   "\t\t\t\t\tfloat hs_ly = max(hs_fd.y, 0.0);\n";
             static constexpr const char* kAnimBodyPre =
-                "\n\t\tif (HS_HD2D_PARAMS.x > 0.001 || HS_SHADE_LIT_PRE.w > 0.001 || HS_RECV_TINT.a > 0.001) {\n"
+                "\n\t\tbool hs_hasPtFire = (HS_ANIM_PT_COL0.w > 0.005 || HS_ANIM_PT_COL1.w > 0.005 || HS_ANIM_PT_COL2.w > 0.005);\n"
+                "\t\tif (HS_HD2D_PARAMS.x > 0.001 || HS_SHADE_LIT_PRE.w > 0.001 || hs_hasPtFire || HS_RECV_TINT.a > 0.001) {\n"
                 "\t\t\tfloat hs_a = gl_FragColor.a;\n"
                 "\t\t\tfloat hs_aSafe = max(hs_a, 0.001);\n"
                 "\t\t\tvec3 hs_col = gl_FragColor.rgb / hs_aSafe;\n"
@@ -7659,26 +7760,36 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                 "\t\t\t\tfloat hs_ink = smoothstep(0.05, 0.22, hs_luma);\n"
                 "\t\t\t\tvec3 hs_res = hs_col;\n"
                 "\t\t\t\tif (HS_HD2D_PARAMS.x > 0.001) {\n"
-                "\t\t\t\t\tfloat hs_s = min(HS_HD2D_PARAMS.x, 1.50);\n"
+                "\t\t\t\t\tfloat hs_s = min(HS_HD2D_PARAMS.x, 1.25);\n"
                 "\t\t\t\t\tfloat hs_y = max(PS_POS.y, 0.0);\n"
-                "\t\t\t\t\tfloat hs_ao = mix(1.0 - 0.13 * hs_s, 1.0, smoothstep(0.0, 0.45, hs_y));\n"
+                "\t\t\t\t\tfloat hs_ao = mix(1.0 - min(0.16 * hs_s, 0.16), 1.0, smoothstep(0.0, 0.42, hs_y));\n"
                 "\t\t\t\t\ths_res *= mix(1.0, hs_ao, hs_ink);\n"
                 "\t\t\t\t}\n"
-                "\t\t\t\tif (HS_SHADE_LIT_PRE.w > 0.001) {\n";
+                "\t\t\t\tif (HS_SHADE_LIT_PRE.w > 0.001 || hs_hasPtFire) {\n";
             static constexpr const char* kAnimBodyPost =
-                "\t\t\t\t\tfloat hs_nx = hs_lx / sqrt(hs_lx * hs_lx + 0.72);\n"
-                "\t\t\t\t\tfloat hs_nup = 0.22 + smoothstep(0.30, 2.30, hs_ly) * 0.28;\n"
-                "\t\t\t\t\tfloat hs_nfront = sqrt(max(0.06, 1.0 - hs_nx * hs_nx));\n"
-                "\t\t\t\t\tfloat hs_diff = max(hs_nx * HS_SHADE_SUN_PRE.x + hs_nup * HS_SHADE_SUN_PRE.y + hs_nfront * HS_SHADE_SUN_PRE.z, 0.0);\n"
-                "\t\t\t\t\tfloat hs_direct = smoothstep(0.08, 0.90, hs_diff);\n"
+                "\t\t\t\t\tfloat hs_we = max(0.75, 0.75 + 0.18 * hs_ly + 0.35 * abs(hs_lx));\n"
+                "\t\t\t\t\tfloat hs_u = clamp(hs_lx / hs_we, -1.0, 1.0);\n"
+                "\t\t\t\t\tvec3 hs_N = normalize(vec3(0.55 * hs_u, 0.35 + 0.25 * smoothstep(0.2, 2.0, hs_ly), 0.85));\n"
                 "\t\t\t\t\tfloat hs_h_mask = smoothstep(0.05, 0.25, max(PS_POS.y, hs_ly));\n"
-                "\t\t\t\t\tfloat hs_str = clamp(HS_SHADE_LIT_PRE.w, 0.0, 1.5) * hs_ink * (0.35 + 0.65 * hs_h_mask);\n"
-                "\t\t\t\t\tfloat hs_litW = clamp(hs_direct * hs_str, 0.0, 1.0);\n"
-                "\t\t\t\t\tfloat hs_shdW = clamp((1.0 - hs_direct) * hs_str, 0.0, 1.0);\n"
-                "\t\t\t\t\tvec3 hs_lit_mul = mix(vec3(1.0), max(HS_SHADE_LIT_PRE.rgb, vec3(0.0)), hs_litW);\n"
-                "\t\t\t\t\tvec3 hs_shd_mul = mix(vec3(1.0), max(HS_SHADE_BCK_PRE.rgb, vec3(0.0)), hs_shdW);\n"
-                "\t\t\t\t\tfloat hs_rt = max(1.0 - hs_nfront, 0.0);\n"
-                "\t\t\t\t\ths_res = hs_res * hs_lit_mul * hs_shd_mul + max(HS_SHADE_LIT_PRE.rgb, vec3(0.0)) * (max(HS_SHADE_SUN_PRE.w, 0.0) * (hs_rt * sqrt(hs_rt)) * min(hs_str, 1.0));\n"
+                "\t\t\t\t\tif (HS_SHADE_LIT_PRE.w > 0.001) {\n"
+                "\t\t\t\t\t\tvec3 hs_Lsun = normalize(HS_SHADE_SUN_PRE.xyz + vec3(0.0, 1e-4, 0.0));\n"
+                "\t\t\t\t\t\tfloat hs_wrapSun = pow(0.55 + 0.45 * clamp(dot(hs_N, hs_Lsun), -1.0, 1.0), 1.3);\n"
+                "\t\t\t\t\t\tfloat hs_str = clamp(HS_SHADE_LIT_PRE.w, 0.0, 1.25) * hs_ink * (0.35 + 0.65 * hs_h_mask);\n"
+                "\t\t\t\t\t\tfloat hs_litW = clamp(hs_wrapSun * hs_str, 0.0, 1.0);\n"
+                "\t\t\t\t\t\tfloat hs_shdW = clamp((1.0 - hs_wrapSun) * hs_str, 0.0, 1.0);\n"
+                "\t\t\t\t\t\tvec3 hs_lit_mul = mix(vec3(1.0), max(HS_SHADE_LIT_PRE.rgb, vec3(0.0)), hs_litW);\n"
+                "\t\t\t\t\t\tvec3 hs_shd_mul = mix(vec3(1.0), max(HS_SHADE_BCK_PRE.rgb, vec3(0.0)), hs_shdW);\n"
+                "\t\t\t\t\t\tfloat hs_rt = max(1.0 - hs_N.z, 0.0);\n"
+                "\t\t\t\t\t\ths_res = hs_res * hs_lit_mul * hs_shd_mul + max(HS_SHADE_LIT_PRE.rgb, vec3(0.0)) * (max(HS_SHADE_SUN_PRE.w, 0.0) * (hs_rt * hs_rt) * min(hs_str, 1.0));\n"
+                "\t\t\t\t\t}\n"
+                "\t\t\t\t\tif (hs_hasPtFire) {\n"
+                "\t\t\t\t\t\tvec2 hs_cr = HS_ANIM_CAM_R.xy;\n"
+                "\t\t\t\t\t\tvec2 hs_cb = HS_ANIM_CAM_R.zw;\n"
+                "\t\t\t\t\t\tvec3 hs_fire = hs_eval_pt_fire(HS_ANIM_PT_POS0, HS_ANIM_PT_COL0, PS_POS, hs_N, hs_cr, hs_cb)\n"
+                "\t\t\t\t\t\t             + hs_eval_pt_fire(HS_ANIM_PT_POS1, HS_ANIM_PT_COL1, PS_POS, hs_N, hs_cr, hs_cb)\n"
+                "\t\t\t\t\t\t             + hs_eval_pt_fire(HS_ANIM_PT_POS2, HS_ANIM_PT_COL2, PS_POS, hs_N, hs_cr, hs_cb);\n"
+                "\t\t\t\t\t\ths_res += min(hs_fire, vec3(0.48)) * hs_ink * (0.35 + 0.65 * hs_res) * (0.35 + 0.65 * hs_h_mask);\n"
+                "\t\t\t\t\t}\n"
                 "\t\t\t\t}\n"
                 "\t\t\t\tif (HS_RECV_TINT.a > 0.001 && HS_RECV_BOUNDS.w > 0.5) {\n"
                 "\t\t\t\t\tfloat hs_py = max(PS_POS.y, 0.0);\n"
@@ -9021,6 +9132,8 @@ static inline const hs_world_shadow::ShadowConfig& GetCachedShadowConfig() {
         tl_cachedReflCfg.strength      = st.waterReflStr;
         tl_cachedReflCfg.rippleAmp     = st.waterReflRipple;
         tl_cachedReflCfg.lengthScale   = st.waterReflLength;
+        tl_cachedReflCfg.rainWetness   = st.tint[3];
+        tl_cachedReflCfg.envStr        = st.params[1];
         tl_cachedReflCfg.skipNightmare = st.shadowSkipNightmare;
         tl_cachedReflCfg.hasLuaCam     = st.hasLuaCam;
         tl_cachedReflCfg.luaCamX       = st.luaCam[0];
@@ -9843,8 +9956,12 @@ static __declspec(noinline) void RefreshDrawFrameCache(const RtHotTlsPointers& t
     fc.valid = true;
 }
 
-static inline void SyncOceanReflUniforms() {
-    if (!tl_curWorldProg || tl_curWorldProg->role != WorldProgRole::Ocean) return;
+static inline void SyncWaterReflUniforms(bool isOcean) {
+    if (!tl_curWorldProg) return;
+    if (isOcean ? (tl_curWorldProg->role != WorldProgRole::Ocean)
+                : (tl_curWorldProg->role != WorldProgRole::Ground)) {
+        return;
+    }
     if (!g_fnGlUniform4fv) return;
     SyncWorldShadowEngine();
     const auto& scfg = GetCachedShadowConfig();
@@ -9875,7 +9992,7 @@ static inline void SyncOceanReflUniforms() {
             tl_curWorldProg->oceanEyeValid = true;
         }
     }
-    if (tl_curWorldProg->locReflCfg < 0) return;
+    if (tl_curWorldProg->locReflBounds < 0 && tl_curWorldProg->locReflCfg < 0) return;
     if (!tl_curWorldProg->reflTexUnitBound && tl_curWorldProg->locReflTex >= 0 && g_origGlUniform1i) {
         g_origGlUniform1i(tl_curWorldProg->locReflTex, static_cast<int32_t>(hs_water_refl::kReflTexUnit));
         tl_curWorldProg->reflTexUnitBound = true;
@@ -9884,7 +10001,7 @@ static inline void SyncOceanReflUniforms() {
     float rBounds[4], rCfg[4];
     tl_waterRefl.BindForOceanSampling(rcfg, tl_spriteBatcher.ActiveUnit(),
                                       GetSyncedGlCache(), IsGlCacheOperational(),
-                                      rBounds, rCfg);
+                                      rBounds, rCfg, isOcean);
     if (tl_curWorldProg->locReflBounds >= 0 &&
         (!tl_curWorldProg->reflBoundsValid || vec4Differs(tl_curWorldProg->lastReflBounds, rBounds))) {
         g_fnGlUniform4fv(tl_curWorldProg->locReflBounds, 1, rBounds);
@@ -9892,7 +10009,8 @@ static inline void SyncOceanReflUniforms() {
         std::memcpy(tl_curWorldProg->lastReflBounds, rBounds, sizeof(rBounds));
         tl_curWorldProg->reflBoundsValid = true;
     }
-    if (!tl_curWorldProg->reflCfgValid || vec4Differs(tl_curWorldProg->lastReflCfg, rCfg)) {
+    if (tl_curWorldProg->locReflCfg >= 0 &&
+        (!tl_curWorldProg->reflCfgValid || vec4Differs(tl_curWorldProg->lastReflCfg, rCfg))) {
         g_fnGlUniform4fv(tl_curWorldProg->locReflCfg, 1, rCfg);
         tl_glCache.InvalidateUniform(tl_curBoundProg, tl_curWorldProg->locReflCfg);
         std::memcpy(tl_curWorldProg->lastReflCfg, rCfg, sizeof(rCfg));
@@ -12288,11 +12406,15 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
         if (tl_curWorldProg->role == WorldProgRole::Ground) {
             tls.ws->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.cvfx->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
+            tls.wr->OnGroundDraw(tl_curBoundFbo, tl_curVp);
+            if (GetCachedWaterReflConfig().IsRainPuddleEnabled()) {
+                SyncWaterReflUniforms(false);
+            }
         } else if (tl_curWorldProg->role == WorldProgRole::Ocean) {
             tls.ws->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.cvfx->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.wr->OnOceanDraw(tl_curBoundFbo, tl_curVp);
-            SyncOceanReflUniforms();
+            SyncWaterReflUniforms(true);
         }
     }
     auto& sb = *tls.sb;
@@ -12446,11 +12568,15 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
         if (tl_curWorldProg->role == WorldProgRole::Ground) {
             tls.ws->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.cvfx->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
+            tls.wr->OnGroundDraw(tl_curBoundFbo, tl_curVp);
+            if (GetCachedWaterReflConfig().IsRainPuddleEnabled()) {
+                SyncWaterReflUniforms(false);
+            }
         } else if (tl_curWorldProg->role == WorldProgRole::Ocean) {
             tls.ws->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.cvfx->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.wr->OnOceanDraw(tl_curBoundFbo, tl_curVp);
-            SyncOceanReflUniforms();
+            SyncWaterReflUniforms(true);
         }
     }
     auto& sb = *tls.sb;
@@ -13607,6 +13733,9 @@ static void WINAPI HookGlLinkProgram(uint32_t program) {
     int32_t locSh = -1, locSh2 = -1, locShSunPre = -1, locShLitPre = -1, locShBckPre = -1;
     int32_t locOc = -1, locOcPbr = -1, locSp = -1, locSd = -1, locDet = -1;
     int32_t locSplatPt[hs_world_shadow::kMaxPointShadowLights] = { -1, -1, -1 };
+    int32_t locAnimPtPos[hs_world_shadow::kMaxPointShadowLights] = { -1, -1, -1 };
+    int32_t locAnimPtCol[hs_world_shadow::kMaxPointShadowLights] = { -1, -1, -1 };
+    int32_t locAnimCamR = -1;
     if (linkedOk && g_fnGlGetUniformLocation) {
         locP        = g_fnGlGetUniformLocation(program, "HS_HD2D_PARAMS");
         locS        = g_fnGlGetUniformLocation(program, "HS_HD2D_SUN");
@@ -13624,6 +13753,13 @@ static void WINAPI HookGlLinkProgram(uint32_t program) {
         locSplatPt[0] = g_fnGlGetUniformLocation(program, "HS_SPLAT_PT0");
         locSplatPt[1] = g_fnGlGetUniformLocation(program, "HS_SPLAT_PT1");
         locSplatPt[2] = g_fnGlGetUniformLocation(program, "HS_SPLAT_PT2");
+        locAnimPtPos[0] = g_fnGlGetUniformLocation(program, "HS_ANIM_PT_POS0");
+        locAnimPtPos[1] = g_fnGlGetUniformLocation(program, "HS_ANIM_PT_POS1");
+        locAnimPtPos[2] = g_fnGlGetUniformLocation(program, "HS_ANIM_PT_POS2");
+        locAnimPtCol[0] = g_fnGlGetUniformLocation(program, "HS_ANIM_PT_COL0");
+        locAnimPtCol[1] = g_fnGlGetUniformLocation(program, "HS_ANIM_PT_COL1");
+        locAnimPtCol[2] = g_fnGlGetUniformLocation(program, "HS_ANIM_PT_COL2");
+        locAnimCamR     = g_fnGlGetUniformLocation(program, "HS_ANIM_CAM_R");
     }
 
     void* const curCtx = tl_glCache.curContext;
@@ -13876,9 +14012,12 @@ static void WINAPI HookGlLinkProgram(uint32_t program) {
     slot.locShadDyn     = locSd;
     slot.locDetail      = locDet;
     for (uint32_t si = 0u; si < hs_world_shadow::kMaxPointShadowLights; ++si) {
-        slot.locSplatPt[si] = locSplatPt[si];
+        slot.locSplatPt[si]   = locSplatPt[si];
+        slot.locAnimPtPos[si] = locAnimPtPos[si];
+        slot.locAnimPtCol[si] = locAnimPtCol[si];
     }
-    slot.hasAny      = linkedOk && (locP >= 0 || locS >= 0 || locT >= 0 || locSh >= 0 || locSh2 >= 0 || locShSunPre >= 0 || locShLitPre >= 0 || locShBckPre >= 0 || locOc >= 0 || locOcPbr >= 0 || locSp >= 0 || locSd >= 0 || locDet >= 0 || locSplatPt[0] >= 0);
+    slot.locAnimCamR = locAnimCamR;
+    slot.hasAny      = linkedOk && (locP >= 0 || locS >= 0 || locT >= 0 || locSh >= 0 || locSh2 >= 0 || locShSunPre >= 0 || locShLitPre >= 0 || locShBckPre >= 0 || locOc >= 0 || locOcPbr >= 0 || locSp >= 0 || locSd >= 0 || locDet >= 0 || locSplatPt[0] >= 0 || locAnimPtPos[0] >= 0 || locAnimPtCol[0] >= 0 || locAnimCamR >= 0);
     slot.lastGen     = 0;
     if (slot.hasAny && !hadAny) {
         newlyLinkedHd2d = true;
@@ -13973,6 +14112,9 @@ struct UseProgCacheEntry {
     int32_t                         locSd         = -1;
     int32_t                         locDet        = -1;
     int32_t                         locSplatPt[hs_world_shadow::kMaxPointShadowLights] = { -1, -1, -1 };
+    int32_t                         locAnimPtPos[hs_world_shadow::kMaxPointShadowLights] = { -1, -1, -1 };
+    int32_t                         locAnimPtCol[hs_world_shadow::kMaxPointShadowLights] = { -1, -1, -1 };
+    int32_t                         locAnimCamR   = -1;
     uint32_t                        slotLastGen   = 0u;
     hs_sprite_batch::BatchProgInfo* sbInfo        = nullptr;
     hs_ui_batch::UiProgInfo*        uiInfo        = nullptr;
@@ -13991,6 +14133,9 @@ static void WINAPI HookGlUseProgram(uint32_t program) {
     int32_t locSh = -1, locSh2 = -1, locShSunPre = -1, locShLitPre = -1, locShBckPre = -1;
     int32_t locOc = -1, locOcPbr = -1, locSp = -1, locSd = -1, locDet = -1;
     int32_t locSplatPt[hs_world_shadow::kMaxPointShadowLights] = { -1, -1, -1 };
+    int32_t locAnimPtPos[hs_world_shadow::kMaxPointShadowLights] = { -1, -1, -1 };
+    int32_t locAnimPtCol[hs_world_shadow::kMaxPointShadowLights] = { -1, -1, -1 };
+    int32_t locAnimCamR = -1;
     uint32_t slotLastGen = 0u;
     hs_sprite_batch::BatchProgInfo* sbInfo = nullptr;
     hs_ui_batch::UiProgInfo*        uiInfo = nullptr;
@@ -14026,8 +14171,11 @@ static void WINAPI HookGlUseProgram(uint32_t program) {
             locSd        = ce.locSd;
             locDet       = ce.locDet;
             for (uint32_t si = 0u; si < hs_world_shadow::kMaxPointShadowLights; ++si) {
-                locSplatPt[si] = ce.locSplatPt[si];
+                locSplatPt[si]   = ce.locSplatPt[si];
+                locAnimPtPos[si] = ce.locAnimPtPos[si];
+                locAnimPtCol[si] = ce.locAnimPtCol[si];
             }
+            locAnimCamR  = ce.locAnimCamR;
             slotLastGen  = ce.slotLastGen;
             sbInfo       = ce.sbInfo;
             uiInfo       = ce.uiInfo;
@@ -14072,8 +14220,11 @@ static void WINAPI HookGlUseProgram(uint32_t program) {
                 locSd        = slot->locShadDyn;
                 locDet       = slot->locDetail;
                 for (uint32_t si = 0u; si < hs_world_shadow::kMaxPointShadowLights; ++si) {
-                    locSplatPt[si] = slot->locSplatPt[si];
+                    locSplatPt[si]   = slot->locSplatPt[si];
+                    locAnimPtPos[si] = slot->locAnimPtPos[si];
+                    locAnimPtCol[si] = slot->locAnimPtCol[si];
                 }
+                locAnimCamR  = slot->locAnimCamR;
                 slotLastGen  = slot->lastGen;
             }
             ReleaseSRWLockShared(&g_hd2dProgLock);
@@ -14121,8 +14272,11 @@ static void WINAPI HookGlUseProgram(uint32_t program) {
             ce.locSd         = locSd;
             ce.locDet        = locDet;
             for (uint32_t si = 0u; si < hs_world_shadow::kMaxPointShadowLights; ++si) {
-                ce.locSplatPt[si] = locSplatPt[si];
+                ce.locSplatPt[si]   = locSplatPt[si];
+                ce.locAnimPtPos[si] = locAnimPtPos[si];
+                ce.locAnimPtCol[si] = locAnimPtCol[si];
             }
+            ce.locAnimCamR   = locAnimCamR;
             ce.slotLastGen   = slotLastGen;
             ce.sbInfo        = sbInfo;
             ce.uiInfo        = uiInfo;
@@ -14268,6 +14422,59 @@ static void WINAPI HookGlUseProgram(uint32_t program) {
             if (locDet >= 0) {
                 g_fnGlUniform4fv(locDet, 1, st.detail);
                 tl_glCache.InvalidateUniform(program, locDet);
+            }
+            if (locAnimPtPos[0] >= 0 || locAnimPtCol[0] >= 0) {
+                const float ptGain = (slotRole == WorldProgRole::Ground)
+                    ? std::clamp(st.params[1], 0.0f, 1.25f)
+                    : std::clamp(st.shade[0], 0.0f, 1.25f);
+                for (uint32_t si = 0u; si < hs_world_shadow::kMaxPointShadowLights; ++si) {
+                    const bool active = (si < st.pointLightCount) && (ptGain > 0.001f);
+                    const float pPos[4] = {
+                        active ? st.pointLights[si][0] : 0.0f,
+                        active ? st.pointLightsEx[si][0] : 1.35f,
+                        active ? st.pointLights[si][1] : 0.0f,
+                        active ? st.pointLights[si][2] : 1.0f
+                    };
+                    const float pCol[4] = {
+                        active ? st.pointLightsEx[si][2] : 1.0f,
+                        active ? st.pointLightsEx[si][3] : 0.72f,
+                        active ? st.pointLightsEx[si][4] : 0.42f,
+                        active ? (st.pointLights[si][3] * ptGain) : 0.0f
+                    };
+                    if (locAnimPtPos[si] >= 0) {
+                        g_fnGlUniform4fv(locAnimPtPos[si], 1, pPos);
+                        tl_glCache.InvalidateUniform(program, locAnimPtPos[si]);
+                    }
+                    if (locAnimPtCol[si] >= 0) {
+                        g_fnGlUniform4fv(locAnimPtCol[si], 1, pCol);
+                        tl_glCache.InvalidateUniform(program, locAnimPtCol[si]);
+                    }
+                }
+            }
+            if (locAnimCamR >= 0) {
+                float crX = tl_waterRefl.HasCamRight() ? tl_waterRefl.CamRightX() : (st.hasLuaCam ? st.luaCam[2] : 0.70710678f);
+                float crZ = tl_waterRefl.HasCamRight() ? tl_waterRefl.CamRightZ() : (st.hasLuaCam ? st.luaCam[3] : -0.70710678f);
+                const float crLen = std::sqrt(crX * crX + crZ * crZ);
+                if (crLen > 1e-4f && std::isfinite(crLen)) {
+                    crX /= crLen;
+                    crZ /= crLen;
+                } else {
+                    crX = 0.70710678f;
+                    crZ = -0.70710678f;
+                }
+                float cbX = tl_waterRefl.HasCamBack() ? tl_waterRefl.CamBackX() : -crZ;
+                float cbZ = tl_waterRefl.HasCamBack() ? tl_waterRefl.CamBackZ() :  crX;
+                const float cbLen = std::sqrt(cbX * cbX + cbZ * cbZ);
+                if (cbLen > 1e-4f && std::isfinite(cbLen)) {
+                    cbX /= cbLen;
+                    cbZ /= cbLen;
+                } else {
+                    cbX = -crZ;
+                    cbZ =  crX;
+                }
+                const float camBasis[4] = { crX, crZ, cbX, cbZ };
+                g_fnGlUniform4fv(locAnimCamR, 1, camBasis);
+                tl_glCache.InvalidateUniform(program, locAnimCamR);
             }
             AcquireSRWLockExclusive(&g_hd2dProgLock);
             if (Hd2dProgSlot* slot = FindProgSlotLocked(curCtx, program)) {
