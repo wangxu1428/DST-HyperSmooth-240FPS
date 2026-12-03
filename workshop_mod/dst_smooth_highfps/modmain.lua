@@ -122,6 +122,21 @@ HS_CFG.CANOPY_CANT_TAGS = {
 HS_CFG.CANOPY_ONEOF_TAGS = {
     "shelter", "canopy", "shadecanopy", "tree", "tent",
 }
+HS_CFG.gi_cache = {
+    light_accum = 999.0, light_cnt = 0, light_args = {},
+    l_x = {}, l_z = {}, l_r = {}, l_cr = {}, l_cg = {}, l_cb = {}, l_int = {}, l_score = {},
+    wall_accum = 999.0, wall_cnt = 0, wall_px = nil, wall_pz = nil, wall_args = {},
+    w_x = {}, w_z = {}, w_r = {}, w_d2 = {},
+}
+HS_CFG.GI_LIGHT_CANT_TAGS = {
+    "INLIMBO", "shadowcreature", "playerghost",
+}
+HS_CFG.GI_WALL_CANT_TAGS = {
+    "INLIMBO", "FX", "DECOR", "NOCLICK", "broken", "burnt",
+}
+HS_CFG.GI_WALL_ONEOF_TAGS = {
+    "wall",
+}
 
 -- M2 Crash Detective: transparent zero-interference Lua error -> Mod attribution bridge
 if not HS_CFG._crash_tb_hooked and type(GLOBAL.debug) == "table" and type(GLOBAL.debug.traceback) == "function" then
@@ -227,6 +242,8 @@ local TUNE_KEYS = {
     "lunacy_filter",
     -- Studio M1 Tonemap Mode (0 = Khronos PBR Neutral, 1 = Mild AgX) (#119!)
     "tonemap_mode",
+    -- Studio M4 2.5D Global Illumination (0 = Off, 1 = L1 Warm Bounce, 2 = L2 2D Radiance Cascades) (#120..#121!)
+    "gi_mode", "gi_strength",
 }
 local TUNE_BOUNDS = {
     -- Sharpen / Ink / Bilateral / AURA / Texture
@@ -340,6 +357,8 @@ local TUNE_BOUNDS = {
     hl_desat       = { min = 0.00,  max = 1.00,  default = 0.00 },
     sun_fill       = { min = 0.00,  max = 1.00,  default = 0.00 },
     tonemap_mode   = { min = 0,     max = 1,     default = 0, is_bool = true },
+    gi_mode        = { min = 0,     max = 2,     default = 0, is_int = true },
+    gi_strength    = { min = 0.00,  max = 1.50,  default = 0.75 },
     original_mix   = { min = 0.00,  max = 1.00,  default = 0.00 },
     slope_r        = { min = 0.50,  max = 1.60,  default = 1.00 },
     slope_g        = { min = 0.50,  max = 1.60,  default = 1.00 },
@@ -388,7 +407,7 @@ local function MakePresetTune(overrides)
 end
 
 local PRESET_TUNE = {
-    -- Preset 0: 100% Vanilla Pure (zero shaders, zero shadows, zero caustics, zero filters)
+    -- Preset 0: 100% Vanilla Pure (zero shaders, zero shadows, zero GI, zero caustics, zero filters)
     [0] = MakePresetTune({
         sharp = 0.00, ink = 0.00, dither = 0.00, mip_bias = 0.00,
         ao_str = 0.00, env_str = 0.00, dark_str = 0.00,
@@ -401,11 +420,11 @@ local PRESET_TUNE = {
         shadow_weather = 0.00, shadow_moon_blue = 0.00, shadow_night = 0, shadow_dusk_point = 1.00, shadow_min_height = 0.00, shadow_flash_lights = 0,
         ocean_pbr = 0.00, ocean_sky_refl = 0.00, ocean_sun_glow = 0.00, ocean_hide_waves = 0, vol_edge_fog = 0.00, vol_ground_fog = 0.00, vol_lightrays_everywhere = 0,
         exposure = 0.00, temp = 0.00, tint = 0.00, contrast = 0.00, lightness = 0.00, gamma = 1.00,
-        sat = 1.00, vibrance = 0.00, filmic = 0.00, hl_desat = 0.00, sun_fill = 0.00, tonemap_mode = 0, original_mix = 0.00,
+        sat = 1.00, vibrance = 0.00, filmic = 0.00, hl_desat = 0.00, sun_fill = 0.00, tonemap_mode = 0, gi_mode = 0, gi_strength = 0.00, original_mix = 0.00,
         vignette = 0.00, grain = 0.00,
         vanilla_cc = 1.00, snow_cap = 1.00, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
     }),
-    -- Preset 1: Eye-Care HD (clean anti-ringing CAS + 1.0x LM + physical linear bloom + Khronos PBR Neutral)
+    -- Preset 1: Eye-Care HD (clean native 2K anti-ringing CAS + 1.0x LM + physical linear bloom + Khronos PBR Neutral + GI Off)
     [1] = MakePresetTune({
         sharp = 0.55, ink = 0.50, anti_ring = 0.92, dither = 1.00, mip_bias = -0.30, noise_floor = 0.030,
         bloom_str = 0.28, bloom_thresh = 0.68, bloom_knee = 0.28, bloom_chr = 0.06, bloom_prot = 0.90,
@@ -418,33 +437,33 @@ local PRESET_TUNE = {
         vfx_fire_embers = 0.85, vfx_ambient_motes = 0.70, vfx_footsteps = 0.80,
         vol_lightrays = 0.00, vol_cloud_shade = 0.45, vol_canopy_shade = 0.45,
         exposure = 0.00, temp = 0.00, tint = 0.00, contrast = 0.00, lightness = 0.00, gamma = 1.00,
-        sat = 1.00, vibrance = 0.00, filmic = 0.40, hl_desat = 0.00, sun_fill = 0.00, tonemap_mode = 0, original_mix = 0.00,
+        sat = 1.00, vibrance = 0.00, filmic = 0.40, hl_desat = 0.00, sun_fill = 0.00, tonemap_mode = 0, gi_mode = 0, gi_strength = 0.00, original_mix = 0.00,
         vignette = 0.00, grain = 0.00,
         vanilla_cc = 1.00, snow_cap = 1.00, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
     }),
-    -- Preset 2: Cinematic Storybook Studio (Restrained CAS + Mild AgX + 3D Relief Lighting + Velvety Ground Shadows + PBR Ocean)
+    -- Preset 2: Official Hand-Painted Remaster (Khronos PBR Neutral + L1 Warm Bounce GI + Sundial 4-ch Shadows + Canopy + Multi-Light + 4-Turf Rain BRDF + 1024 Premul Refl + Native 2K)
     [2] = MakePresetTune({
-        sharp = 0.65, ink = 0.55, anti_ring = 0.92, dither = 1.00, mip_bias = -0.30, noise_floor = 0.030,
-        bloom_str = 0.42, bloom_thresh = 0.65, bloom_knee = 0.30, bloom_chr = 0.10, bloom_prot = 0.88,
-        bloom_warmth = 0.32, bloom_spread = 0.48, bloom_compress = 0.20, glow_tail = 0.22, god_rays = 0.20,
-        ao_str = 1.10, env_str = 1.00, dark_str = 0.00,
-        surface_light = 0.75, shade_warm = 0.58, shade_contrast = 0.52, shade_cool = 0.58, shade_dark = 0.45,
+        sharp = 0.60, ink = 0.52, anti_ring = 0.92, dither = 1.00, mip_bias = -0.30, noise_floor = 0.030,
+        bloom_str = 0.36, bloom_thresh = 0.66, bloom_knee = 0.30, bloom_chr = 0.08, bloom_prot = 0.90,
+        bloom_warmth = 0.22, bloom_spread = 0.45, bloom_compress = 0.20, glow_tail = 0.20, god_rays = 0.15,
+        ao_str = 1.05, env_str = 1.00, dark_str = 0.00,
+        surface_light = 0.72, shade_warm = 0.56, shade_contrast = 0.50, shade_cool = 0.56, shade_dark = 0.44,
         shadow_density = 0.45, shadow_length = 1.05, shadow_soft = 1.30, shadow_fade = 0.60, shadow_sway = 0.50, shadow_smooth = 0.65,
-        shadow_tint_r = 0.10, shadow_tint_g = 0.14, shadow_tint_b = 0.38, shadow_night = 1, shadow_hd = 1, shadow_skip_nightmare = 1,
+        shadow_tint_r = 0.10, shadow_tint_g = 0.14, shadow_tint_b = 0.36, shadow_night = 1, shadow_hd = 1, shadow_skip_nightmare = 1,
         shadow_point_lights = 1, shadow_point_strength = 0.85,
         shadow_weather = 0.75, shadow_moon_blue = 0.45, shadow_dusk_point = 1.00, shadow_min_height = 0.00, shadow_flash_lights = 1,
         water_refl_str = 0.78, water_refl_ripple = 0.55,
-        wind_sway_enabled = 1, wind_sway_strength = 0.55, wind_wake_strength = 0.70,
-        anim_spline = 0.80, anim_crossfade = 55.00, sprite_detail = 0.40, ground_detail = 0.35,
+        wind_sway_enabled = 1, wind_sway_strength = 0.52, wind_wake_strength = 0.68,
+        anim_spline = 0.80, anim_crossfade = 55.00, sprite_detail = 0.35, ground_detail = 0.30,
         hitfeel_enabled = 1, hitfeel_hitstop = 1.00, hitfeel_recoil = 1.00, hitfeel_flash = 1.00, hitfeel_campunch = 0.95, hitfeel_vfx = 1.05,
-        vfx_fire_embers = 1.05, vfx_ambient_motes = 0.80, vfx_footsteps = 1.00,
-        vol_lightrays = 1.00, vol_cloud_shade = 1.00, vol_canopy_shade = 0.90,
-        ocean_pbr = 0.72, ocean_sky_refl = 0.48, ocean_sun_glow = 0.18, ocean_hide_waves = 0, vol_edge_fog = 0.85, vol_ground_fog = 0.70,
-        glint_str = 0.48, glint_density = 0.92, glint_grain = 0.85, glint_soft = 0.88,
-        exposure = 0.00, temp = 0.14, tint = -0.01, contrast = 0.04, lightness = 0.00, gamma = 1.00,
-        sat = 1.02, vibrance = 0.14, filmic = 0.60, hl_desat = 0.25, sun_fill = 0.00, tonemap_mode = 1, original_mix = 0.00,
-        vignette = 0.08, grain = 0.00,
-        vanilla_cc = 0.88, snow_cap = 0.95, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
+        vfx_fire_embers = 1.00, vfx_ambient_motes = 0.75, vfx_footsteps = 0.95,
+        vol_lightrays = 0.90, vol_cloud_shade = 0.90, vol_canopy_shade = 0.90,
+        ocean_pbr = 0.72, ocean_sky_refl = 0.48, ocean_sun_glow = 0.16, ocean_hide_waves = 0, vol_edge_fog = 0.75, vol_ground_fog = 0.45,
+        glint_str = 0.45, glint_density = 0.92, glint_grain = 0.85, glint_soft = 0.88,
+        exposure = 0.00, temp = 0.04, tint = 0.00, contrast = 0.02, lightness = 0.00, gamma = 1.00,
+        sat = 1.00, vibrance = 0.08, filmic = 0.45, hl_desat = 0.15, sun_fill = 0.00, tonemap_mode = 0, gi_mode = 1, gi_strength = 0.75, original_mix = 0.00,
+        vignette = 0.04, grain = 0.00,
+        vanilla_cc = 0.94, snow_cap = 0.95, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
     }),
 }
 
@@ -457,6 +476,12 @@ local function ClampTuneValue(key, v)
     if b.is_bool then
         if v == true or (type(v) == "number" and v > 0.5) then return 1 end
         return 0
+    end
+    if b.is_int then
+        if type(v) ~= "number" then return b.default end
+        v = math.floor(v + 0.5)
+        if v < b.min then v = b.min elseif v > b.max then v = b.max end
+        return v
     end
     if type(v) ~= "number" then return b.default end
     if v < b.min then v = b.min end
@@ -1473,6 +1498,334 @@ do
             pcall(fnCan, 0)
         end
     end
+
+    -- =========================================================================
+    -- Studio M4: 2.5D Real-Time GI (L1 Warm Bounce + L2 2D Radiance Cascades)
+    --   - Zero top-level locals, zero per-frame table allocations
+    --   - Throttled 10Hz emissive light scan (±32m, Top-32, 7 floats/light)
+    --   - Throttled 4Hz / 8Hz-on-move solid wall occluder scan (±32m, Top-128, 3 floats/wall)
+    -- =========================================================================
+    local GI_WALL_PREFAB = {
+        wall_stone      = 0.68,
+        wall_ruins      = 0.68,
+        wall_moonrock   = 0.70,
+        wall_dreadstone = 0.70,
+        wall_scrap      = 0.66,
+        wall_wood       = 0.62,
+        wall_hay        = 0.58,
+        fence           = 0.45,
+        fence_gate      = 0.50,
+    }
+
+    function HS_M2.ClassifyGiLight(e)
+        if not (e and e.Transform and e.Light) then return nil end
+        if e.IsValid and not e:IsValid() then return nil end
+        if e.HasTag and (e:HasTag("INLIMBO") or e:HasTag("shadowcreature")) then
+            return nil
+        end
+        local ok_en, is_on = pcall(e.Light.IsEnabled, e.Light)
+        if not (ok_en and is_on == true) then return nil end
+        local ok_r, lrad = pcall(e.Light.GetCalculatedRadius, e.Light)
+        if not (ok_r and type(lrad) == "number") then
+            ok_r, lrad = pcall(e.Light.GetRadius, e.Light)
+        end
+        if not (ok_r and type(lrad) == "number" and lrad > 0.35) then return nil end
+
+        local lint = 0.75
+        if type(e.Light.GetIntensity) == "function" then
+            local ok_i, iv = pcall(e.Light.GetIntensity, e.Light)
+            if ok_i and type(iv) == "number" and iv > 0.01 then lint = iv end
+        end
+
+        local pref = (type(e.prefab) == "string") and e.prefab or ""
+        local emit_r = math.max(0.45, math.min(1.40, lrad * 0.22))
+        local prio = 1.0
+        local boost = 1.0
+        if pref:find("firepit", 1, true) or pref:find("cotl_tabernacle", 1, true) then
+            emit_r = 1.10; prio = 4.0; boost = 1.25
+        elseif pref:find("coldfire", 1, true) then
+            emit_r = 1.05; prio = 4.0; boost = 1.20
+        elseif pref:find("campfire", 1, true) then
+            emit_r = 0.95; prio = 3.8; boost = 1.20
+        elseif pref:find("dragonflyfurnace", 1, true) or pref:find("furnace", 1, true) then
+            emit_r = 1.20; prio = 4.0; boost = 1.30
+        elseif pref:find("stafflight", 1, true) or pref:find("dwarfstar", 1, true) or pref:find("staffcoldlight", 1, true) then
+            emit_r = 1.50; prio = 4.5; boost = 1.35
+        elseif pref:find("lantern", 1, true) or pref:find("minerhat", 1, true) or pref:find("nightlight", 1, true) or pref:find("mushroom_light", 1, true) then
+            emit_r = 0.70; prio = 3.0; boost = 1.10
+        elseif pref:find("torchfire", 1, true) or pref:find("lighterfire", 1, true) or pref:find("torch", 1, true) then
+            emit_r = 0.55; prio = 2.8; boost = 1.05
+        elseif pref:find("fireflies", 1, true) or pref:find("wormlight", 1, true) or pref:find("lightbulb", 1, true) or pref:find("mushtree", 1, true) or pref:find("glow", 1, true) then
+            emit_r = 0.45; prio = 2.2; boost = 1.00
+        elseif lrad < 1.20 then
+            return nil
+        end
+
+        local _, _, cr, cg, cb = HS_M2.ClassifyPointLight(e)
+        local intensity = math.max(0.45, math.min(3.00, (lrad / 3.2) * lint * 1.45 * boost))
+        return emit_r, cr, cg, cb, intensity, prio
+    end
+
+    function HS_M2.SyncGiLights(dt_step, enabled)
+        local fnGiL = rawget(GLOBAL, "HyperSmooth_SetGiLights")
+        if type(fnGiL) ~= "function" then return end
+        local gc = HS_CFG.gi_cache
+        if not enabled then
+            if gc.light_cnt > 0 then
+                gc.light_cnt = 0
+                gc.light_accum = 999.0
+                pcall(fnGiL, 0)
+            end
+            return
+        end
+        local player = rawget(GLOBAL, "ThePlayer")
+        if not (player and player.Transform) then return end
+        local ok_p, px, _, pz = pcall(player.Transform.GetWorldPosition, player.Transform)
+        if not (ok_p and type(px) == "number" and type(pz) == "number") then return end
+
+        local dt_num = (type(dt_step) == "number" and dt_step > 0.0 and dt_step < 0.5) and dt_step or 999.0
+        gc.light_accum = (gc.light_accum or 999.0) + dt_num
+        if gc.light_accum < 0.10 then
+            return
+        end
+        gc.light_accum = 0.0
+
+        local sim = rawget(GLOBAL, "TheSim")
+        local lx, lz, lr, lcr, lcg, lcb, lint, lsc =
+            gc.l_x, gc.l_z, gc.l_r, gc.l_cr, gc.l_cg, gc.l_cb, gc.l_int, gc.l_score
+        local cnt = 0
+        local MAX_L = 32
+        if sim and sim.FindEntities then
+            local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 32, nil, HS_CFG.GI_LIGHT_CANT_TAGS)
+            if ok_f and type(ents) == "table" then
+                for i = 1, #ents do
+                    local e = ents[i]
+                    if e and e.Light then
+                        local er, cr, cg, cb, iv, prio = HS_M2.ClassifyGiLight(e)
+                        if er ~= nil then
+                            local ok_ep, ex, _, ez = pcall(e.Transform.GetWorldPosition, e.Transform)
+                            if ok_ep and type(ex) == "number" and type(ez) == "number" then
+                                local dx, dz = ex - px, ez - pz
+                                local sc = prio * 10000.0 + iv * 250.0 - (dx * dx + dz * dz)
+                                if cnt < MAX_L then
+                                    cnt = cnt + 1
+                                    local pos = cnt
+                                    while pos > 1 and sc > lsc[pos - 1] do
+                                        lx[pos]   = lx[pos - 1]
+                                        lz[pos]   = lz[pos - 1]
+                                        lr[pos]   = lr[pos - 1]
+                                        lcr[pos]  = lcr[pos - 1]
+                                        lcg[pos]  = lcg[pos - 1]
+                                        lcb[pos]  = lcb[pos - 1]
+                                        lint[pos] = lint[pos - 1]
+                                        lsc[pos]  = lsc[pos - 1]
+                                        pos = pos - 1
+                                    end
+                                    lx[pos], lz[pos], lr[pos] = ex, ez, er
+                                    lcr[pos], lcg[pos], lcb[pos] = cr, cg, cb
+                                    lint[pos], lsc[pos] = iv, sc
+                                elseif sc > lsc[MAX_L] then
+                                    local pos = MAX_L
+                                    while pos > 1 and sc > lsc[pos - 1] do
+                                        lx[pos]   = lx[pos - 1]
+                                        lz[pos]   = lz[pos - 1]
+                                        lr[pos]   = lr[pos - 1]
+                                        lcr[pos]  = lcr[pos - 1]
+                                        lcg[pos]  = lcg[pos - 1]
+                                        lcb[pos]  = lcb[pos - 1]
+                                        lint[pos] = lint[pos - 1]
+                                        lsc[pos]  = lsc[pos - 1]
+                                        pos = pos - 1
+                                    end
+                                    lx[pos], lz[pos], lr[pos] = ex, ez, er
+                                    lcr[pos], lcg[pos], lcb[pos] = cr, cg, cb
+                                    lint[pos], lsc[pos] = iv, sc
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        gc.light_cnt = cnt
+        local unpack_fn = rawget(GLOBAL, "unpack")
+        if cnt > 0 and type(unpack_fn) == "function" then
+            local args = gc.light_args
+            for i = 1, cnt do
+                local b = (i - 1) * 7
+                args[b + 1] = lx[i]
+                args[b + 2] = lz[i]
+                args[b + 3] = lr[i]
+                args[b + 4] = lcr[i]
+                args[b + 5] = lcg[i]
+                args[b + 6] = lcb[i]
+                args[b + 7] = lint[i]
+            end
+            pcall(fnGiL, cnt, unpack_fn(args, 1, cnt * 7))
+        else
+            pcall(fnGiL, 0)
+        end
+    end
+
+    function HS_M2.ClassifyGiWall(e)
+        if not (e and e.Transform) then return nil end
+        if e.IsValid and not e:IsValid() then return nil end
+        if e.HasTag and (e:HasTag("INLIMBO") or e:HasTag("broken") or e:HasTag("burnt") or e:HasTag("NOCLICK") or e:HasTag("opened")) then
+            return nil
+        end
+        if e.is_open == true then return nil end
+        local pref = (type(e.prefab) == "string") and e.prefab or ""
+        local rad = GI_WALL_PREFAB[pref]
+        if rad == nil then
+            if pref:sub(1, 5) == "wall_" then
+                rad = 0.65
+            else
+                return nil
+            end
+        end
+        -- Skip destroyed/collapsed walls (server component or client replica health == 0)
+        if e.components and e.components.health then
+            local h = e.components.health
+            if (type(h.currenthealth) == "number" and h.currenthealth <= 0.001)
+                or (type(h.IsDead) == "function" and h:IsDead()) then
+                return nil
+            end
+        end
+        if e.replica and e.replica.health then
+            local rh = e.replica.health
+            if type(rh.GetCurrent) == "function" then
+                local ok_h, hv = pcall(rh.GetCurrent, rh)
+                if ok_h and type(hv) == "number" and hv <= 0.001 then return nil end
+            elseif type(rh.GetPercent) == "function" then
+                local ok_h, hp = pcall(rh.GetPercent, rh)
+                if ok_h and type(hp) == "number" and hp <= 0.001 then return nil end
+            end
+        end
+        -- Client-side collapsed wall / open gate animation guard
+        if e.AnimState and type(e.AnimState.IsCurrentAnimation) == "function" then
+            local ok_b, is_b = pcall(e.AnimState.IsCurrentAnimation, e.AnimState, "broken")
+            if ok_b and is_b == true then return nil end
+            if pref:find("gate", 1, true) then
+                local ok_o, is_o = pcall(e.AnimState.IsCurrentAnimation, e.AnimState, "open")
+                if ok_o and is_o == true then return nil end
+                local ok_io, is_io = pcall(e.AnimState.IsCurrentAnimation, e.AnimState, "idle_open")
+                if ok_io and is_io == true then return nil end
+            end
+        end
+        return rad
+    end
+
+    function HS_M2.SyncGiWalls(dt_step, enabled)
+        local fnGiW = rawget(GLOBAL, "HyperSmooth_SetGiWalls")
+        if type(fnGiW) ~= "function" then return end
+        local gc = HS_CFG.gi_cache
+        if not enabled then
+            if gc.wall_cnt > 0 or gc.wall_px ~= nil then
+                gc.wall_cnt = 0
+                gc.wall_px = nil
+                gc.wall_pz = nil
+                gc.wall_accum = 999.0
+                pcall(fnGiW, 0)
+            end
+            return
+        end
+        local player = rawget(GLOBAL, "ThePlayer")
+        if not (player and player.Transform) then return end
+        local ok_p, px, _, pz = pcall(player.Transform.GetWorldPosition, player.Transform)
+        if not (ok_p and type(px) == "number" and type(pz) == "number") then return end
+
+        local dt_num = (type(dt_step) == "number" and dt_step > 0.0 and dt_step < 0.5) and dt_step or 999.0
+        gc.wall_accum = (gc.wall_accum or 999.0) + dt_num
+        local moved = (gc.wall_px == nil)
+            or (((px - gc.wall_px) * (px - gc.wall_px) + (pz - gc.wall_pz) * (pz - gc.wall_pz)) >= 2.25)
+        -- 4Hz steady (0.25s), 8Hz on player move >= 1.5m (0.125s)
+        if gc.wall_accum < 0.25 and not (moved and gc.wall_accum >= 0.125) then
+            return
+        end
+        gc.wall_accum = 0.0
+        gc.wall_px = px
+        gc.wall_pz = pz
+
+        local sim = rawget(GLOBAL, "TheSim")
+        local wx, wz, wr, wd2 = gc.w_x, gc.w_z, gc.w_r, gc.w_d2
+        local cnt = 0
+        local MAX_W = 128
+        if sim and sim.FindEntities then
+            local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 32, nil, HS_CFG.GI_WALL_CANT_TAGS, HS_CFG.GI_WALL_ONEOF_TAGS)
+            if ok_f and type(ents) == "table" then
+                for i = 1, #ents do
+                    local e = ents[i]
+                    local rad = HS_M2.ClassifyGiWall(e)
+                    if rad ~= nil then
+                        local ok_ep, ex, _, ez = pcall(e.Transform.GetWorldPosition, e.Transform)
+                        if ok_ep and type(ex) == "number" and type(ez) == "number" then
+                            local dx, dz = ex - px, ez - pz
+                            local d2 = dx * dx + dz * dz
+                            if cnt < MAX_W then
+                                cnt = cnt + 1
+                                local pos = cnt
+                                while pos > 1 and d2 < wd2[pos - 1] do
+                                    wx[pos]  = wx[pos - 1]
+                                    wz[pos]  = wz[pos - 1]
+                                    wr[pos]  = wr[pos - 1]
+                                    wd2[pos] = wd2[pos - 1]
+                                    pos = pos - 1
+                                end
+                                wx[pos], wz[pos], wr[pos], wd2[pos] = ex, ez, rad, d2
+                            elseif d2 < wd2[MAX_W] then
+                                local pos = MAX_W
+                                while pos > 1 and d2 < wd2[pos - 1] do
+                                    wx[pos]  = wx[pos - 1]
+                                    wz[pos]  = wz[pos - 1]
+                                    wr[pos]  = wr[pos - 1]
+                                    wd2[pos] = wd2[pos - 1]
+                                    pos = pos - 1
+                                end
+                                wx[pos], wz[pos], wr[pos], wd2[pos] = ex, ez, rad, d2
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        gc.wall_cnt = cnt
+        local unpack_fn = rawget(GLOBAL, "unpack")
+        if cnt > 0 and type(unpack_fn) == "function" then
+            local args = gc.wall_args
+            for i = 1, cnt do
+                local b = (i - 1) * 3
+                args[b + 1] = wx[i]
+                args[b + 2] = wz[i]
+                args[b + 3] = wr[i]
+            end
+            pcall(fnGiW, cnt, unpack_fn(args, 1, cnt * 3))
+        else
+            pcall(fnGiW, 0)
+        end
+    end
+
+    function HS_M2.SyncGiPipeline(dt_step, is_van, tn)
+        local fnGiCfg = rawget(GLOBAL, "HyperSmooth_SetGiConfig")
+        if type(fnGiCfg) ~= "function" then return end
+        if is_van or IsExternalBcasActive() or type(tn) ~= "table" then
+            pcall(fnGiCfg, 0, 0.0, 0.35, 0.85)
+            HS_M2.SyncGiLights(dt_step, false)
+            HS_M2.SyncGiWalls(dt_step, false)
+            return
+        end
+        local g_mode = ClampTuneValue("gi_mode", tn.gi_mode)
+        local g_str  = ClampTuneValue("gi_strength", tn.gi_strength)
+        if g_mode <= 0 or g_str <= 0.001 then
+            pcall(fnGiCfg, 0, 0.0, 0.35, 0.85)
+            HS_M2.SyncGiLights(dt_step, false)
+            HS_M2.SyncGiWalls(dt_step, false)
+            return
+        end
+        pcall(fnGiCfg, g_mode, g_str, 0.35, 0.85)
+        local need_l2 = (g_mode >= 2)
+        HS_M2.SyncGiLights(dt_step, need_l2)
+        HS_M2.SyncGiWalls(dt_step, need_l2)
+    end
 end
 
 local function IsGamePausedSafe()
@@ -2288,6 +2641,7 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                 studio_light_state.world_shadow_v2_active = false
             end
             HS_M2.SyncCanopyOccluders(dt_step, false)
+            HS_M2.SyncGiPipeline(dt_step, true, nil)
             if prev_v2 ~= nil and prev_v2 ~= studio_light_state.world_shadow_v2_active then
                 studio_light_state.world_shadow_v2_changed = true
             end
@@ -2460,6 +2814,7 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                 and (sh_den > 0.001)
                 and (canopy_val > 0.001)
             HS_M2.SyncCanopyOccluders(dt_step, gpu_canopy_active and (canopy_eff > 0.001))
+            HS_M2.SyncGiPipeline(dt_step, false, tn)
             if type(fnWr) == "function" then
                 pcall(fnWr,
                     ClampTuneValue("water_refl_str", tn.water_refl_str),
@@ -3950,6 +4305,7 @@ local function HasAnyCustomActive()
         or ClampTuneValue("vol_edge_fog", vis_tune.vol_edge_fog) > 0.001
         or ClampTuneValue("vol_ground_fog", vis_tune.vol_ground_fog) > 0.001
         or ClampTuneValue("vol_lightrays_everywhere", vis_tune.vol_lightrays_everywhere) > 0.5
+        or (ClampTuneValue("gi_mode", vis_tune.gi_mode) > 0 and ClampTuneValue("gi_strength", vis_tune.gi_strength) > 0.001)
 end
 
 local function SnapshotFlagsToCustom()
@@ -5189,43 +5545,45 @@ do
             tune      = BuildGalleryTune(1),
         },
         {
-            id        = "storybook",
+            id        = "handpainted_remaster",
             preset_id = 2,
-            zh        = "电影绘本",
-            en        = "Cinematic Storybook",
-            tag_zh    = "主力推荐 · 全3D光影",
-            tag_en    = "Signature · Full 3D",
-            desc_zh   = "官方实调主力档：绘本多光源受光、真日晷4通道影、物理湿面与 1024 倒影、清透海洋。",
-            desc_en   = "Signature studio look: painterly multi-light, 4-ch shadows, physical wet turf, 1024 refl & clean sea.",
+            zh        = "官方手绘重制",
+            en        = "Official Hand-Painted Remaster",
+            tag_zh    = "PBR中性 · L1全局光",
+            tag_en    = "PBR Neutral · L1 GI",
+            desc_zh   = "1:1 还原饥荒手绘本色与纯正黑位 + L1 暖光反弹全局光、真日晷4通道影、棚影柔化、物理雨地与 1024 倒影，2K 稳跑 200+ 帧。",
+            desc_en   = "True DST hand-painted palette (Khronos PBR Neutral) + L1 warm-bounce GI, sundial 4-ch shadows, canopy shade, wet BRDF & 1024 refl at 200+ FPS.",
             accent    = { 0.96, 0.76, 0.36 },
             flags     = CopyFlags(2),
             tune      = BuildGalleryTune(2),
         },
         {
-            id        = "crisp_daylight",
+            id        = "storybook",
             preset_id = 3,
-            zh        = "清透日系",
-            en        = "Crisp Daylight",
-            tag_zh    = "通透建家 · 基地晒太阳",
-            tag_en    = "Bright · Base Sun",
-            desc_zh   = "清亮白平衡 + 零暗角 + 全地皮基地阳光柱 + 轻盈柔影，建家跑图干净通透。",
-            desc_en   = "Clean bright daylight, zero vignette, all-turf base sunbeams & light shadows.",
+            zh        = "电影绘本",
+            en        = "Cinematic Storybook",
+            tag_zh    = "轻度AgX · 暖阳绘本",
+            tag_en    = "Mild AgX · Storybook",
+            desc_zh   = "轻度 AgX 电影胶片曲线 + 暖阳色温 + L1 暖光反弹全局光 + 全 3D 光影，浓墨重彩的绘本电影氛围。",
+            desc_en   = "Mild AgX storybook curve + warm golden balance + L1 warm-bounce GI & full 3D lighting.",
             accent    = { 0.48, 0.84, 1.00 },
             flags     = CopyFlags(2, { dark_clarity = false, clean_filter = false }),
             tune      = BuildGalleryTune(2, {
-                sharp = 0.55, ink = 0.50, sprite_detail = 0.35, ground_detail = 0.30,
-                bloom_str = 0.36, bloom_thresh = 0.68, bloom_knee = 0.28, bloom_warmth = 0.12, bloom_spread = 0.45, glow_tail = 0.18, god_rays = 0.18,
-                ao_str = 0.95, env_str = 0.92, surface_light = 0.68, shade_warm = 0.52, shade_contrast = 0.45, shade_cool = 0.56, shade_dark = 0.35,
-                shadow_density = 0.36, shadow_soft = 1.35, shadow_point_lights = 1, shadow_point_strength = 0.72,
-                shadow_weather = 0.75, shadow_moon_blue = 0.50,
-                vol_lightrays = 0.90, vol_lightrays_everywhere = 1, vol_cloud_shade = 0.75, vol_canopy_shade = 0.75,
-                vol_ground_fog = 0.00, vol_edge_fog = 0.65,
-                ocean_pbr = 0.68, ocean_sky_refl = 0.50, ocean_sun_glow = 0.15, ocean_hide_waves = 0, water_refl_str = 0.72,
-                wind_sway_enabled = 1, wind_sway_strength = 0.45, wind_wake_strength = 0.60, glint_str = 0.45,
-                vfx_fire_embers = 0.80, vfx_ambient_motes = 0.75, vfx_footsteps = 0.85, hitfeel_enabled = 1,
-                exposure = 0.04, temp = -0.06, tint = 0.01, contrast = 0.02, lightness = 0.01, gamma = 1.00,
-                sat = 1.04, vibrance = 0.14, filmic = 0.35, hl_desat = 0.20, sun_fill = 0.00, tonemap_mode = 0,
-                vignette = 0.00, grain = 0.00, vanilla_cc = 0.88, snow_cap = 0.80,
+                sharp = 0.65, ink = 0.55, sprite_detail = 0.40, ground_detail = 0.35,
+                bloom_str = 0.42, bloom_thresh = 0.65, bloom_knee = 0.30, bloom_chr = 0.10, bloom_prot = 0.88,
+                bloom_warmth = 0.32, bloom_spread = 0.48, bloom_compress = 0.20, glow_tail = 0.22, god_rays = 0.20,
+                ao_str = 1.10, env_str = 1.00, surface_light = 0.75, shade_warm = 0.58, shade_contrast = 0.52, shade_cool = 0.58, shade_dark = 0.45,
+                shadow_density = 0.45, shadow_length = 1.05, shadow_soft = 1.30, shadow_point_lights = 1, shadow_point_strength = 0.85,
+                shadow_weather = 0.75, shadow_moon_blue = 0.45, shadow_flash_lights = 1,
+                vol_lightrays = 1.00, vol_lightrays_everywhere = 0, vol_cloud_shade = 1.00, vol_canopy_shade = 0.90,
+                vol_ground_fog = 0.70, vol_edge_fog = 0.85,
+                ocean_pbr = 0.72, ocean_sky_refl = 0.48, ocean_sun_glow = 0.18, ocean_hide_waves = 0, water_refl_str = 0.78,
+                wind_sway_enabled = 1, wind_sway_strength = 0.55, wind_wake_strength = 0.70, glint_str = 0.48,
+                vfx_fire_embers = 1.05, vfx_ambient_motes = 0.80, vfx_footsteps = 1.00, hitfeel_enabled = 1,
+                exposure = 0.00, temp = 0.14, tint = -0.01, contrast = 0.04, lightness = 0.00, gamma = 1.00,
+                sat = 1.02, vibrance = 0.14, filmic = 0.60, hl_desat = 0.25, sun_fill = 0.00, tonemap_mode = 1,
+                gi_mode = 1, gi_strength = 0.80,
+                vignette = 0.08, grain = 0.00, vanilla_cc = 0.88, snow_cap = 0.95,
             }),
         },
         {
@@ -5233,10 +5591,10 @@ do
             preset_id = 3,
             zh        = "篝火暖夜",
             en        = "Cozy Firelight",
-            tag_zh    = "暖夜营地 · 强篝火投影",
-            tag_en    = "Warm Night · Fire",
-            desc_zh   = "琥珀暖夜调色 + 强 360° 篝火投影 + 升腾火星 + 暗夜洞穴提亮，营地氛围拉满。",
-            desc_en   = "Rich amber nights, bold 360-deg campfire shadows, embers & cave clarity.",
+            tag_zh    = "L2全局光 · 石墙挡火",
+            tag_en    = "L2 Radiance · Campfire",
+            desc_zh   = "琥珀暖夜 + L2 2D Radiance Cascades 实时全局光（石墙真实挡火光、门洞漏光）+ 强 360° 篝火投影。",
+            desc_en   = "Warm amber nights + L2 2D Radiance Cascades GI (walls block firelight, doorways spill glow) & bold 360-deg fire shadows.",
             accent    = { 1.00, 0.56, 0.30 },
             flags     = CopyFlags(2, { dark_clarity = true, clean_filter = false }),
             tune      = BuildGalleryTune(2, {
@@ -5252,6 +5610,7 @@ do
                 vfx_fire_embers = 1.20, vfx_ambient_motes = 0.80, vfx_footsteps = 0.90, hitfeel_enabled = 1,
                 exposure = 0.02, temp = 0.28, tint = -0.02, contrast = 0.05, lightness = 0.00, gamma = 0.98,
                 sat = 1.02, vibrance = 0.18, filmic = 0.55, hl_desat = 0.30, sun_fill = 0.00, tonemap_mode = 1,
+                gi_mode = 2, gi_strength = 0.90,
                 vignette = 0.10, grain = 0.00, vanilla_cc = 0.78,
             }),
         },
@@ -5260,10 +5619,10 @@ do
             preset_id = 3,
             zh        = "林间晨雾",
             en        = "Misty Canopy",
-            tag_zh    = "水中木光柱 · 轻雾镜海",
-            tag_en    = "Sunbeams · Mist",
-            desc_zh   = "全域水中木阳光柱 + 树冠斑驳影 + 受光薄雾 + PBR 镜面海与倒影，自然风光首选。",
-            desc_en   = "All-turf sunbeams, dappled canopy shade, lit mist & PBR mirror ocean.",
+            tag_zh    = "斑驳棚影 · L1全局光",
+            tag_en    = "Komorebi · L1 GI",
+            desc_zh   = "全域阳光柱 + 树冠斑驳棚影（木漏れ日）+ L1 暖光反弹全局光 + 受光薄雾与镜面海，自然风光首选。",
+            desc_en   = "All-turf sunbeams, dappled canopy Komorebi shade, L1 warm-bounce GI, lit mist & PBR mirror ocean.",
             accent    = { 0.46, 0.90, 0.62 },
             flags     = CopyFlags(2, { dark_clarity = false, clean_filter = false }),
             tune      = BuildGalleryTune(2, {
@@ -5279,6 +5638,7 @@ do
                 vfx_fire_embers = 1.00, vfx_ambient_motes = 1.00, vfx_footsteps = 0.95, hitfeel_enabled = 1,
                 exposure = 0.02, temp = 0.12, tint = 0.02, contrast = 0.02, lightness = 0.01, gamma = 1.00,
                 sat = 1.02, vibrance = 0.16, filmic = 0.50, hl_desat = 0.28, sun_fill = 0.00, tonemap_mode = 1,
+                gi_mode = 1, gi_strength = 0.75,
                 vignette = 0.06, grain = 0.00, vanilla_cc = 0.84,
             }),
         },
@@ -5288,7 +5648,7 @@ end
 function HS_SHARE.GetActiveBuiltinId()
     if current_visual_preset == 0 then return "vanilla" end
     if current_visual_preset == 1 then return "eyecare_hd" end
-    if current_visual_preset == 2 then return "storybook" end
+    if current_visual_preset == 2 then return "handpainted_remaster" end
     return HS_CFG.active_builtin_id
 end
 
@@ -9695,12 +10055,12 @@ local HOTKEY_ACTIONS = {
         local labels = ui_zh and {
             [0] = "画质 -> 原版纯净",
             [1] = "画质 -> 护眼高清",
-            [2] = "画质 -> 电影绘本",
+            [2] = "画质 -> 官方手绘重制",
             [3] = "画质 -> 自定义",
         } or {
             [0] = "Visual -> Vanilla",
             [1] = "Visual -> Eye-Care HD",
-            [2] = "Visual -> Cinematic",
+            [2] = "Visual -> Hand-Painted Remaster",
             [3] = "Visual -> Custom",
         }
         toast_msg = labels[current_visual_preset] or ((ui_zh and "画质 -> " or "Visual -> ") .. tostring(current_visual_preset))
@@ -9773,12 +10133,31 @@ HS_PanelApi = {
             HS_SHARE.current_scheme_name = ""
         elseif preset_id == 2 then
             if (HS_CFG.clarity_grade or 0) == 0 then HS_CFG.clarity_grade = 1 end
-            HS_CFG.active_builtin_id = "storybook"
+            HS_CFG.active_builtin_id = "handpainted_remaster"
             HS_SHARE.current_scheme_name = ""
         end
         visual_bench_timer = 12.0
         SyncToNativePlugin(true)
         hud_dirty_now = true
+    end,
+    SetGiMode = function(mode)
+        local m = tonumber(mode)
+        if type(m) ~= "number" then return false end
+        m = math.floor(m + 0.5)
+        if m < 0 then m = 0 elseif m > 2 then m = 2 end
+        if m > 0 and ClampTuneValue("gi_strength", GetActiveVisTune().gi_strength) <= 0.01 then
+            ApplyTuneValue("gi_strength", 0.75)
+        end
+        ApplyTuneValue("gi_mode", m)
+        local ui_zh = ResolveUiIsZh()
+        local names_zh = { [0] = "关闭", [1] = "L1 暖光反弹", [2] = "L2 实时全局光 (Radiance Cascades)" }
+        local names_en = { [0] = "Off", [1] = "L1 Warm Bounce", [2] = "L2 Radiance Cascades" }
+        toast_msg = ui_zh
+            and ("全局光照 GI -> " .. (names_zh[m] or tostring(m)))
+            or ("Global Illumination -> " .. (names_en[m] or tostring(m)))
+        toast_timer = 2.8
+        hud_dirty_now = true
+        return true
     end,
     SetClarityGrade = function(grade)
         if not ApplyClarityGrade(grade, true) then return false end
@@ -10281,6 +10660,28 @@ HS_PanelApi = {
             end
         end
 
+        local gi_stats = {
+            available = type(rawget(GLOBAL, "HyperSmooth_SetGiConfig")) == "function",
+            mode      = (current_visual_preset == 0) and 0 or ClampTuneValue("gi_mode", GetActiveVisTune().gi_mode),
+            active    = false,
+            l2_ready  = false,
+            gpu_ms    = 0.0,
+            lights    = 0,
+            walls     = 0,
+        }
+        local fnGiSt = rawget(GLOBAL, "HyperSmooth_GetGiStats")
+        if type(fnGiSt) == "function" then
+            local okG, gm, gact, gl2, ggms, glc, gwc = pcall(fnGiSt)
+            if okG then
+                gi_stats.mode     = type(gm) == "number" and gm or gi_stats.mode
+                gi_stats.active   = (gact == true or gact == 1)
+                gi_stats.l2_ready = (gl2 == true or gl2 == 1)
+                gi_stats.gpu_ms   = type(ggms) == "number" and ggms or 0.0
+                gi_stats.lights   = type(glc) == "number" and glc or 0
+                gi_stats.walls    = type(gwc) == "number" and gwc or 0
+            end
+        end
+
         return {
             preset            = current_visual_preset,
             flags             = GetActiveVisualFlags(),
@@ -10342,10 +10743,43 @@ HS_PanelApi = {
             clarity_grade     = (current_visual_preset == 0) and 0 or (HS_CFG.clarity_grade or 0),
             clarity_strength  = HS_CFG.clarity_strength or 1.00,
             clarity_stats     = clarity_stats,
+            gi_stats          = gi_stats,
             prof_state        = HS_PROF_STATE,
         }
     end,
 }
+
+rawset(GLOBAL, "c_hsgi", function(mode, strength)
+    local ui_zh = ResolveUiIsZh()
+    if mode == nil and strength == nil then
+        local snap = HS_PanelApi.GetSnapshot()
+        local gs = snap.gi_stats or {}
+        local tn = snap.tune or {}
+        local m = ClampTuneValue("gi_mode", tn.gi_mode)
+        local s = ClampTuneValue("gi_strength", tn.gi_strength)
+        local names_zh = { [0] = "关闭 (0)", [1] = "L1 暖光反弹 (1)", [2] = "L2 实时全局光 (2)" }
+        local names_en = { [0] = "Off (0)", [1] = "L1 Warm Bounce (1)", [2] = "L2 Radiance Cascades (2)" }
+        GLOBAL.print(string.format(
+            ui_zh
+                and "[HyperShade GI] 模式=%s | 强度=%.0f%% | 运行=%s | L2就绪=%s | 耗时=%.2fms | 光源=%d | 墙体=%d | 用法: c_hsgi(0|1|2, [0.0..1.5])"
+                or "[HyperShade GI] mode=%s | Str=%.0f%% | active=%s | L2Ready=%s | GPU=%.2fms | Lights=%d | Walls=%d | usage: c_hsgi(0|1|2, [0.0..1.5])",
+            ui_zh and (names_zh[m] or tostring(m)) or (names_en[m] or tostring(m)),
+            s * 100.0,
+            (gs.active == true) and "ON" or "OFF",
+            (gs.l2_ready == true) and "YES" or "NO",
+            gs.gpu_ms or 0.0,
+            gs.lights or 0,
+            gs.walls or 0))
+        return m
+    end
+    if type(strength) == "number" then
+        HS_PanelApi.SetTune("gi_strength", strength)
+    end
+    if mode ~= nil then
+        HS_PanelApi.SetGiMode(mode)
+    end
+    return ClampTuneValue("gi_mode", GetActiveVisTune().gi_mode)
+end)
 
 rawset(GLOBAL, "c_hsclarity", function(grade, strength)
     local ui_zh = ResolveUiIsZh()

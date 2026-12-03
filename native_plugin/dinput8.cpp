@@ -61,6 +61,7 @@
 #include "sprite_batcher.h"
 #include "ui_batcher.h"
 #include "world_shadow_engine.h"
+#include "world_gi_engine.h"
 #include "crash_detective.h"
 #include "water_reflection_engine.h"
 #include "hardware_tier.h"
@@ -546,6 +547,18 @@ struct CanopyStageTable {
 SRWLOCK               g_canopyLock = SRWLOCK_INIT;
 CanopyStageTable      g_canopyStage{};
 std::atomic<uint32_t> g_canopyStageGen{1};
+
+// M4 World Global Illumination (L1 Screen-Space Warm Bounce + L2 2D Radiance Cascades)
+SRWLOCK                 g_giStateLock = SRWLOCK_INIT;
+hs_world_gi::GiConfig   g_giStage{};
+std::atomic<uint32_t>   g_giStateGen{1};
+std::atomic<int>        g_giMode{0};
+std::atomic<float>      g_giStrength{0.0f};
+std::atomic<bool>       g_giActive{false};
+std::atomic<bool>       g_giL2Ready{false};
+std::atomic<uint32_t>   g_giGpuUs{0u};
+std::atomic<uint32_t>   g_giLightCount{0u};
+std::atomic<uint32_t>   g_giWallCount{0u};
 
 // v2.9.5-B Pure Client-Side Combat Hit-Feel Engine (B1 Hit-Stop, B2 Recoil/Squash, B3 Additive Flash, B5 GPU VFX)
 hs_combat::CombatImpactEngine g_combatImpact;
@@ -9348,6 +9361,12 @@ static thread_local TlLookCaptureState tl_lookCap;
 
 static thread_local hs_gpu_clarity::GpuClarityEngine tl_gpuClarity;
 static thread_local uint32_t tl_gpuClarityOpsGen = 0u;
+static thread_local hs_world_gi::WorldGiEngine tl_worldGi;
+static thread_local uint32_t tl_giOpsGen = 0u;
+static thread_local uint32_t tl_giCachedGen = 0u;
+static thread_local hs_world_gi::GiConfig tl_giCachedCfg{};
+static thread_local bool tl_giL1AppliedThisFrame = false;
+static thread_local bool tl_giL2AppliedThisFrame = false;
 static thread_local hs_klei_fastpath::KleiRenderFastPath tl_kleiFastPath;
 static thread_local uint32_t tl_kleiFastOpsGen = 0u;
 
@@ -9426,6 +9445,197 @@ static inline void GpuClarityOnPostDraw() {
         tl_worldPostW = tl_curVp[2];
         tl_worldPostH = tl_curVp[3];
     }
+}
+
+static inline const hs_world_gi::GiConfig& GetCachedGiConfig() {
+    const uint32_t gen = g_giStateGen.load(std::memory_order_acquire);
+    if (tl_giCachedGen != gen) {
+        AcquireSRWLockShared(&g_giStateLock);
+        tl_giCachedCfg = g_giStage;
+        ReleaseSRWLockShared(&g_giStateLock);
+        tl_giCachedGen = gen;
+    }
+    return tl_giCachedCfg;
+}
+
+static inline void SyncWorldGiEngine() {
+    const uint32_t gen = g_wsOpsGen.load(std::memory_order_acquire);
+    if (tl_giOpsGen != gen || gen == 0u) {
+        hs_world_gi::GlGiOps ops{};
+        ops.glGenFramebuffers          = g_fnGlGenFramebuffers;
+        ops.glDeleteFramebuffers       = g_fnGlDeleteFramebuffers;
+        ops.glBindFramebuffer          = g_origGlBindFramebuffer; // RAW unmasked FBO bind!
+        ops.glFramebufferTexture2D     = g_fnGlFramebufferTexture2D;
+        ops.glCheckFramebufferStatus   = g_fnGlCheckFramebufferStatus;
+        ops.glBlitFramebuffer          = g_fnGlBlitFramebuffer;
+        ops.glGenTextures              = g_fnGlGenTextures;
+        ops.glDeleteTextures           = g_origGlDeleteTextures;
+        ops.glActiveTexture            = g_origGlActiveTexture;
+        ops.glBindTexture              = g_origGlBindTexture;
+        ops.glTexImage2D               = g_origGlTexImage2D;
+        ops.glTexStorage2D             = g_fnGlTexStorage2D;
+        ops.glTexParameteri            = g_origGlTexParameteri;
+        ops.glCreateShader             = g_fnGlCreateShader;
+        ops.glShaderSource             = g_origGlShaderSource;
+        ops.glCompileShader            = g_fnGlCompileShader;
+        ops.glGetShaderiv              = g_fnGlGetShaderiv;
+        ops.glGetShaderInfoLog         = g_fnGlGetShaderInfoLog;
+        ops.glDeleteShader             = g_fnGlDeleteShader;
+        ops.glCreateProgram            = g_fnGlCreateProgram;
+        ops.glAttachShader             = g_origGlAttachShader;
+        ops.glBindAttribLocation       = g_fnGlBindAttribLocation;
+        ops.glLinkProgram              = g_origGlLinkProgram;
+        ops.glGetProgramiv             = g_fnGlGetProgramiv;
+        ops.glGetProgramInfoLog        = g_fnGlGetProgramInfoLog;
+        ops.glDeleteProgram            = g_origGlDeleteProgram;
+        ops.glUseProgram               = g_origGlUseProgram;
+        ops.glGetUniformLocation       = g_fnGlGetUniformLocation;
+        ops.glUniform1i                = g_origGlUniform1i;
+        ops.glUniform4f                = g_fnGlUniform4f;
+        ops.glUniform4fv               = g_origGlUniform4fv ? g_origGlUniform4fv : g_fnGlUniform4fv;
+        ops.glUniformMatrix4fv         = g_origGlUniformMatrix4fv;
+        ops.glGenBuffers               = g_fnGlGenBuffers;
+        ops.glDeleteBuffers            = g_origGlDeleteBuffers;
+        ops.glBindBuffer               = g_origGlBindBuffer;
+        ops.glBufferData               = g_origGlBufferData ? g_origGlBufferData : g_fnGlBufferData;
+        ops.glEnableVertexAttribArray  = g_origGlEnableVertexAttribArray;
+        ops.glDisableVertexAttribArray = g_origGlDisableVertexAttribArray;
+        ops.glVertexAttribPointer      = g_origGlVertexAttribPointer;
+        ops.glDrawArrays               = g_origGlDrawArrays;
+        ops.glViewport                 = g_origGlViewport;
+        ops.glEnable                   = g_origGlEnable;
+        ops.glDisable                  = g_origGlDisable;
+        ops.glIsEnabled                = g_fnGlIsEnabled;
+        ops.glBlendFunc                = g_origGlBlendFunc;
+        ops.glBlendFuncSeparate        = g_fnGlBlendFuncSeparate;
+        ops.glBlendEquation            = g_origGlBlendEquation;
+        ops.glBlendEquationSeparate    = g_fnGlBlendEquationSeparate;
+        ops.glDepthMask                = g_origGlDepthMask;
+        ops.glColorMask                = g_origGlColorMask;
+        ops.glGetIntegerv              = g_fnGlGetIntegerv;
+        ops.glDispatchCompute          = g_fnGlDispatchCompute;
+        ops.glMemoryBarrier            = g_fnGlMemoryBarrier;
+        ops.glBindImageTexture         = g_fnGlBindImageTexture;
+        ops.glGenQueries               = g_fnGlGenQueries;
+        ops.glDeleteQueries            = g_fnGlDeleteQueries;
+        ops.glBeginQuery               = g_fnGlBeginQuery;
+        ops.glEndQuery                 = g_fnGlEndQuery;
+        ops.glGetQueryObjectiv         = g_fnGlGetQueryObjectiv;
+        ops.glGetQueryObjectui64v      = g_fnGlGetQueryObjectui64v;
+        ops.logFn                      = &WorldShadowLogBridge;
+        const bool isNat = g_nativeGlActive.load(std::memory_order_acquire);
+        const bool compSup = g_gpuClaritySupported.load(std::memory_order_acquire);
+        tl_worldGi.SetOps(ops, isNat, compSup);
+        tl_giOpsGen = gen;
+    }
+}
+
+static inline hs_world_gi::SavedAttrib0 BuildGiSavedAttrib0() noexcept {
+    hs_sprite_batch::AttribState a0{};
+    bool a0En = false;
+    tl_spriteBatcher.GetAttribState(0u, a0, a0En);
+    hs_world_gi::SavedAttrib0 out{};
+    out.enabled    = a0En;
+    out.valid      = a0.valid;
+    out.size       = a0.size;
+    out.type       = a0.type;
+    out.normalized = a0.normalized;
+    out.stride     = a0.stride;
+    out.pointer    = a0.pointer;
+    out.buffer     = a0.buffer;
+    return out;
+}
+
+static inline void EnsureWorldGiL2Composite() {
+    if (tl_giL2AppliedThisFrame) return;
+    const int mode = g_giMode.load(std::memory_order_relaxed);
+    const float str = g_giStrength.load(std::memory_order_relaxed);
+    if (mode < 2 || str <= 0.001f) return;
+    if (!tl_worldShadow.IsInsideWorldPass(tl_curBoundFbo) || !tl_worldShadow.HasCurPV()) return;
+    tl_giL2AppliedThisFrame = true;
+
+    const auto& gcfg = GetCachedGiConfig();
+    if (gcfg.lightCount == 0u) {
+        return;
+    }
+
+    if (tl_spriteBatcher.HasPending()) {
+        tl_spriteBatcher.Flush(hs_sprite_batch::FlushReason::State);
+    }
+    tl_spriteBatcher.EndStickyBatchSession();
+    FlushDeferredWorldShadowsIfPending();
+    CommitLazyBatchBindings();
+    SyncWorldGiEngine();
+
+    const uint32_t primaryFbo = ResolveActualCurrentFbo();
+    const auto& scfg = GetCachedShadowConfig();
+    const float camX = tl_worldShadow.HasCamCenter() ? tl_worldShadow.CamCenterX()
+                                                     : (scfg.hasLuaCam ? scfg.luaCamX : 0.0f);
+    const float camZ = tl_worldShadow.HasCamCenter() ? tl_worldShadow.CamCenterZ()
+                                                     : (scfg.hasLuaCam ? scfg.luaCamZ : 0.0f);
+    uint32_t shTex = 0u;
+    float shBounds[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (tl_worldShadow.HasShadowHeight()) {
+        shTex = tl_worldShadow.ShadowHeightTex();
+        tl_worldShadow.GetShadowHeightBounds(shBounds);
+    }
+    static thread_local uint32_t tl_giL2TimerFrame = 0u;
+    const bool extQueryOpen = (g_extProfCount.load(std::memory_order_relaxed) > 0u) && tl_extProf.queryOpen;
+    const bool sampleTimer = !extQueryOpen && ((tl_giL2TimerFrame++ & 7u) == 0u);
+    const auto a0 = BuildGiSavedAttrib0();
+
+    const bool ran = tl_worldGi.RunL2WorldGround(
+        primaryFbo, tl_curVp, tl_worldShadow.CurPV(), camX, camZ,
+        shTex, shBounds, gcfg, a0, sampleTimer);
+    if (ran) {
+        tl_glCache.ResetBindingsOnly();
+        ClearLazyBatchBindings();
+    }
+    g_giActive.store(tl_worldGi.IsActive(), std::memory_order_relaxed);
+    g_giL2Ready.store(tl_worldGi.IsL2Ready(), std::memory_order_relaxed);
+    g_giGpuUs.store(static_cast<uint32_t>(tl_worldGi.LastGpuMs() * 1000.0f), std::memory_order_relaxed);
+}
+
+static inline void RunGiPreUiIfNeeded(bool fromSwap = false) {
+    if (!tl_worldPostSeenThisFrame || tl_giL1AppliedThisFrame) return;
+    tl_giL1AppliedThisFrame = true;
+    const int mode = g_giMode.load(std::memory_order_relaxed);
+    const float str = g_giStrength.load(std::memory_order_relaxed);
+    if (mode < 1 || str <= 0.001f) {
+        tl_worldGi.ReleaseIfIdle();
+        g_giActive.store(false, std::memory_order_relaxed);
+        g_giGpuUs.store(0u, std::memory_order_relaxed);
+        return;
+    }
+    SyncWorldGiEngine();
+    FlushSpriteBatchIfPending(hs_sprite_batch::FlushReason::End);
+    tl_spriteBatcher.EndStickyBatchSession();
+    FlushDeferredWorldShadowsIfPending();
+    CommitLazyBatchBindings();
+    const auto& tls = HotTls();
+    if (tls.ui->EnsureDstProgramBound()) {
+        tls.glc->curProgram = tls.ui->CurrentProgramId();
+    }
+    const uint32_t curActualFbo = ResolveActualCurrentFbo();
+    const uint32_t targetFbo = fromSwap ? GetDxgiFlip().OffscreenFbo() : curActualFbo;
+    const bool validCurVp = (!fromSwap && tl_curVp[0] == 0 && tl_curVp[1] == 0 && tl_curVp[2] >= 64 && tl_curVp[3] >= 64);
+    const int32_t targetW = validCurVp ? tl_curVp[2] : tl_worldPostW;
+    const int32_t targetH = validCurVp ? tl_curVp[3] : tl_worldPostH;
+
+    static thread_local uint32_t tl_giL1TimerFrame = 0u;
+    const bool extQueryOpen = (g_extProfCount.load(std::memory_order_relaxed) > 0u) && tl_extProf.queryOpen;
+    const bool sampleTimer = !extQueryOpen && ((tl_giL1TimerFrame++ & 7u) == 0u);
+    const auto a0 = BuildGiSavedAttrib0();
+    const auto& gcfg = GetCachedGiConfig();
+
+    const bool ran = tl_worldGi.RunL1PreUi(targetFbo, targetW, targetH, gcfg, a0, sampleTimer);
+    if (ran) {
+        tl_glCache.ResetBindingsOnly();
+        ClearLazyBatchBindings();
+    }
+    g_giActive.store(tl_worldGi.IsActive(), std::memory_order_relaxed);
+    g_giL2Ready.store(tl_worldGi.IsL2Ready(), std::memory_order_relaxed);
+    g_giGpuUs.store(static_cast<uint32_t>(tl_worldGi.LastGpuMs() * 1000.0f), std::memory_order_relaxed);
 }
 
 static inline void RunGpuClarityPreUiIfNeeded(bool fromSwap = false) {
@@ -11023,6 +11233,7 @@ static uint32_t WINAPI HookEglMakeCurrent(void* dpy, void* draw, void* read, voi
             tl_combatVfx.ResetContext(true);
             tl_lookCap.OnContextReset();
             tl_gpuClarity.OnContextReset(true);
+            tl_worldGi.OnContextReset(true);
             if (GetDxgiFlip().IsActive()) {
                 GetDxgiFlip().ReleaseGlResources(true);
             }
@@ -11040,6 +11251,7 @@ static uint32_t WINAPI HookEglMakeCurrent(void* dpy, void* draw, void* read, voi
             tl_combatVfx.ResetContext(false);
             tl_lookCap.OnContextReset();
             tl_gpuClarity.OnContextReset(false);
+            tl_worldGi.OnContextReset(false);
             g_vbPool.ResetAndRelease(false);
         }
     }
@@ -11223,12 +11435,17 @@ static uint32_t WINAPI HookEglSwapBuffers(void* dpy, void* surface) {
     if (g_extProfCount.load(std::memory_order_acquire) > 0u) {
         tl_extProf.DrainAllActive();
     }
+    if (tl_worldPostSeenThisFrame && !tl_giL1AppliedThisFrame) {
+        RunGiPreUiIfNeeded(true);
+    }
     if (tl_worldPostSeenThisFrame && !tl_gpuClarityAppliedThisFrame) {
         RunGpuClarityPreUiIfNeeded(true);
     }
     LookCaptureOnSwapBuffers();
     tl_worldPostSeenThisFrame = false;
     tl_gpuClarityAppliedThisFrame = false;
+    tl_giL1AppliedThisFrame = false;
+    tl_giL2AppliedThisFrame = false;
     const int64_t t0 = NowQpc();
     if (tl_rtFrameStartQpc != 0 && t0 > tl_rtFrameStartQpc && g_qpcToUs > 0.0) {
         const double rtUs = static_cast<double>(t0 - tl_rtFrameStartQpc) * g_qpcToUs;
@@ -12203,6 +12420,7 @@ static inline bool TryHandleSpriteBatchDraw(const RtHotTlsPointers& tls,
         if (fc.anyShadow && tls.ws->NeedsCompositeOrBeginWrite(tl_curBoundFbo, *fc.scfg)) {
             EnsureShadowCompositeAndBeginWrite(*fc.scfg);
         }
+        EnsureWorldGiL2Composite();
         if (fc.anyRefl && tls.wr->NeedsBeginWrite(tl_curBoundFbo, *fc.rcfg)) {
             EnsureWaterReflBeginWrite(*fc.rcfg);
         }
@@ -12379,6 +12597,9 @@ static inline bool ShouldBypassHeavyDrawHooks() noexcept {
     return !g_optSpriteBatch.load(std::memory_order_relaxed) &&
            g_visualClarityGrade.load(std::memory_order_relaxed) < 2 &&
            !g_gpuClarityActive.load(std::memory_order_relaxed) &&
+           (g_giMode.load(std::memory_order_relaxed) == 0 ||
+            g_giStrength.load(std::memory_order_relaxed) <= 0.001f) &&
+           !g_giActive.load(std::memory_order_relaxed) &&
            g_hd2dMasterStr.load(std::memory_order_relaxed) <= 0.001f &&
            g_hd2dShadowDensity.load(std::memory_order_relaxed) <= 0.001f &&
            g_hd2dPointLightCount.load(std::memory_order_relaxed) == 0u &&
@@ -12394,8 +12615,13 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
         if (g_origGlDrawArrays) g_origGlDrawArrays(mode, first, count);
         return;
     }
-    if (tl_curLookProgRole == 2u && tl_curBoundFbo == 0u && tl_worldPostSeenThisFrame && !tl_gpuClarityAppliedThisFrame) {
-        RunGpuClarityPreUiIfNeeded(false);
+    if (tl_curLookProgRole == 2u && tl_curBoundFbo == 0u && tl_worldPostSeenThisFrame) {
+        if (!tl_giL1AppliedThisFrame) {
+            RunGiPreUiIfNeeded(false);
+        }
+        if (!tl_gpuClarityAppliedThisFrame) {
+            RunGpuClarityPreUiIfNeeded(false);
+        }
     }
     if (g_lookMatcher.IsCaptureArmed()) {
         LookCaptureOnPreDraw();
@@ -12483,6 +12709,7 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
                     mirrorEntZ   = mat[14];
                 }
             }
+            EnsureWorldGiL2Composite();
             if (fc.anyRefl) {
                 if (tls.wr->NeedsBeginWrite(tl_curBoundFbo, rcfg)) {
                     EnsureWaterReflBeginWrite(rcfg);
@@ -12556,8 +12783,13 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
         if (g_origGlDrawElements) g_origGlDrawElements(mode, count, type, indices);
         return;
     }
-    if (tl_curLookProgRole == 2u && tl_curBoundFbo == 0u && tl_worldPostSeenThisFrame && !tl_gpuClarityAppliedThisFrame) {
-        RunGpuClarityPreUiIfNeeded(false);
+    if (tl_curLookProgRole == 2u && tl_curBoundFbo == 0u && tl_worldPostSeenThisFrame) {
+        if (!tl_giL1AppliedThisFrame) {
+            RunGiPreUiIfNeeded(false);
+        }
+        if (!tl_gpuClarityAppliedThisFrame) {
+            RunGpuClarityPreUiIfNeeded(false);
+        }
     }
     if (g_lookMatcher.IsCaptureArmed()) {
         LookCaptureOnPreDraw();
@@ -12645,6 +12877,7 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
                     mirrorEntZ   = mat[14];
                 }
             }
+            EnsureWorldGiL2Composite();
             if (fc.anyRefl) {
                 if (tls.wr->NeedsBeginWrite(tl_curBoundFbo, rcfg)) {
                     EnsureWaterReflBeginWrite(rcfg);
@@ -18045,6 +18278,201 @@ int LuaHyperSmoothSetCanopyOccluders(void* L) {
     return 1;
 }
 
+// M4: HyperSmooth_SetGiConfig(mode, strength, l1Bounce, l2Bounce)
+//   mode: 0=Off, 1=L1 Screen-Space Warm Bounce, 2=L2 2D Radiance Cascades (auto-fallback to L1)
+int LuaHyperSmoothSetGiConfig(void* L) {
+    if (!g_luaToNumber) return 0;
+    g_luaBridgeActive.store(1, std::memory_order_release);
+    auto clampF = [](float v, float lo, float hi) {
+        if (!std::isfinite(v) || !(v >= lo)) return lo;
+        if (v > hi) return hi;
+        return v;
+    };
+    const double rawMode = g_luaToNumber(L, 1);
+    int mode = 0;
+    if (std::isfinite(rawMode)) {
+        mode = std::clamp(static_cast<int>(std::lround(rawMode)), 0, 2);
+    }
+    const float str = clampF(static_cast<float>(g_luaToNumber(L, 2)), 0.0f, 2.0f);
+    const double rawL1 = g_luaToNumber(L, 3);
+    const double rawL2 = g_luaToNumber(L, 4);
+    const bool omittedBounceArgs = (!std::isfinite(rawL1) || rawL1 <= 0.0) &&
+                                   (!std::isfinite(rawL2) || rawL2 <= 0.0);
+    const float l1B = omittedBounceArgs ? 0.35f : clampF(static_cast<float>(rawL1), 0.0f, 2.0f);
+    const float l2B = omittedBounceArgs ? 0.85f : clampF(static_cast<float>(rawL2), 0.0f, 2.0f);
+
+    bool changed = false;
+    AcquireSRWLockExclusive(&g_giStateLock);
+    if (g_giStage.mode != mode ||
+        fabsf(g_giStage.strength - str) > 1e-4f ||
+        fabsf(g_giStage.l1Bounce - l1B) > 1e-4f ||
+        fabsf(g_giStage.l2Bounce - l2B) > 1e-4f) {
+        g_giStage.mode     = mode;
+        g_giStage.strength = str;
+        g_giStage.l1Bounce = l1B;
+        g_giStage.l2Bounce = l2B;
+        changed = true;
+    }
+    ReleaseSRWLockExclusive(&g_giStateLock);
+    g_giMode.store(mode, std::memory_order_relaxed);
+    g_giStrength.store(str, std::memory_order_relaxed);
+    if (changed) {
+        g_giStateGen.fetch_add(1u, std::memory_order_release);
+    }
+    return 0;
+}
+
+// M4: HyperSmooth_SetGiLights(count, x0, z0, r0, cr0, cg0, cb0, int0, ...) -> acceptedCount (max 32)
+int LuaHyperSmoothSetGiLights(void* L) {
+    if (!g_luaToNumber || !g_luaPushNumber) return 0;
+    g_luaBridgeActive.store(1, std::memory_order_release);
+    auto clampF = [](float v, float lo, float hi) {
+        if (!std::isfinite(v) || !(v >= lo)) return lo;
+        if (v > hi) return hi;
+        return v;
+    };
+    const double rawCnt = g_luaToNumber(L, 1);
+    uint32_t reqCnt = 0u;
+    if (std::isfinite(rawCnt) && rawCnt >= 1.0) {
+        const uint32_t u = static_cast<uint32_t>(rawCnt);
+        reqCnt = (u <= hs_world_gi::kMaxGiLights) ? u : hs_world_gi::kMaxGiLights;
+    }
+    hs_world_gi::GiLight outLights[hs_world_gi::kMaxGiLights]{};
+    uint32_t accepted = 0u;
+    for (uint32_t i = 0u; i < reqCnt; ++i) {
+        const int base = 2 + static_cast<int>(i) * 7;
+        const float wx  = static_cast<float>(g_luaToNumber(L, base + 0));
+        const float wz  = static_cast<float>(g_luaToNumber(L, base + 1));
+        const float rad = clampF(static_cast<float>(g_luaToNumber(L, base + 2)), 0.35f, 4.0f);
+        const float cr  = clampF(static_cast<float>(g_luaToNumber(L, base + 3)), 0.0f, 3.0f);
+        const float cg  = clampF(static_cast<float>(g_luaToNumber(L, base + 4)), 0.0f, 3.0f);
+        const float cb  = clampF(static_cast<float>(g_luaToNumber(L, base + 5)), 0.0f, 3.0f);
+        const float inten = clampF(static_cast<float>(g_luaToNumber(L, base + 6)), 0.0f, 6.0f);
+        if (!std::isfinite(wx) || !std::isfinite(wz) || inten <= 0.001f) {
+            continue;
+        }
+        outLights[accepted].wx        = wx;
+        outLights[accepted].wz        = wz;
+        outLights[accepted].radius    = rad;
+        outLights[accepted].r         = cr;
+        outLights[accepted].g         = cg;
+        outLights[accepted].b         = cb;
+        outLights[accepted].intensity = inten;
+        ++accepted;
+    }
+    bool changed = false;
+    AcquireSRWLockExclusive(&g_giStateLock);
+    if (g_giStage.lightCount != accepted) {
+        changed = true;
+    } else {
+        for (uint32_t i = 0u; i < accepted; ++i) {
+            const auto& a = g_giStage.lights[i];
+            const auto& b = outLights[i];
+            if (fabsf(a.wx - b.wx) > 1e-2f || fabsf(a.wz - b.wz) > 1e-2f ||
+                fabsf(a.radius - b.radius) > 1e-2f || fabsf(a.intensity - b.intensity) > 1e-2f ||
+                fabsf(a.r - b.r) > 1e-2f || fabsf(a.g - b.g) > 1e-2f || fabsf(a.b - b.b) > 1e-2f) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed) {
+        g_giStage.lightCount = accepted;
+        if (accepted > 0u) {
+            std::memcpy(g_giStage.lights, outLights,
+                        static_cast<size_t>(accepted) * sizeof(hs_world_gi::GiLight));
+        }
+    }
+    ReleaseSRWLockExclusive(&g_giStateLock);
+    g_giLightCount.store(accepted, std::memory_order_relaxed);
+    if (changed) {
+        g_giStateGen.fetch_add(1u, std::memory_order_release);
+    }
+    g_luaPushNumber(L, static_cast<double>(accepted));
+    return 1;
+}
+
+// M4: HyperSmooth_SetGiWalls(count, x0, z0, radius0, ...) -> acceptedCount (max 128)
+int LuaHyperSmoothSetGiWalls(void* L) {
+    if (!g_luaToNumber || !g_luaPushNumber) return 0;
+    g_luaBridgeActive.store(1, std::memory_order_release);
+    auto clampF = [](float v, float lo, float hi) {
+        if (!std::isfinite(v) || !(v >= lo)) return lo;
+        if (v > hi) return hi;
+        return v;
+    };
+    const double rawCnt = g_luaToNumber(L, 1);
+    uint32_t reqCnt = 0u;
+    if (std::isfinite(rawCnt) && rawCnt >= 1.0) {
+        const uint32_t u = static_cast<uint32_t>(rawCnt);
+        reqCnt = (u <= hs_world_gi::kMaxGiWalls) ? u : hs_world_gi::kMaxGiWalls;
+    }
+    hs_world_gi::GiWall outWalls[hs_world_gi::kMaxGiWalls]{};
+    uint32_t accepted = 0u;
+    for (uint32_t i = 0u; i < reqCnt; ++i) {
+        const int base = 2 + static_cast<int>(i) * 3;
+        const float wx  = static_cast<float>(g_luaToNumber(L, base + 0));
+        const float wz  = static_cast<float>(g_luaToNumber(L, base + 1));
+        const float rad = clampF(static_cast<float>(g_luaToNumber(L, base + 2)), 0.25f, 3.0f);
+        if (!std::isfinite(wx) || !std::isfinite(wz)) {
+            continue;
+        }
+        outWalls[accepted].wx     = wx;
+        outWalls[accepted].wz     = wz;
+        outWalls[accepted].radius = rad;
+        ++accepted;
+    }
+    bool changed = false;
+    AcquireSRWLockExclusive(&g_giStateLock);
+    if (g_giStage.wallCount != accepted) {
+        changed = true;
+    } else {
+        for (uint32_t i = 0u; i < accepted; ++i) {
+            const auto& a = g_giStage.walls[i];
+            const auto& b = outWalls[i];
+            if (fabsf(a.wx - b.wx) > 1e-2f || fabsf(a.wz - b.wz) > 1e-2f ||
+                fabsf(a.radius - b.radius) > 1e-2f) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed) {
+        g_giStage.wallCount = accepted;
+        if (accepted > 0u) {
+            std::memcpy(g_giStage.walls, outWalls,
+                        static_cast<size_t>(accepted) * sizeof(hs_world_gi::GiWall));
+        }
+    }
+    ReleaseSRWLockExclusive(&g_giStateLock);
+    g_giWallCount.store(accepted, std::memory_order_relaxed);
+    if (changed) {
+        g_giStateGen.fetch_add(1u, std::memory_order_release);
+    }
+    g_luaPushNumber(L, static_cast<double>(accepted));
+    return 1;
+}
+
+// M4: HyperSmooth_GetGiStats() -> mode, active, l2Ready, lastGpuMs, lightCount, wallCount
+int LuaHyperSmoothGetGiStats(void* L) {
+    if (!g_luaPushNumber) return 0;
+    g_luaBridgeActive.store(1, std::memory_order_release);
+    auto pushBool = [&](bool v) {
+        if (g_luaPushBoolean) {
+            g_luaPushBoolean(L, v ? 1 : 0);
+        } else {
+            g_luaPushNumber(L, v ? 1.0 : 0.0);
+        }
+    };
+    g_luaPushNumber(L, static_cast<double>(g_giMode.load(std::memory_order_relaxed)));
+    pushBool(g_giActive.load(std::memory_order_relaxed));
+    pushBool(g_giL2Ready.load(std::memory_order_relaxed));
+    g_luaPushNumber(L, static_cast<double>(g_giGpuUs.load(std::memory_order_relaxed)) * 0.001);
+    g_luaPushNumber(L, static_cast<double>(g_giLightCount.load(std::memory_order_relaxed)));
+    g_luaPushNumber(L, static_cast<double>(g_giWallCount.load(std::memory_order_relaxed)));
+    return 6;
+}
+
 // v2.9.5 M3: HyperSmooth_SetWaterRefl(strength, rippleAmp, lengthScale) -> ready, lastFrameDraws
 int LuaHyperSmoothSetWaterRefl(void* L) {
     if (!g_luaToNumber || !g_luaPushBoolean || !g_luaPushNumber) return 0;
@@ -19421,6 +19849,10 @@ void RegisterHyperSmoothLuaApi(void* L) {
     reg("HyperSmooth_SetPointLightsEx", &LuaHyperSmoothSetPointLightsEx);
     reg("HyperSmooth_SetSundialLighting", &LuaHyperSmoothSetSundialLighting);
     reg("HyperSmooth_SetCanopyOccluders", &LuaHyperSmoothSetCanopyOccluders);
+    reg("HyperSmooth_SetGiConfig", &LuaHyperSmoothSetGiConfig);
+    reg("HyperSmooth_SetGiLights", &LuaHyperSmoothSetGiLights);
+    reg("HyperSmooth_SetGiWalls", &LuaHyperSmoothSetGiWalls);
+    reg("HyperSmooth_GetGiStats", &LuaHyperSmoothGetGiStats);
     reg("HyperSmooth_SetWaterRefl", &LuaHyperSmoothSetWaterRefl);
     reg("HyperSmooth_SetOceanPbr", &LuaHyperSmoothSetOceanPbr);
     reg("HyperSmooth_SetWindField", &LuaHyperSmoothSetWindField);
@@ -19518,6 +19950,23 @@ void HookLuaOpenLibs(void* L) {
         ReleaseSRWLockExclusive(&g_hd2dStateLock);
         g_hd2dMasterStr.store(0.0f, std::memory_order_relaxed);
         g_hd2dShadowDensity.store(0.0f, std::memory_order_relaxed);
+        {
+            AcquireSRWLockExclusive(&g_giStateLock);
+            g_giStage.mode       = 0;
+            g_giStage.strength   = 0.0f;
+            g_giStage.l1Bounce   = 0.35f;
+            g_giStage.l2Bounce   = 0.85f;
+            g_giStage.lightCount = 0u;
+            g_giStage.wallCount  = 0u;
+            ReleaseSRWLockExclusive(&g_giStateLock);
+            g_giMode.store(0, std::memory_order_relaxed);
+            g_giStrength.store(0.0f, std::memory_order_relaxed);
+            g_giActive.store(false, std::memory_order_relaxed);
+            g_giGpuUs.store(0u, std::memory_order_relaxed);
+            g_giLightCount.store(0u, std::memory_order_relaxed);
+            g_giWallCount.store(0u, std::memory_order_relaxed);
+            g_giStateGen.fetch_add(1u, std::memory_order_release);
+        }
         g_hd2dPointLightCount.store(0u, std::memory_order_relaxed);
         g_hd2dWaterReflStr.store(0.0f, std::memory_order_relaxed);
         g_hd2dStateGen.fetch_add(1, std::memory_order_release);
@@ -20452,7 +20901,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
                 const auto& asyncQ = GetAsyncSave();
                 double avgFps = 0.0, low1Fps = 0.0, p99Ms = 0.0, jitterMs = 0.0;
                 g_frameRing.ComputeStats(avgFps, low1Fps, p99Ms, jitterMs);
-                LogMsg("[Summary] avg=%.0f 1%%L=%.0f p99=%.2fms jit=%.2fms sim=%dHz disp=%uHz | libdeflate=%lld (%.1fMB) uncomp=%lld (%.1fMB) | skeletal240=%lld (%lld bones, %lld spline, %lld swap, xfade=%lld/%lld, %lld shed, mt=%llu/%uT) | vfx240=%lld (%lld pts) | light240=%lld shadow240=%lld | pos240=%lld (byp=%lld deJit=%lld/%.2fms) | d3d9ex_lat=%u/%u | glCache=%.1f%% (%lld/%lld) glUni=%.1f%% (%lld/%lld) sbatch=%.1f%%(%lld->%lld) fsNeg=%lld/%lld json=%lld/%lld/%lld lua=%.2fms net=%.2fms swap=%.2fms | spatial=%lld (%lld cells) | tex=%lld (slice=%lld pbo=%d/%llu/%.1fMB) | visual(af=%dx/hw=%.0fx hits=%lld tri=%lld lm=%.1fx mip=%.2f clarity(g=%d act=%d %.2fms hdrLM=%d sh=%u vram=%uMB) hd2d(inj=%u progs=%u str=%.2f) busy=%.2fms world=%.2fms post=%.2fms gpu=%.2fms vram=%.0fMB/pk=%.0fMB) | gc(full=%lld defer=%lld) | mi_allocs=%lld | gl=%s vbPool=%.1f%% (%lld/%lld %uKB) | ping=%d/%dms loss=%.1f%% rpcQos=%lld/%lld asyncSave=%llu/%llu(c=%llu) combat=%u/%u(vfx=%u) | elastic(p=%u w=%u/%u gpu=%d btex=%u gdr=%llu).",
+                LogMsg("[Summary] avg=%.0f 1%%L=%.0f p99=%.2fms jit=%.2fms sim=%dHz disp=%uHz | libdeflate=%lld (%.1fMB) uncomp=%lld (%.1fMB) | skeletal240=%lld (%lld bones, %lld spline, %lld swap, xfade=%lld/%lld, %lld shed, mt=%llu/%uT) | vfx240=%lld (%lld pts) | light240=%lld shadow240=%lld | pos240=%lld (byp=%lld deJit=%lld/%.2fms) | d3d9ex_lat=%u/%u | glCache=%.1f%% (%lld/%lld) glUni=%.1f%% (%lld/%lld) sbatch=%.1f%%(%lld->%lld) fsNeg=%lld/%lld json=%lld/%lld/%lld lua=%.2fms net=%.2fms swap=%.2fms | spatial=%lld (%lld cells) | tex=%lld (slice=%lld pbo=%d/%llu/%.1fMB) | visual(af=%dx/hw=%.0fx hits=%lld tri=%lld lm=%.1fx mip=%.2f clarity(g=%d act=%d %.2fms hdrLM=%d sh=%u vram=%uMB) gi(m=%d act=%d l2=%d %.2fms L=%u W=%u) hd2d(inj=%u progs=%u str=%.2f) busy=%.2fms world=%.2fms post=%.2fms gpu=%.2fms vram=%.0fMB/pk=%.0fMB) | gc(full=%lld defer=%lld) | mi_allocs=%lld | gl=%s vbPool=%.1f%% (%lld/%lld %uKB) | ping=%d/%dms loss=%.1f%% rpcQos=%lld/%lld asyncSave=%llu/%llu(c=%llu) combat=%u/%u(vfx=%u) | elastic(p=%u w=%u/%u gpu=%d btex=%u gdr=%llu).",
                        avgFps, low1Fps, p99Ms, jitterMs, g_clientSimTickRate.load(std::memory_order_relaxed),
                        g_displayRefreshHz.load(std::memory_order_relaxed),
                        hits, static_cast<double>(bytes) / (1024.0 * 1024.0),
@@ -20485,6 +20934,12 @@ DWORD WINAPI WorkerProc(LPVOID) {
                        g_visualHdrLightmapActive.load(std::memory_order_relaxed) ? 1 : 0,
                        g_worldShadowRes.load(std::memory_order_relaxed),
                        (g_gpuClarityVramKb.load(std::memory_order_relaxed) + 1023u) / 1024u,
+                       g_giMode.load(std::memory_order_relaxed),
+                       g_giActive.load(std::memory_order_relaxed) ? 1 : 0,
+                       g_giL2Ready.load(std::memory_order_relaxed) ? 1 : 0,
+                       static_cast<double>(g_giGpuUs.load(std::memory_order_relaxed)) * 0.001,
+                       g_giLightCount.load(std::memory_order_relaxed),
+                       g_giWallCount.load(std::memory_order_relaxed),
                        g_hd2dShadersInjected.load(std::memory_order_relaxed),
                        g_hd2dProgsLinked.load(std::memory_order_relaxed),
                        static_cast<double>(g_hd2dMasterStr.load(std::memory_order_relaxed)),

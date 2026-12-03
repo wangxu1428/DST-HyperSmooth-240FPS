@@ -94,6 +94,8 @@ local function CreateLiveCustomizerPanel(hud)
     UI.hw_groups = {}
     UI.clarity_groups = {}
     UI.clarity_meta = nil
+    UI.gi_groups = {}
+    UI.gi_meta = nil
     UI.clarity_str_lbl = nil
     UI.clarity_str_val = nil
     UI.clarity_str_fill = nil
@@ -344,10 +346,10 @@ local function CreateLiveCustomizerPanel(hud)
     -- ------------------------------------------------------------------------
     -- Pro-only chrome: compact preset pills + 7 category tabs
     -- ------------------------------------------------------------------------
-    local preset_labels_zh = { [0] = "原版纯净", [1] = "护眼高清", [2] = "电影光影", [3] = "自定义" }
-    local preset_labels_en = { [0] = "Vanilla",  [1] = "EyeHD",    [2] = "Cinema",   [3] = "Custom" }
-    local preset_desc_zh = { [0] = "不改动画面", [1] = "清晰·不变色", [2] = "光影全开", [3] = "我的参数" }
-    local preset_desc_en = { [0] = "No changes", [1] = "Crisp, true color", [2] = "Full lighting", [3] = "My own tuning" }
+    local preset_labels_zh = { [0] = "原版纯净", [1] = "护眼高清", [2] = "手绘重制", [3] = "自定义" }
+    local preset_labels_en = { [0] = "Vanilla",  [1] = "EyeHD",    [2] = "Remaster", [3] = "Custom" }
+    local preset_desc_zh = { [0] = "不改动画面", [1] = "清晰·不变色", [2] = "PBR中性·L1全局光", [3] = "我的参数" }
+    local preset_desc_en = { [0] = "No changes", [1] = "Crisp, true color", [2] = "PBR Neutral·L1 GI", [3] = "My own tuning" }
     local preset_btns = {}
     local pp_w, pp_gap = 98, 6
     local preset_y = 221
@@ -1070,6 +1072,7 @@ local function CreateLiveCustomizerPanel(hud)
     F("clean_filter", "一键滤镜净化（理智/启蒙/风暴/瘴气/积雪）", "Clean Filters (Sanity/Lunacy/Storm/Snow)", "一键去除低理智变灰晃动、启蒙泛白冷霜、沙尘暴/月亮风暴/瘴气遮挡，并减弱冬季积雪覆盖，随时可一键还原。", "One-click toggle to remove low-sanity grey/wobble, enlightenment/lunacy tint & frost, sandstorm/moonstorm/miasma overlays, and cap winter snow. Fully reversible.")
 
     -- Light & Glow & Shadow
+    S("gi_strength", 0.10, "%.0f%%", 100, "native", "全局光照强度", "GI Bounce Strength", "控制 L1 暖光反弹与 L2 2D Radiance Cascades 实时全局光的漫射强度（默认 75%）。需 DLL。", "Master intensity for L1 warm-bounce and L2 2D Radiance Cascades GI (default 75%). Needs DLL.")
     F("soft_bloom", "柔光泛光（总开关）", "Soft Bloom (master)", "灯光、火焰周围有柔和光晕。需在游戏设置里开启泛光。", "Soft halos around lights and fire. Turn on Bloom in game settings.")
     S("bloom_str", 0.10, "%.0f%%", 100, "soft_bloom", "光晕强度", "Bloom Strength", "光晕有多明显。", "How visible the glow is.")
     S("bloom_warmth", 0.15, "%+.0f%%", 100, "soft_bloom", "光晕冷暖", "Glow Warmth", "往右偏暖橙，往左偏冷蓝。", "Right = warm orange, left = cool blue.")
@@ -2277,6 +2280,44 @@ local function CreateLiveCustomizerPanel(hud)
         BindInfo(UI.clarity_str_val, str_def)
     end
 
+    UI.BuildGiModeRow = function(rc)
+        local defs = {
+            { id = 0, zh = "关闭 (Off)", en = "Off (0)",
+              dzh = "关闭实时全局光照（0.00ms 零开销）。",
+              den = "Disable real-time GI (0.00ms overhead)." },
+            { id = 1, zh = "L1 暖光反弹", en = "L1 Warm Bounce",
+              dzh = "256×144 屏幕空间反照率调制暖光反弹（约 0.35ms），篝火/萤火虫/阳光自然漫射，不抬黑位、2K 稳跑 200+ 帧。",
+              den = "256x144 screen-space albedo-modulated warm bounce (~0.35ms); zero black lift, rock-solid 200+ FPS." },
+            { id = 2, zh = "L2 实时全局光", en = "L2 Radiance",
+              dzh = "世界空间 4 级 Compute Shader 2D Radiance Cascades（约 1.0ms）：石墙真实挡火光、门洞漏光、32 盏光源 O(1) 零噪点漫射（不支持 GL 4.3 时自动回退 L1）。",
+              den = "World-space 4-level Compute 2D Radiance Cascades (~1.0ms): walls block firelight, doorways leak warm glow, 32 lights at O(1) cost (auto-falls back to L1)." },
+        }
+        local cx = UI.L.pro_cx
+        local bw, gap = 128, 6
+        local bgs, btns = {}, {}
+        for i = 1, 3 do
+            local d = defs[i]
+            local bx = cx - (bw + gap) + (i - 1) * (bw + gap)
+            local bg = NewImage(rc, bx, 0, bw, 26, 0.12, 0.13, 0.18, 0.92)
+            local btn = NewButton(rc, bx, 0, bw, 26, is_zh and d.zh or d.en, 13, function()
+                if type(api.SetGiMode) == "function" then
+                    api.SetGiMode(d.id)
+                    DoRefresh()
+                end
+            end)
+            btn:SetTextColour(0.84, 0.88, 0.94, 1.0)
+            btn:SetTextFocusColour(1.0, 0.98, 0.78, 1.0)
+            BindInfo(btn, { zh = d.zh, en = d.en, dzh = d.dzh, den = d.den })
+            bgs[d.id] = bg
+            btns[d.id] = { btn = btn, zh = d.zh, en = d.en }
+        end
+        UI.gi_groups[#UI.gi_groups + 1] = { bgs = bgs, btns = btns }
+    end
+    UI.BuildGiTelemetryRow = function(rc)
+        NewImage(rc, UI.L.pro_cx, 0, UI.L.pro_w, 20, 0.05, 0.075, 0.11, 0.90)
+        UI.gi_meta = NewText(rc, 11, "", UI.L.pro_cx, 0, UI.L.pro_w - 10, 18, nil, 0.70, 0.88, 0.96, 0.95, FONT_NUM)
+    end
+
     -- 清晰 (Clarity)
     BuildProPage(2, {
         { zh = "GPU 算力清晰度阶梯（原版 / 清晰 / 超清 / 蓝光）", en = "GPU Clarity Tiers (Vanilla / HD / UltraHD / BluRay)", rows = {
@@ -2313,6 +2354,10 @@ local function CreateLiveCustomizerPanel(hud)
 
     -- 光影 (Light & Shadow)
     BuildProPage(4, {
+        { zh = "2.5D 实时全局光照 (GI · Radiance Cascades)", en = "2.5D Global Illumination (GI · Radiance Cascades)", rows = {
+            { custom = true, h = 28, build = UI.BuildGiModeRow },
+            { custom = true, h = 22, build = UI.BuildGiTelemetryRow },
+            { id = "gi_strength" } } },
         { zh = "柔光辉光与体积光雾（常用）", en = "Soft Glow, Light Rays & Mist", rows = {
             { id = "flag_soft_bloom" }, { id = "bloom_str" }, { id = "bloom_warmth" },
             { id = "bloom_spread" }, { id = "god_rays" }, { id = "vol_lightrays" },
@@ -2865,6 +2910,66 @@ local function CreateLiveCustomizerPanel(hud)
                 UI.clarity_str_fill:SetTint(0.24, 0.78, 0.92, 0.96)
             else
                 UI.clarity_str_fill:SetTint(0.32, 0.36, 0.42, 0.72)
+            end
+        end
+        if #UI.gi_groups > 0 then
+            local cur_gm = (snap.preset == 0) and 0 or math.floor(((snap.tune and snap.tune.gi_mode) or 0) + 0.5)
+            for gi = 1, #UI.gi_groups do
+                local grp = UI.gi_groups[gi]
+                for mid = 0, 2 do
+                    local info = grp.btns[mid]
+                    local bg = grp.bgs[mid]
+                    if info and bg then
+                        info.btn:SetText(zh_now and info.zh or info.en)
+                        if cur_gm == mid then
+                            if mid == 2 then
+                                bg:SetTint(0.38, 0.24, 0.08, 0.98)
+                                info.btn:SetTextColour(1.0, 0.92, 0.58, 1.0)
+                            elseif mid == 1 then
+                                bg:SetTint(0.10, 0.32, 0.30, 0.96)
+                                info.btn:SetTextColour(0.58, 1.0, 0.86, 1.0)
+                            else
+                                bg:SetTint(0.16, 0.22, 0.30, 0.96)
+                                info.btn:SetTextColour(0.78, 0.92, 1.0, 1.0)
+                            end
+                        else
+                            bg:SetTint(0.12, 0.13, 0.18, 0.90)
+                            info.btn:SetTextColour(0.72, 0.76, 0.84, 0.95)
+                        end
+                    end
+                end
+            end
+        end
+        if UI.gi_meta then
+            local gs = snap.gi_stats or {}
+            local cur_gm = (snap.preset == 0) and 0 or math.floor(((snap.tune and snap.tune.gi_mode) or 0) + 0.5)
+            if gs.available ~= true then
+                UI.gi_meta:SetColour(0.98, 0.80, 0.45, 0.95)
+                UI.gi_meta:SetString(zh_now
+                    and "需要新版 dinput8.dll (HyperShade v3 M4) 解锁实时全局光照"
+                    or "Requires updated dinput8.dll (HyperShade v3 M4) for real-time GI")
+            elseif cur_gm <= 0 then
+                UI.gi_meta:SetColour(0.68, 0.76, 0.86, 0.92)
+                UI.gi_meta:SetString(zh_now
+                    and "GI 已关闭 · 0.00ms 开销"
+                    or "GI Off · 0.00ms overhead")
+            elseif cur_gm == 1 then
+                UI.gi_meta:SetColour(0.56, 0.98, 0.84, 0.98)
+                UI.gi_meta:SetString(zh_now
+                    and string.format("L1 暖光反弹运行中 · %.2fms · 256×144 零发灰漫射", gs.gpu_ms or 0.0)
+                    or string.format("L1 Warm Bounce active · %.2fms · 256x144 albedo bounce", gs.gpu_ms or 0.0))
+            else
+                if gs.l2_ready == true then
+                    UI.gi_meta:SetColour(1.0, 0.86, 0.52, 0.98)
+                    UI.gi_meta:SetString(zh_now
+                        and string.format("L2 Radiance Cascades · %.2fms · 光源 %d · 墙体 %d", gs.gpu_ms or 0.0, gs.lights or 0, gs.walls or 0)
+                        or string.format("L2 Radiance Cascades · %.2fms · Lights %d · Walls %d", gs.gpu_ms or 0.0, gs.lights or 0, gs.walls or 0))
+                else
+                    UI.gi_meta:SetColour(0.98, 0.80, 0.45, 0.96)
+                    UI.gi_meta:SetString(zh_now
+                        and string.format("L2 已自动回退 L1（需 GL 4.3 Compute）· %.2fms", gs.gpu_ms or 0.0)
+                        or string.format("L2 auto-fallback to L1 (needs GL 4.3 Compute) · %.2fms", gs.gpu_ms or 0.0))
+                end
             end
         end
         if #UI.hw_groups > 0 then

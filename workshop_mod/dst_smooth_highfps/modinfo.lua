@@ -191,7 +191,7 @@ configuration_options = {
         options = {
             { description = L("原版纯净 (默认)", "Vanilla Pure (Default)"), data = 0 },
             { description = L("护眼高清 (关泛光全效)", "Eye-Care HD (Works w/ Bloom Off)"), data = 1 },
-            { description = L("电影绘本 (全特效推荐)", "Cinematic Storybook (Recommended)"), data = 2 },
+            { description = L("官方手绘重制 (PBR Neutral · 推荐)", "Official Hand-Painted Remaster (Recommended)"), data = 2 },
             { description = L("自定义 (按下方独立开关)", "Custom (Use Toggles Below)"), data = 3 },
         },
         default = 0,

@@ -1232,6 +1232,19 @@ public:
     bool HasCamRight() const noexcept { return hasCamRight_; }
     float CamRightX() const noexcept { return camRightX_; }
     float CamRightZ() const noexcept { return camRightZ_; }
+    bool HasCamCenter() const noexcept { return hasCamCenter_; }
+    float CamCenterX() const noexcept { return camCenterX_; }
+    float CamCenterZ() const noexcept { return camCenterZ_; }
+    bool HasCurPV() const noexcept { return hasPV_; }
+    const float* CurPV() const noexcept { return curPV_; }
+    bool HasShadowHeight() const noexcept { return ready_ && hasPrevMap_ && texHeight_[readSlot_] != 0u; }
+    uint32_t ShadowHeightTex() const noexcept { return (ready_ && hasPrevMap_) ? texHeight_[readSlot_] : 0u; }
+    void GetShadowHeightBounds(float outBounds[4]) const noexcept {
+        outBounds[0] = prevCenterX_;
+        outBounds[1] = prevCenterZ_;
+        outBounds[2] = 1.0f / (2.0f * kShadowHalfExtent);
+        outBounds[3] = kShadowHalfExtent;
+    }
     uint32_t WorldFbo() const noexcept { return worldFbo_; }
     bool SawGroundThisFrame() const noexcept { return sawGroundThisFrame_; }
     bool BeganWriteThisFrame() const noexcept { return beganWriteThisFrame_; }
