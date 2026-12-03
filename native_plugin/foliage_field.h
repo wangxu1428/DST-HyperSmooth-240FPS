@@ -6,14 +6,15 @@
 //   1. Strict Tag-Whitelist (ZERO building/wall/chest/player jelly!):
 //      Only entities tagged as soft flora (Class 1: grass/sapling/berrybush/
 //      reeds/flower/crop) or tall trees (Class 2: tree) are registered by Lua.
-//   2. O(1) L1-Cache Spatial Hash (16 KB total, ~4 ns per standing draw call):
-//      Open-addressed 1024-slot quantized 0.5-unit grid checked across the 2x2
-//      neighborhood with exact Euclidean radius (< 0.45 units) so adjacent
+//   2. O(1) Cache-Friendly Spatial Hash (64 KB total, 48m radius aligned with
+//      kShadowHalfExtent = 48.0f, ~4 ns per standing draw call):
+//      Open-addressed 4096-slot quantized 0.5-unit grid checked across the 2x2
+//      neighborhood with exact Euclidean radius (< 0.12 units) so adjacent
 //      walls/chests/players NEVER accidentally match a nearby plant!
 //   3. Zero Lock Contention on Render Thread:
 //      Lua updates a staging table at 4Hz under SRWLOCK; RenderThread copies
-//      the 16 KB POD into its thread_local mirror only when generation changes
-//      (~4 copies/sec = 0.001 ms/sec).
+//      the 64 KB POD into its thread_local mirror only when generation changes
+//      (~4 copies/sec = 0.004 ms/sec).
 //   4. Decoupled From Shadows:
 //      Wind state (`windTime`, `swayAmp`, `wakeAmp`, `playerXZ`) has its own
 //      generation counter so Preset 0 / Shadows-OFF instantly zeroes GPU sway
@@ -30,11 +31,12 @@
 
 namespace hs_foliage {
 
-inline constexpr uint32_t kHashSlots     = 1024u; // 1024 * 16B = 16 KB (L1-resident!)
-inline constexpr uint32_t kHashMask      = kHashSlots - 1u;
-inline constexpr uint32_t kMaxProbes     = 8u;
-inline constexpr float    kCellScale     = 2.0f;   // 0.50 world units per quantized cell
-inline constexpr float    kMatchRadiusSq = 0.0144f; // 0.12^2 world units exact static-plant anchor match
+inline constexpr uint32_t kHashSlots          = 4096u; // 4096 * 16B = 64 KB (supports dense 48m forests at <25% load!)
+inline constexpr uint32_t kHashMask           = kHashSlots - 1u;
+inline constexpr uint32_t kMaxProbes          = 12u;
+inline constexpr float    kFoliageFieldRadius = 48.0f; // Matches kShadowHalfExtent = 48.0f
+inline constexpr float    kCellScale          = 2.0f;  // 0.50 world units per quantized cell
+inline constexpr float    kMatchRadiusSq      = 0.0144f; // 0.12^2 world units exact static-plant anchor match
 
 enum FoliageClass : uint8_t {
     Rigid     = 0u, // Default: walls, chests, houses, rocks, players, mobs -> 0.000 deform!

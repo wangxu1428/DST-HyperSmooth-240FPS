@@ -77,12 +77,13 @@ end
 -- State & Configuration (Player-First: all 0.0 in Preset 0 Vanilla Pure)
 -- =============================================================================
 local cfg = {
-    lightrays     = 0.0,
-    lightrays_all = false,
-    cloud_shade   = 0.0,
-    canopy_shade  = 0.0,
-    edge_fog      = 0.0,
-    ground_fog    = 0.0,
+    lightrays         = 0.0,
+    lightrays_all     = false,
+    cloud_shade       = 0.0,
+    canopy_shade      = 0.0,
+    edge_fog          = 0.0,
+    ground_fog        = 0.0,
+    gpu_canopy_active = false,
 }
 
 local stats = {
@@ -96,6 +97,7 @@ local stats = {
     edge_fog_emitted   = 0,
     ground_fog_emitted = 0,
     fog_host_ready     = false,
+    gpu_canopy_active  = false,
 }
 
 local ctrl_ent = nil
@@ -678,7 +680,7 @@ local function EnsureShadeTypes()
                 if type(SR.SetShadeRotationSpeed) == "function" then SR:SetShadeRotationSpeed(id, 6.5) end
                 if type(SR.SetShadeMaxTranslation) == "function" then SR:SetShadeMaxTranslation(id, 0.75) end
                 if type(SR.SetShadeTranslationSpeed) == "function" then SR:SetShadeTranslationSpeed(id, 6.0) end
-                if cfg.canopy_shade > 0.005 then
+                if cfg.canopy_shade > 0.005 and (not cfg.gpu_canopy_active) then
                     ArmCanopyTexture(SR)
                 else
                     DisarmShadeType(SR, id, false)
@@ -833,8 +835,9 @@ local function StreamSpatialGrids(px, pz, world, is_cave, only_phase)
     end
 
     -- Phase 1/2 shared ShadeRenderer resolution
+    local lua_canopy_on = (cfg.canopy_shade > 0.005) and (not cfg.gpu_canopy_active)
     local SR = nil
-    if (cfg.cloud_shade > 0.005 or cfg.canopy_shade > 0.005) then
+    if (cfg.cloud_shade > 0.005 or lua_canopy_on) then
         SR = EnsureShadeTypes()
     end
 
@@ -887,8 +890,9 @@ local function StreamSpatialGrids(px, pz, world, is_cave, only_phase)
     end
 
     -- Phase 2: Deep-Forest Dappled Canopy Shade (Surface Forest/Deciduous, 8x8 cells, <= 24 tile probes/step)
+    -- Disarmed cleanly whenever M2 GPU Canopy Soft Occlusion is active (prevents double-darkening!)
     if run_canopy then
-        if cfg.canopy_shade <= 0.005 or is_cave or SR == nil or canopy_shade_type == nil then
+        if (not lua_canopy_on) or is_cave or SR == nil or canopy_shade_type == nil then
             if stats.active_canopy > 0 then
                 ClearShadeHandles(canopy_handles, canopy_shade_type)
                 stats.active_canopy = 0
@@ -955,15 +959,17 @@ end
 -- =============================================================================
 HS_VOLLIGHT = {}
 
-function HS_VOLLIGHT.ApplyConfig(lightrays, cloud_shade, canopy_shade, edge_fog, ground_fog, lightrays_all)
+function HS_VOLLIGHT.ApplyConfig(lightrays, cloud_shade, canopy_shade, edge_fog, ground_fog, lightrays_all, gpu_canopy_active)
     local EPS = 1e-4
-    local prev_lightrays = cfg.lightrays
-    local prev_cloud     = cfg.cloud_shade
-    local prev_canopy    = cfg.canopy_shade
-    local prev_edge      = cfg.edge_fog
-    local prev_ground    = cfg.ground_fog
-    local prev_all       = cfg.lightrays_all
-    local prev_any_on    = (prev_lightrays > 0.005 or prev_cloud > 0.005 or prev_canopy > 0.005
+    local prev_lightrays  = cfg.lightrays
+    local prev_cloud      = cfg.cloud_shade
+    local prev_canopy     = cfg.canopy_shade
+    local prev_edge       = cfg.edge_fog
+    local prev_ground     = cfg.ground_fog
+    local prev_all        = cfg.lightrays_all
+    local prev_gpu_canopy = cfg.gpu_canopy_active
+    local prev_lua_canopy = (prev_canopy > 0.005) and (not prev_gpu_canopy)
+    local prev_any_on     = (prev_lightrays > 0.005 or prev_cloud > 0.005 or prev_lua_canopy
         or prev_edge > 0.005 or prev_ground > 0.005)
 
     local new_lightrays = Clamp(lightrays or 0.0, 0.0, 1.5)
@@ -975,6 +981,10 @@ function HS_VOLLIGHT.ApplyConfig(lightrays, cloud_shade, canopy_shade, edge_fog,
     if lightrays_all ~= nil then
         new_all = (lightrays_all == true) or (type(lightrays_all) == "number" and lightrays_all > 0.5)
     end
+    local new_gpu_canopy = prev_gpu_canopy
+    if gpu_canopy_active ~= nil then
+        new_gpu_canopy = (gpu_canopy_active == true) or (type(gpu_canopy_active) == "number" and gpu_canopy_active > 0.5)
+    end
 
     local changed = (math.abs(new_lightrays - prev_lightrays) > EPS)
         or (math.abs(new_cloud - prev_cloud) > EPS)
@@ -982,18 +992,22 @@ function HS_VOLLIGHT.ApplyConfig(lightrays, cloud_shade, canopy_shade, edge_fog,
         or (math.abs(new_edge - prev_edge) > EPS)
         or (math.abs(new_ground - prev_ground) > EPS)
         or (new_all ~= prev_all)
+        or (new_gpu_canopy ~= prev_gpu_canopy)
 
-    cfg.lightrays    = new_lightrays
-    cfg.cloud_shade  = new_cloud
-    cfg.canopy_shade = new_canopy
-    cfg.edge_fog     = new_edge
-    cfg.ground_fog   = new_ground
+    cfg.lightrays         = new_lightrays
+    cfg.cloud_shade       = new_cloud
+    cfg.canopy_shade      = new_canopy
+    cfg.edge_fog          = new_edge
+    cfg.ground_fog        = new_ground
+    cfg.gpu_canopy_active = new_gpu_canopy
+    stats.gpu_canopy_active = new_gpu_canopy
     if prev_all and not new_all then
         ClearNonForestRays()
     end
     cfg.lightrays_all = new_all
 
-    local any_on = (cfg.lightrays > 0.005 or cfg.cloud_shade > 0.005 or cfg.canopy_shade > 0.005
+    local new_lua_canopy = (cfg.canopy_shade > 0.005) and (not cfg.gpu_canopy_active)
+    local any_on = (cfg.lightrays > 0.005 or cfg.cloud_shade > 0.005 or new_lua_canopy
         or cfg.edge_fog > 0.005 or cfg.ground_fog > 0.005)
     if not any_on then
         if prev_any_on or not disarmed_idle then
@@ -1025,7 +1039,7 @@ function HS_VOLLIGHT.ApplyConfig(lightrays, cloud_shade, canopy_shade, edge_fog,
         stats.cloud_str = 0.0
         DisarmShadeType(rawget(G, "ShadeRenderer"), cloud_shade_type, true)
     end
-    if cfg.canopy_shade <= 0.005 and (prev_canopy > 0.005 or stats.active_canopy > 0) then
+    if (not new_lua_canopy) and (prev_lua_canopy or stats.active_canopy > 0 or canopy_tex_bound) then
         ClearShadeHandles(canopy_handles, canopy_shade_type)
         stats.active_canopy = 0
         cur_canopy_str = 0.0
@@ -1039,7 +1053,7 @@ function HS_VOLLIGHT.ApplyConfig(lightrays, cloud_shade, canopy_shade, edge_fog,
 
     if IsWorldReady() then
         BindWorldTeardown()
-        if (cfg.cloud_shade > 0.005 or cfg.canopy_shade > 0.005) and not shade_globally_nudged then
+        if (cfg.cloud_shade > 0.005 or new_lua_canopy) and not shade_globally_nudged then
             local SR = EnsureShadeTypes()
             if SR ~= nil and type(SR.Enable) == "function" then
                 pcall(SR.Enable, SR, true)
@@ -1060,7 +1074,8 @@ end
 
 function HS_VOLLIGHT.StepUpdate(dt)
     if IsDedicated() then return end
-    local any_on = (cfg.lightrays > 0.005 or cfg.cloud_shade > 0.005 or cfg.canopy_shade > 0.005
+    local lua_canopy_on = (cfg.canopy_shade > 0.005) and (not cfg.gpu_canopy_active)
+    local any_on = (cfg.lightrays > 0.005 or cfg.cloud_shade > 0.005 or lua_canopy_on
         or cfg.edge_fog > 0.005 or cfg.ground_fog > 0.005)
     if not any_on then return end
 
@@ -1190,7 +1205,7 @@ function HS_VOLLIGHT.StepUpdate(dt)
         end
 
         local tgt_canopy = 0.0
-        if cfg.canopy_shade > 0.005 and (not is_cave) then
+        if lua_canopy_on and (not is_cave) then
             if is_day then
                 tgt_canopy = (is_rain and 0.10 or 0.22) * cfg.canopy_shade
             elseif is_dusk then
@@ -1276,14 +1291,15 @@ if not IsDedicated() and type(AddPlayerPostInit) == "function" then
                 local tp = rawget(G, "ThePlayer")
                 if tp ~= nil and tp == inst then
                     BindWorldTeardown()
-                    if (cfg.cloud_shade > 0.005 or cfg.canopy_shade > 0.005) and not shade_globally_nudged then
+                    local lua_canopy_on = (cfg.canopy_shade > 0.005) and (not cfg.gpu_canopy_active)
+                    if (cfg.cloud_shade > 0.005 or lua_canopy_on) and not shade_globally_nudged then
                         local SR = EnsureShadeTypes()
                         if SR ~= nil and type(SR.Enable) == "function" then
                             pcall(SR.Enable, SR, true)
                             shade_globally_nudged = true
                         end
                     end
-                    if cfg.lightrays > 0.005 or cfg.cloud_shade > 0.005 or cfg.canopy_shade > 0.005
+                    if cfg.lightrays > 0.005 or cfg.cloud_shade > 0.005 or lua_canopy_on
                         or cfg.edge_fog > 0.005 or cfg.ground_fog > 0.005 then
                         EnsureController()
                         stream_timer = 99.0

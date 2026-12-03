@@ -111,6 +111,17 @@ HS_CFG.FOLIAGE_CANT_TAGS = {
 HS_CFG.FOLIAGE_ONEOF_TAGS = {
     "plant", "tree", "flower", "bush", "sapling", "reeds", "grass", "farm_plant", "lichen",
 }
+HS_CFG.canopy_cache = {
+    accum = 999.0, last_cnt = 0, last_px = nil, last_pz = nil,
+    args_buf = {}, cand_x = {}, cand_z = {}, cand_r = {}, cand_t = {}, cand_score = {},
+}
+HS_CFG.CANOPY_CANT_TAGS = {
+    "FX", "DECOR", "INLIMBO", "NOCLICK", "stump", "burnt",
+    "player", "character", "locomotor", "monster", "animal", "bird", "insect", "inventoryitem",
+}
+HS_CFG.CANOPY_ONEOF_TAGS = {
+    "shelter", "canopy", "shadecanopy", "tree", "tent",
+}
 
 -- M2 Crash Detective: transparent zero-interference Lua error -> Mod attribution bridge
 if not HS_CFG._crash_tb_hooked and type(GLOBAL.debug) == "table" and type(GLOBAL.debug.traceback) == "function" then
@@ -270,7 +281,7 @@ local TUNE_BOUNDS = {
     shadow_hd      = { min = 0,     max = 1,     default = 1, is_bool = true },
     shadow_skip_nightmare = { min = 0, max = 1,  default = 1, is_bool = true },
     shadow_entity_recv    = { min = 0.00, max = 1.00, default = 0.68 },
-    shadow_oval_keep      = { min = 0.00, max = 1.00, default = 0.24 },
+    shadow_oval_keep      = { min = 0.00, max = 1.00, default = 0.30 },
     shadow_point_lights   = { min = 0, max = 1,  default = 1, is_bool = true },
     shadow_point_strength = { min = 0.00, max = 1.00, default = 0.85 },
     water_refl_str        = { min = 0.00, max = 1.20, default = 0.00 },
@@ -1023,9 +1034,9 @@ do
 end
 local studio_light_init = false
 local studio_light_state = {
-    sun_wx = 0.707, sun_wz = 0.707,
-    shad_wx = -0.707, shad_wz = -0.707,
-    stretch = 1.35, elev_rad = 0.64,
+    sun_wx = 0.0, sun_wz = -1.0,
+    shad_wx = 0.0, shad_wz = 1.0,
+    stretch = 0.69, elev_rad = 0.942,
     theta_cam = 0.785,
     day_factor = 1.0,
     eff_presence = 1.0,
@@ -1035,8 +1046,17 @@ local studio_light_state = {
     env_shadow_mult = 1.0,
     moon_blend = 0.0,
     dusk_blend = 0.0,
+    sun_r = 1.00, sun_g = 0.97, sun_b = 0.92,
+    sun_energy = 0.682,
+    amb_r = 0.26, amb_g = 0.36, amb_b = 0.56,
+    dir_gate = 1.0,
+    sun_factor = 1.0,
+    canopy_time_mult = 1.0,
+    d_eff_ratio = 0.73,
+    sin_theta = 0.809,
+    last_dir_phase = nil,
     sun_u = 0.22, sun_v = 0.14,
-    sun_sx = 0.22, sun_sy = 0.14, sun_elev = 0.64,
+    sun_sx = 0.22, sun_sy = 0.14, sun_elev = 0.942,
     world_shadow_v2_active = nil,
     world_shadow_v2_changed = false,
 }
@@ -1045,6 +1065,414 @@ local function Smoothstep01(x)
     if x <= 0.0 then return 0.0 end
     if x >= 1.0 then return 1.0 end
     return x * x * (3.0 - 2.0 * x)
+end
+
+-- Studio M2: True Astronomical Sundial Ephemeris + Physical Point-Light Metadata + 48m Canopy Occluder Bus
+-- Kept inside a single table to preserve Lua 5.1's 200-local file-scope budget.
+local HS_M2 = {}
+do
+    local PHI_RAD = math.rad(36.0)
+    local SIN_PHI = math.sin(PHI_RAD)
+    local COS_PHI = math.cos(PHI_RAD)
+    local TAN_PHI = SIN_PHI / COS_PHI
+    local L_MAX   = 1.65
+
+    local MOON_DELTA_RAD = math.rad(4.0) -- phi=36 deg, delta=+4 deg -> zenith altitude 58 deg
+    local SIN_MOON_D     = math.sin(MOON_DELTA_RAD)
+    local COS_MOON_D     = math.cos(MOON_DELTA_RAD)
+    local MOON_H0_RAD    = math.rad(52.0) -- stretch spans 0.60..1.22x across night arc
+
+    local SEASON_BASE = {
+        spring = 0.0,
+        summer = 1.0,
+        autumn = 2.0,
+        winter = 3.0,
+    }
+
+    -- Preallocated physical point-light catalog: { H_L (m), S_L (m), tintR, tintG, tintB, useLiveColor }
+    local PT_META = {
+        campfire               = { 1.35, 0.55, 1.00, 0.62, 0.28, false },
+        campfirefire           = { 1.35, 0.55, 1.00, 0.62, 0.28, false },
+        firepit                = { 1.35, 0.55, 1.00, 0.62, 0.28, false },
+        firepitfire            = { 1.35, 0.55, 1.00, 0.62, 0.28, false },
+        chiminea               = { 1.35, 0.55, 1.00, 0.64, 0.30, false },
+        chimineafire           = { 1.35, 0.55, 1.00, 0.64, 0.30, false },
+        dragonflyfurnace       = { 1.45, 0.60, 1.00, 0.56, 0.24, false },
+        cotl_tabernacle_level1 = { 1.35, 0.55, 1.00, 0.62, 0.28, false },
+        cotl_tabernacle_level2 = { 1.35, 0.55, 1.00, 0.62, 0.28, false },
+        cotl_tabernacle_level3 = { 1.35, 0.55, 1.00, 0.62, 0.28, false },
+        coldfire               = { 1.35, 0.55, 0.42, 0.86, 1.00, false },
+        coldfirefire           = { 1.35, 0.55, 0.42, 0.86, 1.00, false },
+        coldfirepit            = { 1.35, 0.55, 0.42, 0.86, 1.00, false },
+        coldfirepitfire        = { 1.35, 0.55, 0.42, 0.86, 1.00, false },
+        lantern                = { 1.10, 0.28, 1.00, 0.86, 0.56, false },
+        lanternlight           = { 1.10, 0.28, 1.00, 0.86, 0.56, false },
+        minerhat               = { 1.10, 0.28, 1.00, 0.88, 0.60, false },
+        minerhatlight          = { 1.10, 0.28, 1.00, 0.88, 0.60, false },
+        pumpkin_lantern        = { 1.10, 0.28, 1.00, 0.66, 0.28, false },
+        redlantern             = { 1.10, 0.28, 1.00, 0.56, 0.36, false },
+        bottlelantern          = { 1.10, 0.28, 0.96, 0.92, 0.64, false },
+        yellowamulet           = { 1.10, 0.28, 1.00, 0.84, 0.46, false },
+        yellowamuletlight      = { 1.10, 0.28, 1.00, 0.84, 0.46, false },
+        mushlight              = { 1.10, 0.32, 0.88, 0.94, 0.80, true  },
+        mushroom_light         = { 1.10, 0.32, 0.88, 0.94, 0.80, true  },
+        mushroom_light2        = { 1.10, 0.32, 0.88, 0.94, 0.80, true  },
+        glowcap                = { 1.10, 0.32, 0.88, 0.94, 0.80, true  },
+        torch                  = { 1.65, 0.18, 1.00, 0.68, 0.32, false },
+        torchfire              = { 1.65, 0.18, 1.00, 0.68, 0.32, false },
+        lighter                = { 1.65, 0.18, 1.00, 0.66, 0.30, false },
+        lighterfire            = { 1.65, 0.18, 1.00, 0.66, 0.30, false },
+        stafflight             = { 4.50, 0.65, 1.00, 0.84, 0.48, false },
+        dwarfstar              = { 4.50, 0.65, 1.00, 0.84, 0.48, false },
+        staffcoldlight         = { 4.50, 0.65, 0.54, 0.86, 1.00, false },
+        morningstar            = { 4.50, 0.65, 0.58, 0.84, 1.00, false },
+        nightstick             = { 4.50, 0.65, 0.58, 0.84, 1.00, false },
+        opalstaff              = { 4.50, 0.65, 0.54, 0.86, 1.00, false },
+        moonbase               = { 4.50, 0.65, 0.56, 0.86, 1.00, false },
+    }
+
+    -- Solid roof shelters (isTree = 0.0) & special giant canopies (isTree = 1.0)
+    -- { radius (m), isTree (0/1), priority }
+    local CANOPY_PREFAB = {
+        siestahut         = { 3.8,  0.0, 4 },
+        tent              = { 3.2,  0.0, 4 },
+        portabletent      = { 3.0,  0.0, 4 },
+        pighouse          = { 2.8,  0.0, 3 },
+        rabbithouse       = { 2.8,  0.0, 3 },
+        mermhouse         = { 2.8,  0.0, 3 },
+        mermhouse_crafted = { 2.8,  0.0, 3 },
+        hermithouse       = { 3.2,  0.0, 3 },
+        monkeyhut         = { 2.8,  0.0, 3 },
+        oceantree_pillar  = { 12.0, 1.0, 4 },
+        oceantree         = { 5.2,  1.0, 3 },
+        oceantree_tall    = { 5.8,  1.0, 3 },
+        oceantree_normal  = { 4.8,  1.0, 3 },
+    }
+
+    -- Lua 5.1 safe hyperbolic tangent (clamped for |x| > 10 to prevent exp overflow)
+    function HS_M2.Tanh(x)
+        if type(x) ~= "number" or x ~= x then return 0.0 end
+        if x > 10.0 then return 1.0 end
+        if x < -10.0 then return -1.0 end
+        local e = math.exp(2.0 * x)
+        return (e - 1.0) / (e + 1.0)
+    end
+
+    -- C-infinity smooth seasonal solar declination: Summer +22 deg, Spring/Autumn 0 deg, Winter -18 deg
+    function HS_M2.ComputeSolarDeclination(wstate)
+        if not wstate then return 0.0 end
+        local base = SEASON_BASE[wstate.season]
+        if base == nil then return 0.0 end
+        local sp = (type(wstate.seasonprogress) == "number") and wstate.seasonprogress or 0.5
+        if sp < 0.0 then sp = 0.0 elseif sp > 1.0 then sp = 1.0 end
+        local psi = (base + sp - 0.5) * (math.pi * 0.5)
+        local s = math.sin(psi)
+        return math.rad(20.0 * s + 2.0 * s * s)
+    end
+
+    -- Moon phase brightness factor [0..1] (full/gibbous active; new/crescent = 0.0)
+    function HS_M2.GetMoonPhaseFactor(wstate)
+        if not wstate then return 0.0 end
+        if wstate.isnewmoon then return 0.0 end
+        if wstate.isfullmoon then return 1.0 end
+        local mp = wstate.moonphase
+        if mp == "full" then return 1.0 end
+        if mp == "threequarter" then return 0.65 end
+        if mp == "half" then return 0.22 end
+        return 0.0
+    end
+
+    -- Spherical astronomical sun evaluation for continuous Day+Dusk u in [0, 1]
+    function HS_M2.EvalSunEphemeris(u, delta)
+        local sin_d = math.sin(delta)
+        local cos_d = math.cos(delta)
+        local cos_h0 = -TAN_PHI * (sin_d / math.max(cos_d, 1e-4))
+        if cos_h0 < -0.85 then cos_h0 = -0.85 elseif cos_h0 > 0.85 then cos_h0 = 0.85 end
+        local h0 = math.acos(cos_h0)
+        local H = (u * 2.0 - 1.0) * h0
+        local sin_h = math.sin(H)
+        local cos_h = math.cos(H)
+
+        local sin_theta = SIN_PHI * sin_d + COS_PHI * cos_d * cos_h
+        local sin_pos = (sin_theta > 0.0) and sin_theta or 0.0
+        local cos_theta = math.sqrt(math.max(0.0, 1.0 - sin_pos * sin_pos))
+
+        -- Unit sun direction in DST world XZ (East=+X, West=-X, South=-Z so noon shadows cast +Z)
+        local dx = -cos_d * sin_h
+        local dz = -(SIN_PHI * cos_d * cos_h - COS_PHI * sin_d)
+        local dlen = math.sqrt(dx * dx + dz * dz)
+        local wx, wz = 0.0, -1.0
+        if dlen > 1e-4 then
+            wx, wz = dx / dlen, dz / dlen
+        end
+
+        -- Soft-saturated sundial shadow length (L_max = 1.65)
+        local cot_theta = cos_theta / math.max(sin_pos, 0.01)
+        local stretch = L_MAX * HS_M2.Tanh(cot_theta / L_MAX)
+        if stretch < 0.20 then stretch = 0.20 elseif stretch > L_MAX then stretch = L_MAX end
+
+        -- Elevation 3-Way Physical Coupling:
+        --   1. Optical air mass m & direct energy E_sun -> natural dusk shadow dissolve
+        local air_mass = 1.0 / (sin_pos + 0.08)
+        local e_sun = (sin_pos > 1e-5) and ((sin_pos ^ 0.85) * math.exp(-0.18 * air_mass)) or 0.0
+        --   2. Elevation-driven penumbra width multiplier normalized to equinox noon (sin 54 deg ~ 0.81)
+        local penumbra_scale = 0.81 / math.max(sin_pos, 0.28)
+        if penumbra_scale > 2.95 then penumbra_scale = 2.95 end
+        --   3. Rayleigh color temp (noon warm-white <-> dusk amber; crisp blue <-> twilight indigo)
+        local elev_t = Smoothstep01((sin_pos - 0.08) / 0.58)
+        local sr = 1.00
+        local sg = 0.68 + 0.29 * elev_t
+        local sb = 0.36 + 0.56 * elev_t
+        local ar = 0.28 - 0.02 * elev_t
+        local ag = 0.26 + 0.10 * elev_t
+        local ab = 0.48 + 0.08 * elev_t
+        return wx, wz, stretch, sin_pos, e_sun, penumbra_scale, sr, sg, sb, ar, ag, ab
+    end
+
+    -- Independent high-elevation Night Moon-Dial track (zenith ~58 deg, stretch 0.60..1.25x)
+    function HS_M2.EvalMoonEphemeris(prog, moon_phase)
+        local H = (prog * 2.0 - 1.0) * MOON_H0_RAD
+        local sin_h = math.sin(H)
+        local cos_h = math.cos(H)
+        local sin_tm = SIN_PHI * SIN_MOON_D + COS_PHI * COS_MOON_D * cos_h
+        if sin_tm < 0.05 then sin_tm = 0.05 elseif sin_tm > 1.0 then sin_tm = 1.0 end
+        local cos_tm = math.sqrt(math.max(0.0, 1.0 - sin_tm * sin_tm))
+
+        local dx = -COS_MOON_D * sin_h
+        local dz = -(SIN_PHI * COS_MOON_D * cos_h - COS_PHI * SIN_MOON_D)
+        local dlen = math.sqrt(dx * dx + dz * dz)
+        local wx, wz = 0.0, -1.0
+        if dlen > 1e-4 then
+            wx, wz = dx / dlen, dz / dlen
+        end
+
+        local stretch = L_MAX * HS_M2.Tanh((cos_tm / sin_tm) / L_MAX)
+        if stretch < 0.60 then stretch = 0.60 elseif stretch > 1.25 then stretch = 1.25 end
+
+        local moon_arc = Smoothstep01(prog / 0.08) * Smoothstep01((1.0 - prog) / 0.08)
+            * (0.78 + 0.22 * math.sin(prog * math.pi))
+        -- Cap moon radiance so max shadow contrast <= 40% of daytime and recedes cleanly behind campfires
+        local e_moon = 0.155 * moon_phase * moon_arc
+        local penumbra_scale = 1.20 / math.max(sin_tm, 0.45)
+        if penumbra_scale > 2.40 then penumbra_scale = 2.40 end
+        return wx, wz, stretch, sin_tm, e_moon, penumbra_scale, moon_arc
+    end
+
+    -- Zero-allocation physical point-light classifier: returns H_L, S_L, tintR, tintG, tintB
+    function HS_M2.ClassifyPointLight(e)
+        local h_l, s_l = 1.40, 0.35
+        local cr, cg, cb = 1.00, 0.76, 0.44
+        local use_live = true
+        local pref = e and e.prefab
+        if type(pref) == "string" then
+            local m = PT_META[pref]
+            if m then
+                h_l, s_l, cr, cg, cb, use_live = m[1], m[2], m[3], m[4], m[5], m[6]
+            elseif pref:find("torchfire", 1, true) or pref:find("lighterfire", 1, true) then
+                h_l, s_l, cr, cg, cb, use_live = 1.65, 0.18, 1.00, 0.68, 0.32, false
+            elseif pref:find("coldfire", 1, true) then
+                h_l, s_l, cr, cg, cb, use_live = 1.35, 0.55, 0.42, 0.86, 1.00, false
+            elseif pref:find("campfire", 1, true) or pref:find("firepit", 1, true) then
+                h_l, s_l, cr, cg, cb, use_live = 1.35, 0.55, 1.00, 0.62, 0.28, false
+            elseif pref:find("lantern", 1, true) or pref:find("minerhat", 1, true) then
+                h_l, s_l, cr, cg, cb, use_live = 1.10, 0.28, 1.00, 0.86, 0.56, false
+            elseif pref:find("staffcoldlight", 1, true) then
+                h_l, s_l, cr, cg, cb, use_live = 4.50, 0.65, 0.54, 0.86, 1.00, false
+            elseif pref:find("stafflight", 1, true) or pref:find("dwarfstar", 1, true) then
+                h_l, s_l, cr, cg, cb, use_live = 4.50, 0.65, 1.00, 0.84, 0.48, false
+            end
+        end
+        if use_live and e and e.Light and type(e.Light.GetColour) == "function" then
+            local ok_c, lr, lg, lb = pcall(e.Light.GetColour, e.Light)
+            if ok_c and type(lr) == "number" and type(lg) == "number" and type(lb) == "number" then
+                local peak = math.max(lr, lg, lb)
+                if peak > 0.08 then
+                    cr = math.max(0.0, math.min(1.5, lr / peak))
+                    cg = math.max(0.0, math.min(1.5, lg / peak))
+                    cb = math.max(0.0, math.min(1.5, lb / peak))
+                end
+            end
+        end
+        return h_l, s_l, cr, cg, cb
+    end
+
+    -- Push Top-3 near-field point lights via M2 HyperSmooth_SetPointLightsEx (9 floats/light) or legacy fallback
+    function HS_M2.PushPointLights(fnPlEx, fnPl, dir_str, sh_len, send_pts)
+        local c = (type(send_pts) == "table") and math.min(#send_pts, 3) or 0
+        if type(fnPlEx) == "function" then
+            if c == 1 then
+                local p1 = send_pts[1]
+                pcall(fnPlEx, dir_str, sh_len, 1,
+                    p1.wx, p1.wz, p1.radius, p1.strength, p1.h_l, p1.s_l, p1.cr, p1.cg, p1.cb)
+            elseif c == 2 then
+                local p1, p2 = send_pts[1], send_pts[2]
+                pcall(fnPlEx, dir_str, sh_len, 2,
+                    p1.wx, p1.wz, p1.radius, p1.strength, p1.h_l, p1.s_l, p1.cr, p1.cg, p1.cb,
+                    p2.wx, p2.wz, p2.radius, p2.strength, p2.h_l, p2.s_l, p2.cr, p2.cg, p2.cb)
+            elseif c >= 3 then
+                local p1, p2, p3 = send_pts[1], send_pts[2], send_pts[3]
+                pcall(fnPlEx, dir_str, sh_len, 3,
+                    p1.wx, p1.wz, p1.radius, p1.strength, p1.h_l, p1.s_l, p1.cr, p1.cg, p1.cb,
+                    p2.wx, p2.wz, p2.radius, p2.strength, p2.h_l, p2.s_l, p2.cr, p2.cg, p2.cb,
+                    p3.wx, p3.wz, p3.radius, p3.strength, p3.h_l, p3.s_l, p3.cr, p3.cg, p3.cb)
+            else
+                pcall(fnPlEx, dir_str, sh_len, 0)
+            end
+        elseif type(fnPl) == "function" then
+            if c == 1 then
+                local p1 = send_pts[1]
+                pcall(fnPl, dir_str, sh_len, 1, p1.wx, p1.wz, p1.radius, p1.strength)
+            elseif c == 2 then
+                local p1, p2 = send_pts[1], send_pts[2]
+                pcall(fnPl, dir_str, sh_len, 2,
+                    p1.wx, p1.wz, p1.radius, p1.strength,
+                    p2.wx, p2.wz, p2.radius, p2.strength)
+            elseif c >= 3 then
+                local p1, p2, p3 = send_pts[1], send_pts[2], send_pts[3]
+                pcall(fnPl, dir_str, sh_len, 3,
+                    p1.wx, p1.wz, p1.radius, p1.strength,
+                    p2.wx, p2.wz, p2.radius, p2.strength,
+                    p3.wx, p3.wz, p3.radius, p3.strength)
+            else
+                pcall(fnPl, dir_str, sh_len, 0)
+            end
+        end
+    end
+
+    -- Classify a nearby canopy/shelter entity -> radius, isTree (1.0 tree / 0.0 solid shelter), priority (or nil)
+    function HS_M2.ClassifyCanopyOccluder(e)
+        if not (e and e.Transform and e.HasTag) then return nil end
+        if e.IsValid and not e:IsValid() then return nil end
+        if e:HasTag("INLIMBO") or e:HasTag("stump") or e:HasTag("burnt") or e:HasTag("NOCLICK") then
+            return nil
+        end
+        local pref = e.prefab
+        if type(pref) == "string" then
+            local cm = CANOPY_PREFAB[pref]
+            if cm then
+                return cm[1], cm[2], cm[3]
+            end
+        end
+        local is_struct = e:HasTag("structure") or e:HasTag("tent")
+        local is_canopy = e:HasTag("canopy") or e:HasTag("shadecanopy")
+        local is_shelter = e:HasTag("shelter")
+        local is_tree = e:HasTag("tree")
+        if is_struct and (is_shelter or is_canopy or e:HasTag("tent")) then
+            return is_canopy and 4.2 or 3.4, 0.0, 4
+        end
+        if is_canopy then
+            return 6.5, 1.0, 3
+        end
+        if is_tree then
+            if e:HasTag("sapling") then return nil end
+            if type(pref) == "string" and (pref:find("_short", 1, true) or pref:find("_stump", 1, true)) then
+                return nil
+            end
+            if is_shelter then
+                local r = (type(pref) == "string" and pref:find("_tall", 1, true)) and 3.8 or 3.2
+                return r, 1.0, 2
+            end
+            return 2.3, 1.0, 1
+        end
+        if is_shelter then
+            return 3.2, 0.0, 3
+        end
+        return nil
+    end
+
+    -- 48m throttled (5Hz / 10Hz on move >= 2m) zero-GC Top-64 Canopy/Shelter Occluder sync
+    function HS_M2.SyncCanopyOccluders(dt_step, enabled)
+        local fnCan = rawget(GLOBAL, "HyperSmooth_SetCanopyOccluders")
+        if type(fnCan) ~= "function" then return end
+        local cc = HS_CFG.canopy_cache
+        if not enabled then
+            if cc.last_cnt > 0 or cc.last_px ~= nil then
+                cc.last_cnt = 0
+                cc.last_px = nil
+                cc.last_pz = nil
+                cc.accum = 999.0
+                pcall(fnCan, 0)
+            end
+            return
+        end
+        local player = rawget(GLOBAL, "ThePlayer")
+        if not (player and player.Transform) then return end
+        local ok_p, px, _, pz = pcall(player.Transform.GetWorldPosition, player.Transform)
+        if not (ok_p and type(px) == "number" and type(pz) == "number") then return end
+
+        local dt_num = (type(dt_step) == "number" and dt_step > 0.0 and dt_step < 0.5) and dt_step or 999.0
+        cc.accum = (cc.accum or 999.0) + dt_num
+        local moved = (cc.last_px == nil)
+            or (((px - cc.last_px) * (px - cc.last_px) + (pz - cc.last_pz) * (pz - cc.last_pz)) >= 4.0)
+        if cc.accum < 0.20 and not (moved and cc.accum >= 0.10) then
+            return
+        end
+        cc.accum = 0.0
+        cc.last_px = px
+        cc.last_pz = pz
+
+        local sim = rawget(GLOBAL, "TheSim")
+        local cx, cz, cr, ct, csc = cc.cand_x, cc.cand_z, cc.cand_r, cc.cand_t, cc.cand_score
+        local cnt = 0
+        local MAX_OCC = 64
+        if sim and sim.FindEntities then
+            local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 48, nil, HS_CFG.CANOPY_CANT_TAGS, HS_CFG.CANOPY_ONEOF_TAGS)
+            if ok_f and type(ents) == "table" then
+                for i = 1, #ents do
+                    local e = ents[i]
+                    if e and e ~= player then
+                        local rad, is_tree, prio = HS_M2.ClassifyCanopyOccluder(e)
+                        if rad ~= nil then
+                            local ok_ep, ex, _, ez = pcall(e.Transform.GetWorldPosition, e.Transform)
+                            if ok_ep and type(ex) == "number" and type(ez) == "number" then
+                                local dx, dz = ex - px, ez - pz
+                                local sc = prio * 10000.0 - (dx * dx + dz * dz)
+                                if cnt < MAX_OCC then
+                                    cnt = cnt + 1
+                                    local pos = cnt
+                                    while pos > 1 and sc > csc[pos - 1] do
+                                        cx[pos]  = cx[pos - 1]
+                                        cz[pos]  = cz[pos - 1]
+                                        cr[pos]  = cr[pos - 1]
+                                        ct[pos]  = ct[pos - 1]
+                                        csc[pos] = csc[pos - 1]
+                                        pos = pos - 1
+                                    end
+                                    cx[pos], cz[pos], cr[pos], ct[pos], csc[pos] = ex, ez, rad, is_tree, sc
+                                elseif sc > csc[MAX_OCC] then
+                                    local pos = MAX_OCC
+                                    while pos > 1 and sc > csc[pos - 1] do
+                                        cx[pos]  = cx[pos - 1]
+                                        cz[pos]  = cz[pos - 1]
+                                        cr[pos]  = cr[pos - 1]
+                                        ct[pos]  = ct[pos - 1]
+                                        csc[pos] = csc[pos - 1]
+                                        pos = pos - 1
+                                    end
+                                    cx[pos], cz[pos], cr[pos], ct[pos], csc[pos] = ex, ez, rad, is_tree, sc
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        cc.last_cnt = cnt
+        local unpack_fn = rawget(GLOBAL, "unpack")
+        if cnt > 0 and type(unpack_fn) == "function" then
+            local args = cc.args_buf
+            for i = 1, cnt do
+                local b = (i - 1) * 4
+                args[b + 1] = cx[i]
+                args[b + 2] = cz[i]
+                args[b + 3] = cr[i]
+                args[b + 4] = ct[i]
+            end
+            pcall(fnCan, cnt, unpack_fn(args, 1, cnt * 4))
+        else
+            pcall(fnCan, 0)
+        end
+    end
 end
 
 local function IsGamePausedSafe()
@@ -1114,12 +1542,22 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
     local paused = has_dt and IsGamePausedSafe() or false
 
     local tgt_day = 0.0
-    local tgt_stretch = 1.35
-    local tgt_sun_wx, tgt_sun_wz = 0.707, 0.707
+    local tgt_stretch = 0.69
+    local tgt_sun_wx, tgt_sun_wz = 0.0, -1.0
     local tgt_soft_mult = 1.0
+    local tgt_sun_r, tgt_sun_g, tgt_sun_b = 1.00, 0.97, 0.92
+    local tgt_amb_r, tgt_amb_g, tgt_amb_b = 0.26, 0.36, 0.56
+    local tgt_sun_energy = 0.0
+    local tgt_dir_gate = 0.0
+    local tgt_sun_factor = 0.0
+    local tgt_canopy_time = 0.0
+    local tgt_d_eff_ratio = 0.0
+    local tgt_sin_theta = 0.809
+    local cur_phase = "day"
 
     if not is_cave and wstate then
         local phase = wstate.phase or "day"
+        cur_phase = phase
         local raw_prog = type(wstate.timeinphase) == "number" and wstate.timeinphase or 0.5
         if raw_prog < 0.0 then raw_prog = 0.0 elseif raw_prog > 1.0 then raw_prog = 1.0 end
 
@@ -1162,62 +1600,109 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
             ci.since_tick = 0.0
         end
 
-        if phase == "day" then
-            -- Continuous East -> Noon -> West arc (leg: -2.3 -> +2.3)
-            local leg = 4.6 * (prog - 0.5)
-            local base_len = math.sqrt(leg * leg + 0.7225)
-            local inv = 1.0 / math.max(base_len, 1e-4)
-            tgt_sun_wx = -leg * inv
-            tgt_sun_wz = -0.85 * inv
-            tgt_stretch = base_len
-            tgt_day = Smoothstep01(prog / 0.045)
-            local noon_sin = math.sin(prog * math.pi)
-            tgt_soft_mult = 1.0 + 0.16 * (1.0 - noon_sin)
-        elseif phase == "dusk" then
-            -- Continuous western sunset motion (leg: +2.3 -> +3.8; ZERO dusk freeze!)
-            local leg = 2.3 + prog * 1.50
-            local base_len = math.sqrt(leg * leg + 0.7225)
-            local inv = 1.0 / math.max(base_len, 1e-4)
-            tgt_sun_wx = -leg * inv
-            tgt_sun_wz = -0.85 * inv
-            tgt_stretch = math.min(2.95, base_len)
-            local s = Smoothstep01(1.0 - prog)
-            tgt_day = s
-            tgt_soft_mult = 1.16 + 0.28 * (1.0 - s)
-        elseif phase == "night" and wstate.isfullmoon then
-            -- Continuous full-moon arc across the night sky
-            local leg = 3.2 * (prog - 0.5)
-            local base_len = math.sqrt(leg * leg + 0.81)
-            local inv = 1.0 / math.max(base_len, 1e-4)
-            tgt_sun_wx = -leg * inv
-            tgt_sun_wz = -0.90 * inv
-            tgt_stretch = math.min(2.40, base_len)
-            local sp = math.sin(prog * math.pi)
-            tgt_day = 0.68 * sp * math.sqrt(math.max(sp, 0.0))
-            tgt_soft_mult = 1.28
+        if phase == "day" or phase == "dusk" then
+            -- True Astronomical Sundial Ephemeris (Blueprint 3.1):
+            -- Continuous Day [0..0.78] + Dusk [0.78..1.00] -> H in [-H0, +H0], zero dusk plateau!
+            local u = (phase == "day") and (prog * 0.78) or (0.78 + prog * 0.22)
+            local delta = HS_M2.ComputeSolarDeclination(wstate)
+            local wx, wz, str, sin_t, e_sun, pen_sc, sr, sg, sb, ar, ag, ab = HS_M2.EvalSunEphemeris(u, delta)
+            tgt_sun_wx, tgt_sun_wz = wx, wz
+            tgt_stretch = str
+            tgt_sin_theta = sin_t
+            tgt_sun_energy = e_sun
+            tgt_soft_mult = pen_sc
+            tgt_sun_r, tgt_sun_g, tgt_sun_b = sr, sg, sb
+            tgt_amb_r, tgt_amb_g, tgt_amb_b = ar, ag, ab
+            tgt_d_eff_ratio = (e_sun > 1e-5) and (e_sun / (e_sun + 0.25)) or 0.0
+            tgt_day = math.min(1.0, tgt_d_eff_ratio / 0.76)
+            tgt_dir_gate = Smoothstep01(sin_t / 0.05)
+            tgt_sun_factor = Smoothstep01(e_sun / 0.45)
+            tgt_canopy_time = (phase == "dusk") and (1.0 - 0.28 * prog) or 1.0
+        elseif phase == "night" then
+            -- Independent Night Moon-Dial Track (Blueprint 3.1 / 1.4):
+            -- Full/gibbous moon walks high ~58 deg arc (stretch 0.60..1.25x, max <=40% daytime);
+            -- New moon / crescent -> directional weight 0.0 (100% point-light mode).
+            local moon_phase = HS_M2.GetMoonPhaseFactor(wstate)
+            if moon_phase > 0.01 then
+                local wx, wz, str, sin_tm, e_moon, pen_sc, moon_arc = HS_M2.EvalMoonEphemeris(prog, moon_phase)
+                tgt_sun_wx, tgt_sun_wz = wx, wz
+                tgt_stretch = str
+                tgt_sin_theta = sin_tm
+                tgt_sun_energy = e_moon
+                tgt_soft_mult = pen_sc
+                tgt_sun_r, tgt_sun_g, tgt_sun_b = 0.62, 0.74, 0.96
+                tgt_amb_r, tgt_amb_g, tgt_amb_b = 0.22, 0.30, 0.48
+                tgt_d_eff_ratio = (e_moon > 1e-5) and (e_moon / (e_moon + 0.30)) or 0.0
+                tgt_day = 0.40 * moon_phase * moon_arc
+                tgt_dir_gate = Smoothstep01(moon_arc / 0.15)
+                tgt_sun_factor = 0.0
+                tgt_canopy_time = 0.45 * moon_phase * moon_arc
+            else
+                tgt_sun_energy = 0.0
+                tgt_dir_gate = 0.0
+                tgt_day = 0.0
+                tgt_d_eff_ratio = 0.0
+                tgt_stretch = 1.15
+                tgt_sin_theta = 0.55
+                tgt_soft_mult = 1.45
+                tgt_sun_r, tgt_sun_g, tgt_sun_b = 0.62, 0.74, 0.96
+                tgt_amb_r, tgt_amb_g, tgt_amb_b = 0.24, 0.28, 0.38
+                tgt_sun_factor = 0.0
+                tgt_canopy_time = 0.0
+            end
         else
+            tgt_sun_energy = 0.0
+            tgt_dir_gate = 0.0
             tgt_day = 0.0
-            tgt_stretch = 1.75
-            tgt_soft_mult = 1.32
+            tgt_d_eff_ratio = 0.0
+            tgt_stretch = 1.15
+            tgt_sin_theta = 0.55
+            tgt_soft_mult = 1.45
+            tgt_amb_r, tgt_amb_g, tgt_amb_b = 0.24, 0.28, 0.38
         end
     elseif not wstate then
+        -- Pre-world fallback: equinox noon baseline
+        local wx, wz, str, sin_t, e_sun, pen_sc, sr, sg, sb, ar, ag, ab = HS_M2.EvalSunEphemeris(0.5, 0.0)
+        tgt_sun_wx, tgt_sun_wz = wx, wz
+        tgt_stretch = str
+        tgt_sin_theta = sin_t
+        tgt_sun_energy = e_sun
+        tgt_soft_mult = pen_sc
+        tgt_sun_r, tgt_sun_g, tgt_sun_b = sr, sg, sb
+        tgt_amb_r, tgt_amb_g, tgt_amb_b = ar, ag, ab
+        tgt_d_eff_ratio = e_sun / (e_sun + 0.25)
         tgt_day = 1.0
-        tgt_stretch = 1.35
-        tgt_sun_wx, tgt_sun_wz = 0.707, 0.707
-        tgt_soft_mult = 1.0
+        tgt_dir_gate = 1.0
+        tgt_sun_factor = 1.0
+        tgt_canopy_time = 1.0
     else
-        -- Cave: no sun, smooth handoff to nearby campfires/lanterns/torches
+        -- Cave: directional weight = 0.0 (100% point-light mode!)
+        cur_phase = "cave"
+        tgt_sun_energy = 0.0
+        tgt_dir_gate = 0.0
         tgt_day = 0.0
-        tgt_stretch = 1.75
-        tgt_soft_mult = 1.32
+        tgt_d_eff_ratio = 0.0
+        tgt_stretch = 1.15
+        tgt_sin_theta = 0.55
+        tgt_soft_mult = 1.45
+        tgt_sun_r, tgt_sun_g, tgt_sun_b = 0.62, 0.74, 0.96
+        tgt_amb_r, tgt_amb_g, tgt_amb_b = 0.24, 0.28, 0.38
+        tgt_sun_factor = 0.0
+        tgt_canopy_time = 0.0
     end
 
-    -- Multi-Light Energy-Weighted Night/Cave Solver (4Hz FindEntities cache + 240Hz live world-pos evaluation!)
-    -- v2.9.5: Also tracks entity-keyed Top-3 near-field point lights with dt-smooth fade-in/fade-out (zero hard pop!)
+    -- Multi-Light Energy-Weighted Near-Field Point-Light Solver (4Hz FindEntities cache + 240Hz live eval!)
+    -- M2: Tracks Top-3 near-field point lights with physical height H_L, source size S_L, RGB tint & smooth fade.
+    local tn_cur = GetActiveVisTune()
+    local has_pl_ex = (type(rawget(GLOBAL, "HyperSmooth_SetPointLightsEx")) == "function")
+    local pt_scan_needed = allow_night_light
+        and (current_visual_preset ~= 0) and (not IsExternalBcasActive())
+        and (ClampTuneValue("shadow_density", tn_cur.shadow_density) > 0.001)
+        and (has_pl_ex or tgt_day < 0.90)
     local nlc = studio_nl_cache
     if type(nlc.pt_slots) ~= "table" then nlc.pt_slots = {} end
     local pt_cand = {}
-    if allow_night_light and tgt_day < 0.90 then
+    if pt_scan_needed then
         local player = rawget(GLOBAL, "ThePlayer")
         local sim = rawget(GLOBAL, "TheSim")
         local px, pz = nil, nil
@@ -1231,7 +1716,7 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
         if px and pz and sim and sim.FindEntities and (nlc.accum >= 0.25 or type(nlc.ents) ~= "table") then
             nlc.accum = 0.0
             local cached = {}
-            local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 26, nil, { "INLIMBO", "DECOR", "NOCLICK" })
+            local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 32, nil, { "INLIMBO", "DECOR", "NOCLICK" })
             if ok_f and type(ents) == "table" then
                 for i = 1, #ents do
                     local e = ents[i]
@@ -1266,7 +1751,7 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
                             if ok_ep and type(ex) == "number" and type(ez) == "number" then
                                 local dx, dz = ex - px, ez - pz
                                 local d2 = dx * dx + dz * dz
-                                if d2 > 0.04 and d2 <= 324.0 then
+                                if d2 > 0.04 and d2 <= 400.0 then
                                     local dl = math.sqrt(d2)
                                     local w = (rad * rad) / (d2 + 4.0)
                                     sum_wx = sum_wx + (dx / dl) * w
@@ -1274,7 +1759,7 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
                                     sum_w  = sum_w + w
                                     sum_dist_w = sum_dist_w + math.min(dl / math.max(rad, 1.0), 2.2) * w
                                 end
-                                if rad > 1.8 and inten > 0.15 and d2 <= 676.0 then
+                                if rad > 1.8 and inten > 0.15 and d2 <= 1024.0 then
                                     local score = (rad * rad * inten) / (d2 + 4.0)
                                     local ins = #pt_cand + 1
                                     for k = 1, #pt_cand do
@@ -1282,13 +1767,19 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
                                     end
                                     if ins <= 3 then
                                         local r_norm = Smoothstep01((rad - 1.8) / 2.2)
-                                        local raw_str = math.min(1.0, math.max(0.25, inten * (0.45 + 0.55 * r_norm)))
+                                        local raw_str = math.min(1.25, math.max(0.28, inten * (0.50 + 0.60 * r_norm)))
+                                        local h_l, s_l, cr, cg, cb = HS_M2.ClassifyPointLight(e)
                                         table.insert(pt_cand, ins, {
                                             ent     = e,
                                             wx      = ex,
                                             wz      = ez,
                                             radius  = math.min(math.max(rad * 1.45, 3.0), 32.0),
                                             raw_str = raw_str,
+                                            h_l     = h_l,
+                                            s_l     = s_l,
+                                            cr      = cr,
+                                            cg      = cg,
+                                            cb      = cb,
                                             score   = score,
                                         })
                                         if #pt_cand > 3 then pt_cand[4] = nil end
@@ -1307,7 +1798,7 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
             nlc.wz = sum_wz / vlen
             nlc.presence = math.min(1.0, sum_w * 0.45) * (0.25 + 0.75 * coh)
             local avg_d = sum_dist_w / math.max(sum_w, 1e-4)
-            nlc.stretch = 1.35 + math.min(avg_d, 1.8) * 0.48
+            nlc.stretch = 1.05 + math.min(avg_d, 1.5) * 0.35
         else
             nlc.presence = 0.0
         end
@@ -1340,6 +1831,11 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
                 matched.wz     = c.wz
                 matched.radius = matched.radius + (c.radius - matched.radius) * pt_alpha
                 matched.target = c.raw_str
+                matched.h_l    = c.h_l
+                matched.s_l    = c.s_l
+                matched.cr     = c.cr
+                matched.cg     = c.cg
+                matched.cb     = c.cb
                 matched.score  = c.score
             elseif #pt_slots < 6 then
                 pt_slots[#pt_slots + 1] = {
@@ -1349,6 +1845,11 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
                     radius = c.radius,
                     weight = pt_damp and 0.0 or c.raw_str,
                     target = c.raw_str,
+                    h_l    = c.h_l,
+                    s_l    = c.s_l,
+                    cr     = c.cr,
+                    cg     = c.cg,
+                    cb     = c.cb,
                     score  = c.score,
                 }
             end
@@ -1380,15 +1881,19 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
                     wz       = sl.wz,
                     radius   = sl.radius,
                     strength = sl.weight,
+                    h_l      = sl.h_l or 1.40,
+                    s_l      = sl.s_l or 0.35,
+                    cr       = sl.cr or 1.00,
+                    cg       = sl.cg or 0.76,
+                    cb       = sl.cb or 0.44,
                 }
             end
         end
     end
     -- v2.9.5-E Transient Flash-Light Shadows (lightning / explosions / spell bursts: instant attack, smooth 1s decay!)
     do
-        local tn_fl = GetActiveVisTune()
         local fl_on = (current_visual_preset ~= 0) and (not IsExternalBcasActive())
-            and (ClampTuneValue("shadow_flash_lights", tn_fl.shadow_flash_lights) > 0.5)
+            and (ClampTuneValue("shadow_flash_lights", tn_cur.shadow_flash_lights) > 0.5)
         nlc.flash_enabled = fl_on
         local fslots = nlc.flash_slots
         if type(fslots) == "table" and #fslots > 0 then
@@ -1413,6 +1918,11 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
                                 wz       = fs.wz,
                                 radius   = fs.radius,
                                 strength = fstr,
+                                h_l      = 6.00,
+                                s_l      = 0.85,
+                                cr       = 0.86,
+                                cg       = 0.94,
+                                cb       = 1.00,
                                 is_flash = true,
                             }
                         end
@@ -1431,88 +1941,137 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
     end
     nlc.point_lights = pt_out
 
-    -- v2.9.5-E Weather/Season Dynamic Attenuation + Full-Moon Blue / Dusk Fire Blends
+    -- Weather/Season Dynamic Attenuation + Moon / Dusk Blends
+    -- Note: astronomical declination already drives seasonal altitude; season_mult stays subtle (+-10%).
     local tgt_weather_mult = 1.0
     local tgt_season_mult  = 1.0
     local tgt_moon_blend   = 0.0
     local tgt_dusk_blend   = 0.0
     do
-        local tn_env = GetActiveVisTune()
         local sw_lvl = (current_visual_preset ~= 0 and not IsExternalBcasActive())
-            and ClampTuneValue("shadow_weather", tn_env.shadow_weather) or 0.0
+            and ClampTuneValue("shadow_weather", tn_cur.shadow_weather) or 0.0
         if not is_cave and wstate then
             local ph = wstate.phase or "day"
-            if ph == "night" and wstate.isfullmoon then
-                tgt_moon_blend = 1.0
+            if ph == "night" then
+                tgt_moon_blend = HS_M2.GetMoonPhaseFactor(wstate)
             elseif ph == "dusk" then
                 tgt_dusk_blend = 1.0
             end
             if sw_lvl > 0.001 then
                 local precip = wstate.precipitation
                 if precip == "rain" or precip == "snow" then
-                    tgt_weather_mult = math.max(0.0, 1.0 - 0.40 * sw_lvl)
+                    tgt_weather_mult = math.max(0.15, 1.0 - 0.45 * sw_lvl)
                 end
                 local seas = wstate.season
                 if seas == "winter" then
-                    tgt_season_mult = math.max(0.40, 1.0 - 0.20 * sw_lvl)
+                    tgt_season_mult = math.max(0.75, 1.0 - 0.10 * sw_lvl)
                 elseif seas == "summer" then
-                    tgt_season_mult = math.min(1.40, 1.0 + 0.20 * sw_lvl)
+                    tgt_season_mult = math.min(1.20, 1.0 + 0.10 * sw_lvl)
                 end
             end
         end
     end
 
+    -- Decoupled directional track in M2 4-channel mode: campfires NEVER twist Sun or Moon direction!
+    local pt_decoupled = has_pl_ex and allow_night_light
+        and (ClampTuneValue("shadow_point_lights", tn_cur.shadow_point_lights) > 0.5)
+    local lx, lz = tgt_sun_wx, tgt_sun_wz
+    local tgt_eff_stretch = tgt_stretch
+    local tgt_eff_soft = tgt_soft_mult
     local mix_w = Smoothstep01(tgt_day)
     local nl_w = (1.0 - mix_w) * (nlc.presence > 0.01 and 1.0 or 0.0)
-    local lx = tgt_sun_wx * mix_w + nlc.wx * nl_w
-    local lz = tgt_sun_wz * mix_w + nlc.wz * nl_w
-    local llen = math.sqrt(lx * lx + lz * lz)
-    if llen > 1e-4 then
-        lx, lz = lx / llen, lz / llen
+    if pt_decoupled then
+        if tgt_dir_gate <= 0.005 and nlc.presence > 0.01 then
+            -- New moon / cave (dir channel OFF): steer theta_cam toward firelight for 3D sprite relief
+            lx, lz = nlc.wx, nlc.wz
+            tgt_eff_stretch = nlc.stretch
+        end
     else
-        lx, lz = tgt_sun_wx, tgt_sun_wz
+        lx = tgt_sun_wx * mix_w + nlc.wx * nl_w
+        lz = tgt_sun_wz * mix_w + nlc.wz * nl_w
+        local llen = math.sqrt(lx * lx + lz * lz)
+        if llen > 1e-4 then
+            lx, lz = lx / llen, lz / llen
+        else
+            lx, lz = tgt_sun_wx, tgt_sun_wz
+        end
+        if nl_w > 0.001 then
+            tgt_eff_stretch = tgt_stretch * mix_w + nlc.stretch * (1.0 - mix_w)
+        end
+        tgt_eff_soft = tgt_soft_mult * mix_w + 1.40 * (1.0 - mix_w)
     end
-    local tgt_eff_stretch = tgt_stretch * mix_w + nlc.stretch * (1.0 - mix_w)
-    if nl_w <= 0.001 then tgt_eff_stretch = tgt_stretch end
     local tgt_eff_presence = math.max(tgt_day, nlc.presence)
-    local tgt_eff_soft = tgt_soft_mult * mix_w + 1.32 * (1.0 - mix_w)
 
-    -- Frame-rate-independent exponential damping across ALL geometric light & shadow attributes!
+    -- Frame-rate-independent exponential damping across ALL geometric & photometric sundial attributes!
     local sm = (type(smooth_lvl) == "number") and smooth_lvl or 0.65
     if sm < 0.0 then sm = 0.0 elseif sm > 1.0 then sm = 1.0 end
     local use_damp = studio_light_init and has_dt and (not paused)
+    local dark_phase_flip = (st.last_dir_phase ~= nil and st.last_dir_phase ~= cur_phase)
+        and ((st.sun_energy or 0.0) < 0.005) and (tgt_sun_energy < 0.02)
+    st.last_dir_phase = cur_phase
+
     if use_damp then
-        local night_boost = (mix_w < 0.5 and nl_w > 0.01) and 2.2 or 0.0
+        local night_boost = (tgt_dir_gate < 0.25 and nlc.presence > 0.01) and 2.2 or 0.0
         local rate = 2.2 + night_boost + (1.0 - sm) * (1.0 - sm) * 20.0
         local a = 1.0 - math.exp(-dt_step * rate)
-        -- True circular angular damping (2D SLERP): constant smooth rotation with zero 180-deg chord stall!
-        local cur_ang = math.atan2(st.sun_wz, st.sun_wx)
-        local tgt_ang = math.atan2(lz, lx)
-        local dang = math.atan2(math.sin(tgt_ang - cur_ang), math.cos(tgt_ang - cur_ang))
-        local new_ang = cur_ang + dang * a
-        st.sun_wx = math.cos(new_ang)
-        st.sun_wz = math.sin(new_ang)
-        st.stretch      = st.stretch + (tgt_eff_stretch - st.stretch) * a
-        st.day_factor   = st.day_factor + (tgt_day - st.day_factor) * a
-        st.eff_presence = st.eff_presence + (tgt_eff_presence - st.eff_presence) * a
-        st.soft_mult    = st.soft_mult + (tgt_eff_soft - st.soft_mult) * a
+        if dark_phase_flip then
+            -- Sunrise / moonrise across dark horizon: snap direction to East while energy is ~0 (no 180 deg sweep!)
+            st.sun_wx  = lx
+            st.sun_wz  = lz
+            st.stretch = tgt_eff_stretch
+        else
+            local cur_ang = math.atan2(st.sun_wz, st.sun_wx)
+            local tgt_ang = math.atan2(lz, lx)
+            local dang = math.atan2(math.sin(tgt_ang - cur_ang), math.cos(tgt_ang - cur_ang))
+            local new_ang = cur_ang + dang * a
+            st.sun_wx  = math.cos(new_ang)
+            st.sun_wz  = math.sin(new_ang)
+            st.stretch = st.stretch + (tgt_eff_stretch - st.stretch) * a
+        end
+        st.day_factor       = st.day_factor + (tgt_day - st.day_factor) * a
+        st.eff_presence     = st.eff_presence + (tgt_eff_presence - st.eff_presence) * a
+        st.soft_mult        = st.soft_mult + (tgt_eff_soft - st.soft_mult) * a
+        st.sun_energy       = (st.sun_energy or 0.0) + (tgt_sun_energy - (st.sun_energy or 0.0)) * a
+        st.dir_gate         = (st.dir_gate or 0.0) + (tgt_dir_gate - (st.dir_gate or 0.0)) * a
+        st.sun_factor       = (st.sun_factor or 0.0) + (tgt_sun_factor - (st.sun_factor or 0.0)) * a
+        st.d_eff_ratio      = (st.d_eff_ratio or 0.0) + (tgt_d_eff_ratio - (st.d_eff_ratio or 0.0)) * a
+        st.sin_theta        = (st.sin_theta or 0.809) + (tgt_sin_theta - (st.sin_theta or 0.809)) * a
         local wa = 1.0 - math.exp(-dt_step * 3.0)
-        st.weather_mult = (st.weather_mult or 1.0) + (tgt_weather_mult - (st.weather_mult or 1.0)) * wa
-        st.season_mult  = (st.season_mult or 1.0) + (tgt_season_mult - (st.season_mult or 1.0)) * wa
-        st.moon_blend   = (st.moon_blend or 0.0) + (tgt_moon_blend - (st.moon_blend or 0.0)) * wa
-        st.dusk_blend   = (st.dusk_blend or 0.0) + (tgt_dusk_blend - (st.dusk_blend or 0.0)) * wa
+        st.sun_r            = (st.sun_r or 1.00) + (tgt_sun_r - (st.sun_r or 1.00)) * wa
+        st.sun_g            = (st.sun_g or 0.97) + (tgt_sun_g - (st.sun_g or 0.97)) * wa
+        st.sun_b            = (st.sun_b or 0.92) + (tgt_sun_b - (st.sun_b or 0.92)) * wa
+        st.amb_r            = (st.amb_r or 0.26) + (tgt_amb_r - (st.amb_r or 0.26)) * wa
+        st.amb_g            = (st.amb_g or 0.36) + (tgt_amb_g - (st.amb_g or 0.36)) * wa
+        st.amb_b            = (st.amb_b or 0.56) + (tgt_amb_b - (st.amb_b or 0.56)) * wa
+        st.canopy_time_mult = (st.canopy_time_mult or 1.0) + (tgt_canopy_time - (st.canopy_time_mult or 1.0)) * wa
+        st.weather_mult     = (st.weather_mult or 1.0) + (tgt_weather_mult - (st.weather_mult or 1.0)) * wa
+        st.season_mult      = (st.season_mult or 1.0) + (tgt_season_mult - (st.season_mult or 1.0)) * wa
+        st.moon_blend       = (st.moon_blend or 0.0) + (tgt_moon_blend - (st.moon_blend or 0.0)) * wa
+        st.dusk_blend       = (st.dusk_blend or 0.0) + (tgt_dusk_blend - (st.dusk_blend or 0.0)) * wa
     else
-        st.sun_wx       = lx
-        st.sun_wz       = lz
-        st.stretch      = tgt_eff_stretch
-        st.day_factor   = tgt_day
-        st.eff_presence = tgt_eff_presence
-        st.soft_mult    = tgt_eff_soft
-        st.weather_mult = tgt_weather_mult
-        st.season_mult  = tgt_season_mult
-        st.moon_blend   = tgt_moon_blend
-        st.dusk_blend   = tgt_dusk_blend
-        studio_light_init = true
+        st.sun_wx           = lx
+        st.sun_wz           = lz
+        st.stretch          = tgt_eff_stretch
+        st.day_factor       = tgt_day
+        st.eff_presence     = tgt_eff_presence
+        st.soft_mult        = tgt_eff_soft
+        st.sun_r            = tgt_sun_r
+        st.sun_g            = tgt_sun_g
+        st.sun_b            = tgt_sun_b
+        st.amb_r            = tgt_amb_r
+        st.amb_g            = tgt_amb_g
+        st.amb_b            = tgt_amb_b
+        st.sun_energy       = tgt_sun_energy
+        st.dir_gate         = tgt_dir_gate
+        st.sun_factor       = tgt_sun_factor
+        st.canopy_time_mult = tgt_canopy_time
+        st.d_eff_ratio      = tgt_d_eff_ratio
+        st.sin_theta        = tgt_sin_theta
+        st.weather_mult     = tgt_weather_mult
+        st.season_mult      = tgt_season_mult
+        st.moon_blend       = tgt_moon_blend
+        st.dusk_blend       = tgt_dusk_blend
+        studio_light_init   = true
     end
     st.env_shadow_mult = (st.weather_mult or 1.0) * (st.season_mult or 1.0)
 
@@ -1545,7 +2104,8 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
 
     st.shad_wx  = -st.sun_wx
     st.shad_wz  = -st.sun_wz
-    st.elev_rad = math.atan(1.0 / math.max(st.stretch, 0.40))
+    local st_clamped = math.max(0.0, math.min(1.0, st.sin_theta or 0.6))
+    st.elev_rad = math.asin(st_clamped)
     st.sun_u    = math.max(0.05, math.min(0.95, 0.5 + math.cos(st.theta_cam) * 0.36))
     st.sun_v    = math.max(0.05, math.min(0.65, 0.20 + math.sin(st.theta_cam) * 0.14))
     st.sun_sx   = st.sun_u
@@ -1666,15 +2226,6 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                 hf_on,
                 ClampTuneValue("hitfeel_vfx", tn.hitfeel_vfx))
         end
-        if type(HS_VOLLIGHT) == "table" and type(HS_VOLLIGHT.ApplyConfig) == "function" then
-            pcall(HS_VOLLIGHT.ApplyConfig,
-                is_van and 0.0 or ClampTuneValue("vol_lightrays", tn.vol_lightrays),
-                is_van and 0.0 or ClampTuneValue("vol_cloud_shade", tn.vol_cloud_shade),
-                is_van and 0.0 or ClampTuneValue("vol_canopy_shade", tn.vol_canopy_shade),
-                is_van and 0.0 or ClampTuneValue("vol_edge_fog", tn.vol_edge_fog),
-                is_van and 0.0 or ClampTuneValue("vol_ground_fog", tn.vol_ground_fog),
-                is_van and 0 or ClampTuneValue("vol_lightrays_everywhere", tn.vol_lightrays_everywhere))
-        end
         local fnOcPbr = rawget(GLOBAL, "HyperSmooth_SetOceanPbr")
         if type(fnOcPbr) == "function" then
             if is_van or IsExternalBcasActive() then
@@ -1689,20 +2240,24 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
         end
     end
 
-    -- Native C++ World Studio Bus: 3D Entity Surface Lighting + Procedural Ocean Caustics + World-Space ShadowMask FBO v2.9.5
-    local fnWs = rawget(GLOBAL, "HyperSmooth_SetWorldStudio")
-    local fnSd = rawget(GLOBAL, "HyperSmooth_SetShadowDyn")
-    local fnSc = rawget(GLOBAL, "HyperSmooth_SetShadowConfig")
-    local fnPl = rawget(GLOBAL, "HyperSmooth_SetPointLights")
-    local fnWr = rawget(GLOBAL, "HyperSmooth_SetWaterRefl")
+    -- Native C++ World Studio Bus: 3D Entity Surface Lighting + Ocean Caustics + M2 4-Channel Physical ShadowMask FBO
+    local fnWs   = rawget(GLOBAL, "HyperSmooth_SetWorldStudio")
+    local fnSd   = rawget(GLOBAL, "HyperSmooth_SetShadowDyn")
+    local fnSc   = rawget(GLOBAL, "HyperSmooth_SetShadowConfig")
+    local fnPl   = rawget(GLOBAL, "HyperSmooth_SetPointLights")
+    local fnPlEx = rawget(GLOBAL, "HyperSmooth_SetPointLightsEx")
+    local fnSun  = rawget(GLOBAL, "HyperSmooth_SetSundialLighting")
+    local fnWr   = rawget(GLOBAL, "HyperSmooth_SetWaterRefl")
+    local gpu_canopy_active = false
     if type(fnWs) == "function" then
         if is_van or IsExternalBcasActive() then
             pcall(fnWs, 0.0, 0.5, 0.5, 0.5, 0.5, 0.785, 0.75, 0.0, 0.0, 0.92, 0.85, 0.85, -0.707, -0.707, 1.35, 0.0)
             if type(fnSd) == "function" then
                 pcall(fnSd, studio_wind_clock, 0.0, 0.0, 1.0)
             end
-            if type(fnPl) == "function" then
-                pcall(fnPl, 0.0, 1.0, 0)
+            HS_M2.PushPointLights(fnPlEx, fnPl, 0.0, 1.0, nil)
+            if type(fnSun) == "function" then
+                pcall(fnSun, 1.00, 0.97, 0.92, 0.0, 0.26, 0.36, 0.56, 0.0, 0.0, 0.0)
             end
             if type(fnWr) == "function" then
                 pcall(fnWr, 0.0, 0.55, 1.00)
@@ -1714,6 +2269,7 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
             else
                 studio_light_state.world_shadow_v2_active = false
             end
+            HS_M2.SyncCanopyOccluders(dt_step, false)
             if prev_v2 ~= nil and prev_v2 ~= studio_light_state.world_shadow_v2_active then
                 studio_light_state.world_shadow_v2_changed = true
             end
@@ -1724,18 +2280,27 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
             local gl_str = ClampTuneValue("glint_str", tn.glint_str)
             local allow_nl = (tn.shadow_night or 0) > 0.5
             local lst = precomputed_lst or ComputeWorldLightingState(allow_nl, dt_step, ClampTuneValue("shadow_smooth", tn.shadow_smooth))
-            local has_fn_pl = (type(fnPl) == "function")
+            local has_pl_ex = (type(fnPlEx) == "function")
+            local has_fn_pl = has_pl_ex or (type(fnPl) == "function")
+            local has_sundial = (type(fnSun) == "function")
             local pt_on = has_fn_pl and allow_nl and (ClampTuneValue("shadow_point_lights", tn.shadow_point_lights) > 0.5)
             local pt_user_str = ClampTuneValue("shadow_point_strength", tn.shadow_point_strength)
             local sun_w = Smoothstep01(lst.day_factor or 0.0)
             local night_w = 1.0 - sun_w
             local dusk_pt = ClampTuneValue("shadow_dusk_point", tn.shadow_dusk_point)
             local dusk_scale = math.max(0.0, 1.0 + (dusk_pt - 1.0) * (lst.dusk_blend or 0.0))
-            local eff_pt_scale = pt_on and math.min(1.5, pt_user_str * night_w * dusk_scale) or 0.0
+            local eff_pt_scale
+            if has_pl_ex then
+                -- M2 4-channel physical radiance: campfires operate naturally across day/dusk/night!
+                eff_pt_scale = pt_on and math.min(2.0, pt_user_str * dusk_scale) or 0.0
+            else
+                eff_pt_scale = pt_on and math.min(1.5, pt_user_str * night_w * dusk_scale) or 0.0
+            end
 
             local pts = studio_nl_cache.point_lights
             local send_pts = {}
             local max_pt_str = 0.0
+            local pt_cap = has_pl_ex and 2.0 or 1.0
             if has_fn_pl and sh_den > 0.001 and type(pts) == "table" then
                 for i = 1, math.min(#pts, 3) do
                     local p = pts[i]
@@ -1748,28 +2313,41 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                         s = 0.0
                     end
                     if s > 0.008 and (p.radius or 0.0) > 0.5 then
-                        local clamped_s = math.min(1.0, s)
-                        send_pts[#send_pts + 1] = { wx = p.wx, wz = p.wz, radius = p.radius, strength = clamped_s }
+                        local clamped_s = math.min(pt_cap, s)
+                        send_pts[#send_pts + 1] = {
+                            wx = p.wx, wz = p.wz, radius = p.radius, strength = clamped_s,
+                            h_l = p.h_l or 1.40, s_l = p.s_l or 0.35,
+                            cr = p.cr or 1.00, cg = p.cg or 0.76, cb = p.cb or 0.44,
+                        }
                         if clamped_s > max_pt_str then max_pt_str = clamped_s end
                     end
                 end
             end
 
-            -- Clean Parallel <-> Radial Handoff + Weather/Season directional modulation:
-            -- Rain/Snow/Winter/Summer scale directional sun/moon shadow cleanly without weakening campfire shadows!
+            -- M2 Sundial Radiance vs Legacy Single-Channel Handoff:
+            -- When HyperSmooth_SetSundialLighting is active, pass base user shadow_density (d0) and horizon-gated
+            -- dirStrength (1.0 when sun/moon up, 0.0 at new moon/cave) so M_ground applies E_sun/(E_sun+E_amb) ONCE
+            -- without double-fading dusk shadows or starving night campfire shadows!
             local env_mult = lst.env_shadow_mult or 1.0
-            local sun_eff = sun_w * env_mult
-            local dir_str = pt_on and math.min(1.0, sun_eff) or math.min(1.0, env_mult)
-            local shad_presence = pt_on and math.max(sun_eff, max_pt_str) or ((lst.eff_presence or 0.0) * env_mult)
-            local dir_active
-            if pt_on then
-                dir_active = (dir_str > 0.005)
+            local sun_energy_eff = (lst.sun_energy or 0.0) * env_mult
+            local dir_str, dir_active, eff_den
+            if has_sundial then
+                dir_str = math.max(0.0, math.min(1.0, lst.dir_gate or 0.0))
+                dir_active = (dir_str > 0.005) and (sun_energy_eff > 0.001)
+                eff_den = (sh_den > 0.001) and sh_den or 0.0
             else
-                dir_active = (((lst.eff_presence or 0.0) * env_mult) > 0.005)
+                local sun_eff = sun_w * env_mult
+                dir_str = pt_on and math.min(1.0, sun_eff) or math.min(1.0, env_mult)
+                local shad_presence = pt_on and math.max(sun_eff, max_pt_str) or ((lst.eff_presence or 0.0) * env_mult)
+                if pt_on then
+                    dir_active = (dir_str > 0.005)
+                else
+                    dir_active = (((lst.eff_presence or 0.0) * env_mult) > 0.005)
+                end
+                eff_den = (sh_den > 0.001) and math.min(1.0, sh_den * shad_presence) or 0.0
             end
             local proj_on = (sh_den > 0.001 and dir_active) and 1.0 or 0.0
-            local eff_stretch = math.max(0.35, math.min(4.20, lst.stretch * sh_len))
-            local eff_den = (sh_den > 0.001) and math.min(1.0, sh_den * shad_presence) or 0.0
+            local eff_stretch = math.max(0.20, math.min(2.97, (lst.stretch or 0.69) * sh_len))
             local eff_soft = math.max(0.00, math.min(2.00, ClampTuneValue("shadow_soft", tn.shadow_soft)))
             pcall(fnWs,
                 sl_str,
@@ -1837,20 +2415,28 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                 studio_light_state.world_shadow_v2_active = false
             end
             if has_fn_pl then
-                local c = #send_pts
-                if c == 1 then
-                    local p1 = send_pts[1]
-                    pcall(fnPl, dir_str, sh_len, 1, p1.wx, p1.wz, p1.radius, p1.strength)
-                elseif c == 2 then
-                    local p1, p2 = send_pts[1], send_pts[2]
-                    pcall(fnPl, dir_str, sh_len, 2, p1.wx, p1.wz, p1.radius, p1.strength, p2.wx, p2.wz, p2.radius, p2.strength)
-                elseif c >= 3 then
-                    local p1, p2, p3 = send_pts[1], send_pts[2], send_pts[3]
-                    pcall(fnPl, dir_str, sh_len, 3, p1.wx, p1.wz, p1.radius, p1.strength, p2.wx, p2.wz, p2.radius, p2.strength, p3.wx, p3.wz, p3.radius, p3.strength)
-                else
-                    pcall(fnPl, dir_str, sh_len, 0)
-                end
+                HS_M2.PushPointLights(fnPlEx, fnPl, dir_str, sh_len, send_pts)
             end
+            local canopy_val = ClampTuneValue("vol_canopy_shade", tn.vol_canopy_shade)
+            local canopy_eff = (sh_den > 0.001) and (canopy_val * (lst.canopy_time_mult or 0.0)) or 0.0
+            if has_sundial then
+                local sun_factor_eff = math.max(0.0, math.min(1.0, (lst.sun_factor or 0.0) * (lst.weather_mult or 1.0)))
+                local dapple_str = (canopy_eff > 0.001 and sun_factor_eff > 0.001) and 0.55 or 0.0
+                pcall(fnSun,
+                    lst.sun_r or 1.00, lst.sun_g or 0.97, lst.sun_b or 0.92,
+                    sun_energy_eff,
+                    lst.amb_r or 0.26, lst.amb_g or 0.36, lst.amb_b or 0.56,
+                    canopy_eff,
+                    dapple_str,
+                    sun_factor_eff)
+            end
+            -- Exact double-darkening gate matching native CompositeGroundQuad:
+            -- GPU Canopy Soft Occlusion runs iff world_shadow_v2_active && shadow_density > 0.001 && canopyStrength > 0.001
+            gpu_canopy_active = has_sundial
+                and (studio_light_state.world_shadow_v2_active == true)
+                and (sh_den > 0.001)
+                and (canopy_val > 0.001)
+            HS_M2.SyncCanopyOccluders(dt_step, gpu_canopy_active and (canopy_eff > 0.001))
             if type(fnWr) == "function" then
                 pcall(fnWr,
                     ClampTuneValue("water_refl_str", tn.water_refl_str),
@@ -1863,7 +2449,18 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
         end
     end
 
-    -- M4 True Tag-Whitelisted Foliage Wind-Sway & Player-Walk Wake (100% decoupled from shadows!)
+    if type(HS_VOLLIGHT) == "table" and type(HS_VOLLIGHT.ApplyConfig) == "function" then
+        pcall(HS_VOLLIGHT.ApplyConfig,
+            is_van and 0.0 or ClampTuneValue("vol_lightrays", tn.vol_lightrays),
+            is_van and 0.0 or ClampTuneValue("vol_cloud_shade", tn.vol_cloud_shade),
+            is_van and 0.0 or ClampTuneValue("vol_canopy_shade", tn.vol_canopy_shade),
+            is_van and 0.0 or ClampTuneValue("vol_edge_fog", tn.vol_edge_fog),
+            is_van and 0.0 or ClampTuneValue("vol_ground_fog", tn.vol_ground_fog),
+            is_van and 0 or ClampTuneValue("vol_lightrays_everywhere", tn.vol_lightrays_everywhere),
+            gpu_canopy_active)
+    end
+
+    -- M4 True Tag-Whitelisted Foliage Wind-Sway & Player-Walk Wake (48m radius / 512 anchors aligned w/ kShadowHalfExtent!)
     local fnWf = rawget(GLOBAL, "HyperSmooth_SetWindField")
     local fnFa = rawget(GLOBAL, "HyperSmooth_SetFoliageAnchors")
     if type(fnWf) == "function" then
@@ -1898,7 +2495,7 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                     fc.args_buf = args
                     local cnt = 0
                     if sim and sim.FindEntities then
-                        local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 24, nil, HS_CFG.FOLIAGE_CANT_TAGS, HS_CFG.FOLIAGE_ONEOF_TAGS)
+                        local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 48, nil, HS_CFG.FOLIAGE_CANT_TAGS, HS_CFG.FOLIAGE_ONEOF_TAGS)
                         if ok_f and type(ents) == "table" then
                             for i = 1, #ents do
                                 local e = ents[i]
@@ -1924,7 +2521,7 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                                                 args[base + 1] = ex
                                                 args[base + 2] = ez
                                                 args[base + 3] = cls
-                                                if cnt >= 128 then break end
+                                                if cnt >= 512 then break end
                                             end
                                         end
                                     end

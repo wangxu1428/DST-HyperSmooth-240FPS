@@ -45,7 +45,6 @@
 #include <vector>
 
 #include "gl_state_cache.h"
-#include "blue_noise_64.h"
 
 namespace hs_world_shadow {
 
@@ -58,6 +57,8 @@ inline constexpr uint32_t kGlDepthComponent16       = 0x81A5u;
 inline constexpr uint32_t kGlTexture2D              = 0x0DE1u;
 inline constexpr uint32_t kGlTexture0               = 0x84C0u;
 inline constexpr uint32_t kGlRgba                   = 0x1908u;
+inline constexpr uint32_t kGlRg                     = 0x8227u;
+inline constexpr uint32_t kGlRg8                    = 0x822Bu;
 inline constexpr uint32_t kGlUnsignedByte           = 0x1401u;
 inline constexpr uint32_t kGlUnsignedShort          = 0x1403u;
 inline constexpr uint32_t kGlFloat                  = 0x1406u;
@@ -115,18 +116,37 @@ inline constexpr uint32_t kLegacyBatchTexSlots      = 8u;
 inline constexpr uint32_t BatchSlotToTexUnit(uint32_t slot) noexcept {
     return (slot < 8u) ? (kBatchTexUnitBase + slot) : (16u + (slot - 8u));
 }
-inline constexpr uint32_t kCompositeTexUnit         = 14u; // Unused by DST (0..5) & SpriteBatch (6..13)
-inline constexpr uint32_t kBlueNoiseTexUnit         = 15u; // 64x64 Void-and-Cluster Blue Noise (GL_TEXTURE15)
+inline constexpr uint32_t kCanopyCompositeTexUnit   = 13u; // Temporary unit inside Canopy blur & CompositeGroundQuad only
+inline constexpr uint32_t kCompositeTexUnit         = 14u; // ShadowVis (RGBA8 2048x2048: R=sun, G/B/A=pt1..3), persists for ANIM recv
+inline constexpr uint32_t kShadowHeightTexUnit      = 15u; // ShadowHeight (RG8 1024x1024: R=contact prox, G=dir hMax), persists for ANIM recv
+inline constexpr uint32_t kShadowMaxHdRes           = 2048u; // Hard-locked at 2048x2048 (never 4096 -> -60% VRAM bandwidth!)
+inline constexpr uint32_t kShadowHeightMaxRes       = 1024u;
+inline constexpr uint32_t kCanopyRes512             = 512u;
+inline constexpr uint32_t kCanopyRes256             = 256u;
+inline constexpr uint32_t kCanopyRes128             = 128u;
 inline constexpr float    kShadowHalfExtent         = 48.0f; // 96x96 world units = 24x24 DST tiles
 inline constexpr float    kWorldUnitsPerTile        = 4.0f;  // 1 DST turf tile = 4.0 world units
 inline constexpr uint32_t kMaxPointShadowLights     = 3u;    // Top-3 near-field campfire/lantern point shadows
+inline constexpr uint32_t kMaxCanopyOccluders       = 64u;   // Lua-registered canopy/shelter discs (trees + tents/siestahuts)
 inline constexpr size_t   kMaxDeferredBatches       = 2048u; // Covers 800+ stencil-flush mega-bases in 1 FBO bind!
 
 struct PointShadowLight {
-    float wx       = 0.0f;
-    float wz       = 0.0f;
-    float radius   = 0.0f; // <= 0.5f disables this slot
-    float strength = 0.0f; // [0, 1] shadow contribution weight
+    float wx         = 0.0f;
+    float wz         = 0.0f;
+    float radius     = 0.0f;  // <= 0.5f disables this slot
+    float strength   = 0.0f;  // [0, 2.0] intensity / shadow contribution weight
+    float height     = 1.35f; // H_L physical flame/source height in world meters [0.35, 10.0]
+    float sourceSize = 0.45f; // S_L physical source diameter in world meters [0.05, 2.0]
+    float tintR      = 1.00f; // RGB light color [0, 2.0]
+    float tintG      = 0.72f;
+    float tintB      = 0.42f;
+};
+
+struct CanopyOccluder {
+    float wx     = 0.0f;
+    float wz     = 0.0f;
+    float radius = 0.0f;
+    float isTree = 0.0f; // 1.0 = tree canopy (Komorebi dapple), 0.0 = solid shelter/tent
 };
 
 struct ShadowConfig {
@@ -134,8 +154,8 @@ struct ShadowConfig {
     float dirWz             = -0.707f;
     float stretch           = 1.35f;
     float projOn            = 0.0f;
-    float dirStrength       = 1.0f;  // [0, 1] directional pass weight (0 at pure point-light night)
-    float pointStretchScale = 1.0f;  // [0.5, 1.8] user shadow_length applied to point-light stretch
+    float dirStrength       = 1.0f;  // [0, 1] directional pass gate (0 at pure point-light night/caves)
+    float pointStretchScale = 1.0f;  // [0.5, 1.8] user shadow_length applied smoothly to point-light stretch
     float windTime          = 0.0f;
     float swayAmp           = 0.45f;
     float heightFade        = 0.55f;
@@ -146,11 +166,11 @@ struct ShadowConfig {
     float tintG             = 0.14f;
     float tintB             = 0.38f;
     float entityRecv        = 0.68f;
-    float ovalKeep          = 0.24f;
+    float ovalKeep          = 0.30f;
     float minHeight         = 0.0f;  // [0, 1.5] world-unit sprite height cutoff (0 = all standing sprites)
-    uint32_t maxHdRes       = 2048u; // Native GL can scale up to 4096 when BluRay clarity is active
+    uint32_t maxHdRes       = kShadowMaxHdRes; // Hard-locked at 2048x2048 even at clarity_grade >= 3
     uint32_t temporalStride = 1u;    // Opt-in temporal shadow reuse cadence (1=every frame, 2=every 2nd, 3=every 3rd; zero FBO realloc!)
-    bool  fastEntityReceive1Tap = false; // Opt-in 1-tap fast entity shadow receive (HS_RECV_BOUNDS.w = 0.65f, cuts 80% 4K shadow fetches)
+    bool  fastEntityReceive1Tap = false; // Opt-in 1-tap fast entity shadow receive (HS_RECV_BOUNDS.w = 0.65f)
     bool  hdMode            = true;
     bool  skipNightmare     = true;
     bool  hasLuaCam         = false;
@@ -160,6 +180,21 @@ struct ShadowConfig {
     float luaCamRightZ      = -0.707f;
     uint32_t         pointLightCount = 0u;
     PointShadowLight pointLights[kMaxPointShadowLights]{};
+    // M2 Sundial physical radiance & Canopy soft occlusion state
+    bool           sundialActive   = false;
+    float          sunR            = 1.00f;
+    float          sunG            = 0.97f;
+    float          sunB            = 0.92f;
+    float          sunEnergy       = 0.75f;
+    float          ambR            = 0.26f;
+    float          ambG            = 0.36f;
+    float          ambB            = 0.56f;
+    float          canopyStrength  = 0.0f;
+    float          dappleStrength  = 0.0f;
+    float          sunFactor       = 0.0f;
+    uint32_t       canopyCount     = 0u;
+    uint32_t       canopyGen       = 0u;
+    CanopyOccluder canopyOccluders[kMaxCanopyOccluders]{};
 };
 
 inline bool IsPointLightValid(const PointShadowLight& pl) noexcept {
@@ -183,7 +218,8 @@ inline bool HasActiveDirectionalShadow(const ShadowConfig& cfg) noexcept {
 
 inline bool HasAnyShadowLight(const ShadowConfig& cfg) noexcept {
     return std::isfinite(cfg.density) && cfg.density > 0.001f &&
-           (HasActiveDirectionalShadow(cfg) || HasActivePointLights(cfg));
+           (HasActiveDirectionalShadow(cfg) || HasActivePointLights(cfg) ||
+            (std::isfinite(cfg.canopyStrength) && cfg.canopyStrength > 0.001f));
 }
 
 inline bool PointLightTouchesAabbXZ(const PointShadowLight& pl, const float boundsXZ[4]) noexcept {
@@ -201,8 +237,8 @@ inline bool PointLightTouchesEntityXZ(const PointShadowLight& pl, float wx, floa
     const float dz = wz - pl.wz;
     const float d2 = dx * dx + dz * dz;
     const float reach = pl.radius + 1.5f;
-    // Exclude entities strictly inside the flame origin (<= 0.40) and beyond reach
-    return d2 > 0.16f && d2 < (reach * reach);
+    // Exclude entities strictly inside the flame origin (<= 0.25) and beyond reach
+    return d2 > 0.0625f && d2 < (reach * reach);
 }
 
 struct GlShadowOps {
@@ -407,7 +443,7 @@ inline constexpr const char* kShadowBatchVs =
     "\tfloat hs_lx = HS_BATCH_CADD.w;\n"
     "\tvec2 hs_anch = HS_BATCH_WPOS.xz - hs_cr * hs_lx;\n"
     "\tvec2 hs_dir = normalize(u_shadProj.xy + vec2(1e-6, 0.0));\n"
-    "\tfloat hs_stretch = u_shadProj.z;\n"
+    "\tfloat hs_projLen = hs_h * u_shadProj.z;\n"
     "\tfloat hs_lw = clamp(u_pointLight.w, 0.0, 1.0);\n"
     "\tfloat hs_airFade = clamp(1.0 - max(max(POS2D_UV.y, 0.0) - 0.45, 0.0) / 8.5, 0.08, 1.0);\n"
     "\ths_lw *= hs_airFade;\n"
@@ -415,17 +451,19 @@ inline constexpr const char* kShadowBatchVs =
     "\t\tvec2 hs_d = hs_anch - u_pointLight.xy;\n"
     "\t\tfloat hs_dist = length(hs_d);\n"
     "\t\tfloat hs_rad = max(u_pointLight.z, 1.0);\n"
-    "\t\tfloat hs_near = smoothstep(0.42, 1.15, hs_dist);\n"
-    "\t\tfloat hs_far = (1.0 - smoothstep(hs_rad * 0.25, hs_rad, hs_dist));\n"
+    "\t\tfloat hs_near = smoothstep(0.28, 0.85, hs_dist);\n"
+    "\t\tfloat hs_far = 1.0 - smoothstep(hs_rad * 0.80, hs_rad, hs_dist);\n"
     "\t\ths_lw = hs_near * hs_far * hs_lw;\n"
     "\t\tif (hs_lw <= 0.008) {\n"
     "\t\t\tgl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
     "\t\t\tv_meta = vec3(0.0);\n"
     "\t\t\treturn;\n"
     "\t\t}\n"
-    "\t\ths_dir = hs_d / max(hs_dist, 0.42);\n"
-    "\t\tfloat hs_plen = clamp(u_camRight.w, 0.50, 1.80);\n"
-    "\t\ths_stretch = (0.55 + clamp(hs_dist / hs_rad, 0.0, 1.0) * 1.70) * hs_plen;\n"
+    "\t\ths_dir = hs_d / max(hs_dist, 0.25);\n"
+    "\t\tfloat hs_hl = clamp(u_camRight.z, 0.35, 10.0);\n"
+    "\t\tfloat hs_plen = clamp(u_camRight.w, 0.50, 1.50);\n"
+    "\t\tfloat hs_lraw = (hs_dist * hs_h) / max(hs_hl - hs_h, 0.28 * hs_hl);\n"
+    "\t\ths_projLen = min(min(hs_lraw * hs_plen, 1.35 * hs_h * hs_plen), max(hs_rad - hs_dist, 0.0));\n"
     "\t} else if (hs_lw <= 0.005) {\n"
     "\t\tgl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
     "\t\tv_meta = vec3(0.0);\n"
@@ -437,17 +475,7 @@ inline constexpr const char* kShadowBatchVs =
     "\t\ths_perp = -hs_perp;\n"
     "\t}\n"
     "\tvec2 hs_flat = hs_anch + hs_perp * hs_lx;\n"
-    "\tvec2 hs_wvec = vec2(0.0);\n"
-    "\tif (hs_h > 0.60 && u_shadDyn.y > 0.0) {\n"
-    "\t\tfloat hs_wt = u_shadDyn.x;\n"
-    "\t\tfloat hs_ph = hs_anch.x * 0.29 + hs_anch.y * 0.21;\n"
-    "\t\tfloat hs_bz = sin(hs_wt * 1.15 + hs_ph + hs_h * 0.14) * 0.65\n"
-    "\t\t            + sin(hs_wt * 2.03 + hs_ph * 1.70 - hs_h * 0.22) * 0.35;\n"
-    "\t\tfloat hs_sw0 = smoothstep(0.60, 3.60, hs_h);\n"
-    "\t\tfloat hs_soff = hs_bz * (hs_sw0 * hs_sw0) * clamp(u_shadDyn.y, 0.0, 1.5) * (0.28 + 0.06 * hs_h);\n"
-    "\t\ths_wvec = hs_perp * hs_soff + hs_dir * (hs_soff * 0.35);\n"
-    "\t}\n"
-    "\tvec2 hs_pxz = hs_flat + hs_dir * (hs_h * hs_stretch) + hs_wvec;\n"
+    "\tvec2 hs_pxz = hs_flat + hs_dir * hs_projLen;\n"
     "\tvec2 hs_ndc = (hs_pxz - u_bounds.xy) * u_bounds.z;\n"
     "\tfloat hs_hn = hs_h / 7.5;\n"
     "\tfloat hs_zKey = (u_bounds.w > 0.5) ? ((1.0 - hs_lw) * 0.92 + hs_hn * 0.08) : hs_hn;\n"
@@ -469,6 +497,7 @@ inline constexpr const char* kShadowBatchFs =
     "uniform sampler2D HS_BATCH_TEX7;\n"
     "uniform vec4 u_bounds;\n"
     "uniform vec4 u_shadDyn;\n"
+    "uniform float u_heightPass;\n"
     "varying vec3 v_tc;\n"
     "varying vec3 v_meta;\n"
     "void main() {\n"
@@ -491,10 +520,14 @@ inline constexpr const char* kShadowBatchFs =
     "\tif (u_bounds.w > 0.5 && cov < 0.08) {\n"
     "\t\tdiscard;\n"
     "\t}\n"
-    "\tfloat hNorm = clamp(h / 7.5, 0.0, 1.0);\n"
-    "\tfloat prox = (1.0 - hNorm) * step(0.05, cov);\n"
-    "\tfloat hMax = hNorm * step(0.12, cov);\n"
-    "\tgl_FragColor = vec4(cov, prox, hMax, 1.0);\n"
+    "\tif (u_heightPass > 0.5) {\n"
+    "\t\tfloat hNorm = clamp(h / 7.5, 0.0, 1.0);\n"
+    "\t\tfloat prox = (1.0 - hNorm) * step(0.05, cov);\n"
+    "\t\tfloat hMax = hNorm * step(0.12, cov);\n"
+    "\t\tgl_FragColor = vec4(prox, hMax, 0.0, 1.0);\n"
+    "\t} else {\n"
+    "\t\tgl_FragColor = vec4(cov, cov, cov, cov);\n"
+    "\t}\n"
     "}\n";
 
 inline constexpr const char* kShadowBatchFs16 =
@@ -519,6 +552,7 @@ inline constexpr const char* kShadowBatchFs16 =
     "uniform sampler2D HS_BATCH_TEX15;\n"
     "uniform vec4 u_bounds;\n"
     "uniform vec4 u_shadDyn;\n"
+    "uniform float u_heightPass;\n"
     "varying vec3 v_tc;\n"
     "varying vec3 v_meta;\n"
     "void main() {\n"
@@ -550,10 +584,14 @@ inline constexpr const char* kShadowBatchFs16 =
     "\tif (u_bounds.w > 0.5 && cov < 0.08) {\n"
     "\t\tdiscard;\n"
     "\t}\n"
-    "\tfloat hNorm = clamp(h / 7.5, 0.0, 1.0);\n"
-    "\tfloat prox = (1.0 - hNorm) * step(0.05, cov);\n"
-    "\tfloat hMax = hNorm * step(0.12, cov);\n"
-    "\tgl_FragColor = vec4(cov, prox, hMax, 1.0);\n"
+    "\tif (u_heightPass > 0.5) {\n"
+    "\t\tfloat hNorm = clamp(h / 7.5, 0.0, 1.0);\n"
+    "\t\tfloat prox = (1.0 - hNorm) * step(0.05, cov);\n"
+    "\t\tfloat hMax = hNorm * step(0.12, cov);\n"
+    "\t\tgl_FragColor = vec4(prox, hMax, 0.0, 1.0);\n"
+    "\t} else {\n"
+    "\t\tgl_FragColor = vec4(cov, cov, cov, cov);\n"
+    "\t}\n"
     "}\n";
 
 inline constexpr const char* kShadowBatchGpuVs =
@@ -610,7 +648,7 @@ inline constexpr const char* kShadowBatchGpuVs =
     "\tfloat hs_lx = dot(vec3(hs_dx, hs_dy, hs_dz), hs_ins.meta.xyz) + hs_ho;\n"
     "\tvec2 hs_anch = vec2(hs_wx, hs_wz) - hs_cr * hs_lx;\n"
     "\tvec2 hs_dir = normalize(u_shadProj.xy + vec2(1e-6, 0.0));\n"
-    "\tfloat hs_stretch = u_shadProj.z;\n"
+    "\tfloat hs_projLen = hs_h * u_shadProj.z;\n"
     "\tfloat hs_lw = clamp(u_pointLight.w, 0.0, 1.0);\n"
     "\tfloat hs_airFade = clamp(1.0 - max(max(hs_ins.m0.w, 0.0) - 0.45, 0.0) / 8.5, 0.08, 1.0);\n"
     "\ths_lw *= hs_airFade;\n"
@@ -618,17 +656,19 @@ inline constexpr const char* kShadowBatchGpuVs =
     "\t\tvec2 hs_d = hs_anch - u_pointLight.xy;\n"
     "\t\tfloat hs_dist = length(hs_d);\n"
     "\t\tfloat hs_rad = max(u_pointLight.z, 1.0);\n"
-    "\t\tfloat hs_near = smoothstep(0.42, 1.15, hs_dist);\n"
-    "\t\tfloat hs_far = (1.0 - smoothstep(hs_rad * 0.25, hs_rad, hs_dist));\n"
+    "\t\tfloat hs_near = smoothstep(0.28, 0.85, hs_dist);\n"
+    "\t\tfloat hs_far = 1.0 - smoothstep(hs_rad * 0.80, hs_rad, hs_dist);\n"
     "\t\ths_lw = hs_near * hs_far * hs_lw;\n"
     "\t\tif (hs_lw <= 0.008) {\n"
     "\t\t\tgl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
     "\t\t\tv_meta = vec3(0.0);\n"
     "\t\t\treturn;\n"
     "\t\t}\n"
-    "\t\ths_dir = hs_d / max(hs_dist, 0.42);\n"
-    "\t\tfloat hs_plen = clamp(u_camRight.w, 0.50, 1.80);\n"
-    "\t\ths_stretch = (0.55 + clamp(hs_dist / hs_rad, 0.0, 1.0) * 1.70) * hs_plen;\n"
+    "\t\ths_dir = hs_d / max(hs_dist, 0.25);\n"
+    "\t\tfloat hs_hl = clamp(u_camRight.z, 0.35, 10.0);\n"
+    "\t\tfloat hs_plen = clamp(u_camRight.w, 0.50, 1.50);\n"
+    "\t\tfloat hs_lraw = (hs_dist * hs_h) / max(hs_hl - hs_h, 0.28 * hs_hl);\n"
+    "\t\ths_projLen = min(min(hs_lraw * hs_plen, 1.35 * hs_h * hs_plen), max(hs_rad - hs_dist, 0.0));\n"
     "\t} else if (hs_lw <= 0.005) {\n"
     "\t\tgl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
     "\t\tv_meta = vec3(0.0);\n"
@@ -640,17 +680,7 @@ inline constexpr const char* kShadowBatchGpuVs =
     "\t\ths_perp = -hs_perp;\n"
     "\t}\n"
     "\tvec2 hs_flat = hs_anch + hs_perp * hs_lx;\n"
-    "\tvec2 hs_wvec = vec2(0.0);\n"
-    "\tif (hs_h > 0.60 && u_shadDyn.y > 0.0) {\n"
-    "\t\tfloat hs_wt = u_shadDyn.x;\n"
-    "\t\tfloat hs_ph = hs_anch.x * 0.29 + hs_anch.y * 0.21;\n"
-    "\t\tfloat hs_bz = sin(hs_wt * 1.15 + hs_ph + hs_h * 0.14) * 0.65\n"
-    "\t\t            + sin(hs_wt * 2.03 + hs_ph * 1.70 - hs_h * 0.22) * 0.35;\n"
-    "\t\tfloat hs_sw0 = smoothstep(0.60, 3.60, hs_h);\n"
-    "\t\tfloat hs_soff = hs_bz * (hs_sw0 * hs_sw0) * clamp(u_shadDyn.y, 0.0, 1.5) * (0.28 + 0.06 * hs_h);\n"
-    "\t\ths_wvec = hs_perp * hs_soff + hs_dir * (hs_soff * 0.35);\n"
-    "\t}\n"
-    "\tvec2 hs_pxz = hs_flat + hs_dir * (hs_h * hs_stretch) + hs_wvec;\n"
+    "\tvec2 hs_pxz = hs_flat + hs_dir * hs_projLen;\n"
     "\tvec2 hs_ndc = (hs_pxz - u_bounds.xy) * u_bounds.z;\n"
     "\tfloat hs_hn = hs_h / 7.5;\n"
     "\tfloat hs_zKey = (u_bounds.w > 0.5) ? ((1.0 - hs_lw) * 0.92 + hs_hn * 0.08) : hs_hn;\n"
@@ -662,6 +692,7 @@ inline constexpr const char* kShadowBatchGpuFs =
     "#version 430 compatibility\n"
     "#extension GL_ARB_bindless_texture : require\n"
     "uniform vec4 u_shadDyn;\n"
+    "uniform float u_heightPass;\n"
     "varying vec2 v_tc;\n"
     "varying vec3 v_meta;\n"
     "flat in uvec2 v_btex;\n"
@@ -673,10 +704,95 @@ inline constexpr const char* kShadowBatchGpuFs =
     "\tfloat hfade = mix(1.0, 1.0 - 0.58 * smoothstep(0.60, 5.80, h), hf);\n"
     "\tfloat root = smoothstep(0.01, 0.14, h);\n"
     "\tfloat cov = smoothstep(0.16, 0.66, a) * root * hfade * clamp(v_meta.z, 0.0, 1.0);\n"
-    "\tfloat hNorm = clamp(h / 7.5, 0.0, 1.0);\n"
-    "\tfloat prox = (1.0 - hNorm) * step(0.05, cov);\n"
-    "\tfloat hMax = hNorm * step(0.12, cov);\n"
-    "\tgl_FragColor = vec4(cov, prox, hMax, 1.0);\n"
+    "\tif (u_heightPass > 0.5) {\n"
+    "\t\tfloat hNorm = clamp(h / 7.5, 0.0, 1.0);\n"
+    "\t\tfloat prox = (1.0 - hNorm) * step(0.05, cov);\n"
+    "\t\tfloat hMax = hNorm * step(0.12, cov);\n"
+    "\t\tgl_FragColor = vec4(prox, hMax, 0.0, 1.0);\n"
+    "\t} else {\n"
+    "\t\tgl_FragColor = vec4(cov, cov, cov, cov);\n"
+    "\t}\n"
+    "}\n";
+
+// M2 Canopy Soft Occlusion shaders (512 -> 256 -> 128 -> 256 Dual-Kawase wide blur)
+inline constexpr const char* kCanopyQuadVs =
+    "attribute vec2 a_corner;\n"
+    "varying vec2 v_uv;\n"
+    "void main() {\n"
+    "\tv_uv = a_corner * 0.5 + 0.5;\n"
+    "\tgl_Position = vec4(a_corner, 0.0, 1.0);\n"
+    "}\n";
+
+inline constexpr const char* kCanopyExtractFs =
+    "#if defined(GL_ES)\n"
+    "precision highp float;\n"
+    "#endif\n"
+    "uniform sampler2D u_shadowHeight;\n"
+    "uniform vec4 u_prevBounds;\n"
+    "uniform int u_canopyCount;\n"
+    "uniform vec4 u_canopyDiscs[64];\n"
+    "varying vec2 v_uv;\n"
+    "void main() {\n"
+    "\tvec2 wxz = u_prevBounds.xy + (v_uv * 2.0 - 1.0) * u_prevBounds.z;\n"
+    "\tfloat hMax = texture2D(u_shadowHeight, v_uv).g * 7.5;\n"
+    "\tfloat shCanopy = smoothstep(1.8, 3.8, hMax) * 0.72;\n"
+    "\tfloat totalOcc = shCanopy;\n"
+    "\tfloat treeOcc = shCanopy * 0.80;\n"
+    "\tfloat shelterMask = 0.0;\n"
+    "\tfor (int i = 0; i < 64; ++i) {\n"
+    "\t\tif (i >= u_canopyCount) break;\n"
+    "\t\tvec4 d = u_canopyDiscs[i];\n"
+    "\t\tif (d.z > 0.25) {\n"
+    "\t\t\tfloat dist = length(wxz - d.xy);\n"
+    "\t\t\tfloat w = 1.0 - smoothstep(d.z * 0.35, d.z, dist);\n"
+    "\t\t\tif (d.w > 0.5) {\n"
+    "\t\t\t\ttotalOcc = max(totalOcc, w);\n"
+    "\t\t\t\ttreeOcc = max(treeOcc, w);\n"
+    "\t\t\t} else {\n"
+    "\t\t\t\ttotalOcc = max(totalOcc, w);\n"
+    "\t\t\t\tshelterMask = max(shelterMask, w);\n"
+    "\t\t\t}\n"
+    "\t\t}\n"
+    "\t}\n"
+    "\ttreeOcc *= (1.0 - shelterMask);\n"
+    "\tgl_FragColor = vec4(clamp(totalOcc, 0.0, 1.0), clamp(treeOcc, 0.0, 1.0), 0.0, 1.0);\n"
+    "}\n";
+
+inline constexpr const char* kCanopyKawaseDownFs =
+    "#if defined(GL_ES)\n"
+    "precision highp float;\n"
+    "#endif\n"
+    "uniform sampler2D u_srcTex;\n"
+    "uniform vec4 u_halfPixel;\n"
+    "varying vec2 v_uv;\n"
+    "void main() {\n"
+    "\tvec2 hp = u_halfPixel.xy;\n"
+    "\tvec2 sum = texture2D(u_srcTex, v_uv).rg * 4.0;\n"
+    "\tsum += texture2D(u_srcTex, v_uv - hp).rg;\n"
+    "\tsum += texture2D(u_srcTex, v_uv + hp).rg;\n"
+    "\tsum += texture2D(u_srcTex, v_uv + vec2(hp.x, -hp.y)).rg;\n"
+    "\tsum += texture2D(u_srcTex, v_uv - vec2(hp.x, -hp.y)).rg;\n"
+    "\tgl_FragColor = vec4(sum * 0.125, 0.0, 1.0);\n"
+    "}\n";
+
+inline constexpr const char* kCanopyKawaseUpFs =
+    "#if defined(GL_ES)\n"
+    "precision highp float;\n"
+    "#endif\n"
+    "uniform sampler2D u_srcTex;\n"
+    "uniform vec4 u_halfPixel;\n"
+    "varying vec2 v_uv;\n"
+    "void main() {\n"
+    "\tvec2 hp = u_halfPixel.xy;\n"
+    "\tvec2 sum = texture2D(u_srcTex, v_uv + vec2(-hp.x * 2.0, 0.0)).rg;\n"
+    "\tsum += texture2D(u_srcTex, v_uv + vec2(-hp.x, hp.y)).rg * 2.0;\n"
+    "\tsum += texture2D(u_srcTex, v_uv + vec2(0.0, hp.y * 2.0)).rg;\n"
+    "\tsum += texture2D(u_srcTex, v_uv + vec2(hp.x, hp.y)).rg * 2.0;\n"
+    "\tsum += texture2D(u_srcTex, v_uv + vec2(hp.x * 2.0, 0.0)).rg;\n"
+    "\tsum += texture2D(u_srcTex, v_uv + vec2(hp.x, -hp.y)).rg * 2.0;\n"
+    "\tsum += texture2D(u_srcTex, v_uv + vec2(0.0, -hp.y * 2.0)).rg;\n"
+    "\tsum += texture2D(u_srcTex, v_uv + vec2(-hp.x, -hp.y)).rg * 2.0;\n"
+    "\tgl_FragColor = vec4(sum * (1.0 / 12.0), 0.0, 1.0);\n"
     "}\n";
 
 inline constexpr const char* kShadowCompositeVs =
@@ -684,9 +800,11 @@ inline constexpr const char* kShadowCompositeVs =
     "uniform vec4 u_prevBounds;\n"
     "attribute vec2 a_corner;\n"
     "varying vec2 v_uv;\n"
+    "varying vec2 v_wxz;\n"
     "void main() {\n"
     "\tvec2 wxz = u_prevBounds.xy + a_corner * u_prevBounds.z;\n"
     "\tv_uv = a_corner * 0.5 + 0.5;\n"
+    "\tv_wxz = wxz;\n"
     "\tgl_Position = u_curPV * vec4(wxz.x, 0.04, wxz.y, 1.0);\n"
     "}\n";
 
@@ -695,10 +813,54 @@ inline constexpr const char* kShadowCompositeFs =
     "precision highp float;\n"
     "#endif\n"
     "uniform sampler2D u_shadowMap;\n"
-    "uniform sampler2D u_blueNoise;\n"
+    "uniform sampler2D u_shadowHeight;\n"
+    "uniform sampler2D u_canopyMap;\n"
     "uniform vec4 u_shadowCfg;\n"
     "uniform vec4 u_filterCfg;\n"
+    "uniform vec4 u_sunRad;\n"
+    "uniform vec4 u_ambRad;\n"
+    "uniform vec4 u_canopyCfg;\n"
+    "uniform vec4 u_ptPos0;\n"
+    "uniform vec4 u_ptPos1;\n"
+    "uniform vec4 u_ptPos2;\n"
+    "uniform vec4 u_ptCol0;\n"
+    "uniform vec4 u_ptCol1;\n"
+    "uniform vec4 u_ptCol2;\n"
     "varying vec2 v_uv;\n"
+    "varying vec2 v_wxz;\n"
+    "vec3 hs_mod289_3(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }\n"
+    "vec2 hs_mod289_2(vec2 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }\n"
+    "vec3 hs_permute(vec3 x) { return hs_mod289_3(((x * 34.0) + 1.0) * x); }\n"
+    "float hs_snoise(vec2 v) {\n"
+    "\tvec2 vw = mod(v, 289.0);\n"
+    "\tconst vec4 C = vec4(0.211324865405187, 0.366025403784439, -0.577350269189626, 0.024390243902439);\n"
+    "\tvec2 i = floor(vw + dot(vw, C.yy));\n"
+    "\tvec2 x0 = vw - i + dot(i, C.xx);\n"
+    "\tvec2 i1 = (x0.x > x0.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0);\n"
+    "\tvec4 x12 = x0.xyxy + C.xxzz;\n"
+    "\tx12.xy -= i1;\n"
+    "\ti = hs_mod289_2(i);\n"
+    "\tvec3 p = hs_permute(hs_permute(i.y + vec3(0.0, i1.y, 1.0)) + i.x + vec3(0.0, i1.x, 1.0));\n"
+    "\tvec3 m = max(0.5 - vec3(dot(x0, x0), dot(x12.xy, x12.xy), dot(x12.zw, x12.zw)), 0.0);\n"
+    "\tm = m * m;\n"
+    "\tm = m * m;\n"
+    "\tvec3 x = 2.0 * fract(p * C.www) - 1.0;\n"
+    "\tvec3 h = abs(x) - 0.5;\n"
+    "\tvec3 ox = floor(x + 0.5);\n"
+    "\tvec3 a0 = x - ox;\n"
+    "\tm *= 1.79284291400159 - 0.85373472095314 * (a0 * a0 + h * h);\n"
+    "\tvec3 g;\n"
+    "\tg.x = a0.x * x0.x + h.x * x0.y;\n"
+    "\tg.yz = a0.yz * x12.xz + h.yz * x12.yw;\n"
+    "\treturn 130.0 * dot(m, g);\n"
+    "}\n"
+    "float hs_blendRings(float r0, float r1, float r2, float wSoft) {\n"
+    "\tfloat ws = clamp(wSoft, 0.0, 1.0);\n"
+    "\tfloat w2 = 0.44 * ws;\n"
+    "\tfloat w1 = 0.36 * (0.35 + 0.65 * ws);\n"
+    "\tfloat w0 = max(1.0 - w1 - w2, 0.12);\n"
+    "\treturn (r0 * w0 + r1 * w1 + r2 * w2) / (w0 + w1 + w2);\n"
+    "}\n"
     "void main() {\n"
     "\tvec2 edge = abs(v_uv * 2.0 - 1.0);\n"
     "\tfloat boxFade = 1.0 - smoothstep(0.90, 1.0, max(edge.x, edge.y));\n"
@@ -706,47 +868,119 @@ inline constexpr const char* kShadowCompositeFs =
     "\t\tgl_FragColor = vec4(1.0);\n"
     "\t\treturn;\n"
     "\t}\n"
-    "\tvec4 c0 = texture2D(u_shadowMap, v_uv);\n"
-    "\tfloat softVal = clamp(u_filterCfg.y, 0.0, 2.0);\n"
-    "\tfloat cov;\n"
-    "\tif (softVal <= 0.03) {\n"
-    "\t\tcov = clamp(c0.r, 0.0, 1.0) * boxFade;\n"
-    "\t} else {\n"
-    "\t\tfloat hNorm = mix(0.65, clamp(1.0 - c0.g, 0.0, 1.0), step(0.02, c0.r));\n"
-    "\t\tfloat softRamp = smoothstep(0.03, 0.40, softVal);\n"
-    "\t\tfloat basePx = u_filterCfg.x * (0.95 * softRamp + 1.85 * softVal) * clamp(u_filterCfg.z, 0.50, 2.20);\n"
-    "\t\tfloat ang;\n"
-    "\t\tfloat radJit = 1.0;\n"
-    "\t\tif (u_filterCfg.w > 0.5) {\n"
-    "\t\t\tvec2 bn = texture2D(u_blueNoise, gl_FragCoord.xy * 0.015625).rg;\n"
-    "\t\t\tang = 6.2831853 * bn.r;\n"
-    "\t\t\tradJit = 0.86 + 0.28 * bn.g;\n"
-    "\t\t} else {\n"
-    "\t\t\tang = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n"
+    "\tfloat oCanopy = 0.0;\n"
+    "\tif (u_canopyCfg.z > 0.5 && u_ambRad.w > 0.001) {\n"
+    "\t\tvec2 canS = texture2D(u_canopyMap, v_uv).rg;\n"
+    "\t\tfloat aCan = clamp(canS.r * u_ambRad.w, 0.0, 1.0) * boxFade;\n"
+    "\t\tfloat treeW = clamp(canS.g / max(canS.r, 0.001), 0.0, 1.0);\n"
+    "\t\tfloat dappleMod = 0.0;\n"
+    "\t\tif (aCan > 0.001 && treeW > 0.01 && u_canopyCfg.x > 0.001 && u_sunRad.w > 0.001) {\n"
+    "\t\t\tvec2 wShift = vec2(u_canopyCfg.y * 0.22, u_canopyCfg.y * 0.14);\n"
+    "\t\t\tfloat n1 = hs_snoise(v_wxz * 0.95 + wShift);\n"
+    "\t\t\tfloat n2 = hs_snoise(v_wxz * 2.10 - wShift * 0.70);\n"
+    "\t\t\tfloat n01 = clamp((n1 * 0.65 + n2 * 0.35) * 0.5 + 0.5, 0.0, 1.0);\n"
+    "\t\t\tfloat dLeaf = smoothstep(0.56, 0.86, n01);\n"
+    "\t\t\tdappleMod = clamp(u_canopyCfg.x, 0.0, 1.0) * clamp(u_sunRad.w, 0.0, 1.0) * dLeaf * treeW;\n"
     "\t\t}\n"
-    "\t\tfloat rad = basePx * mix(0.32, 1.45, hNorm) * radJit;\n"
+    "\t\toCanopy = aCan * (1.0 - dappleMod);\n"
+    "\t}\n"
+    "\tvec4 visC = texture2D(u_shadowMap, v_uv);\n"
+    "\tfloat softVal = clamp(u_filterCfg.y, 0.0, 2.0);\n"
+    "\tvec4 visFilt;\n"
+    "\tif (softVal <= 0.03) {\n"
+    "\t\tvisFilt = clamp(visC, vec4(0.0), vec4(1.0));\n"
+    "\t} else {\n"
+    "\t\tfloat prox = texture2D(u_shadowHeight, v_uv).r;\n"
+    "\t\tfloat visPeak = max(max(visC.r, visC.g), max(visC.b, visC.a));\n"
+    "\t\tfloat hNorm = mix(0.60, clamp(1.0 - prox, 0.0, 1.0), step(0.02, visPeak));\n"
+    "\t\tfloat softRamp = smoothstep(0.03, 0.40, softVal);\n"
+    "\t\tfloat sunPen = clamp(u_filterCfg.z, 0.50, 3.00);\n"
+    "\t\tfloat maxPtSize = max(u_ptCol0.w, max(u_ptCol1.w, u_ptCol2.w));\n"
+    "\t\tfloat ptPenMax = clamp(maxPtSize * 2.2, 0.50, 2.60);\n"
+    "\t\tfloat penMax = max(sunPen, ptPenMax);\n"
+    "\t\tfloat basePx = u_filterCfg.x * (0.95 * softRamp + 1.85 * softVal) * penMax;\n"
+    "\t\tfloat rad = basePx * mix(0.28, 1.45, hNorm);\n"
+    "\t\tvec2 wCell = mod(floor(v_wxz * 32.0), 1024.0);\n"
+    "\t\tfloat ang = 6.2831853 * fract(52.9829189 * fract(dot(wCell, vec2(0.06711056, 0.00583715))));\n"
     "\t\tfloat ca = cos(ang);\n"
     "\t\tfloat sa = sin(ang);\n"
     "\t\tvec2 rx = vec2(ca, sa) * rad;\n"
     "\t\tvec2 ry = vec2(-sa, ca) * rad;\n"
-    "\t\tfloat s0 = c0.r;\n"
-    "\t\tfloat s5 = texture2D(u_shadowMap, v_uv + rx * -0.7900 + ry * -0.0566).r;\n"
-    "\t\tfloat s6 = texture2D(u_shadowMap, v_uv + rx *  0.6250 + ry * -0.6020).r;\n"
-    "\t\tfloat s7 = texture2D(u_shadowMap, v_uv + rx * -0.0728 + ry *  0.9325).r;\n"
-    "\t\tfloat s8 = texture2D(u_shadowMap, v_uv + rx * -0.6644 + ry * -0.7474).r;\n"
-    "\t\tif (max(s0, max(max(s5, s6), max(s7, s8))) <= 0.002) {\n"
-    "\t\t\tcov = 0.0;\n"
+    "\t\tvec4 t8  = texture2D(u_shadowMap, v_uv + rx *  0.8065 + ry *  0.2405);\n"
+    "\t\tvec4 t9  = texture2D(u_shadowMap, v_uv + rx * -0.7945 + ry *  0.4017);\n"
+    "\t\tvec4 t10 = texture2D(u_shadowMap, v_uv + rx *  0.3967 + ry * -0.8471);\n"
+    "\t\tvec4 t11 = texture2D(u_shadowMap, v_uv + rx *  0.3257 + ry *  0.9232);\n"
+    "\t\tvec4 probeMax = max(visC, max(max(t8, t9), max(t10, t11)));\n"
+    "\t\tif (max(max(probeMax.r, probeMax.g), max(probeMax.b, probeMax.a)) <= 0.002) {\n"
+    "\t\t\tvisFilt = vec4(0.0);\n"
     "\t\t} else {\n"
-    "\t\t\tfloat s1 = texture2D(u_shadowMap, v_uv + rx *  0.3536               ).r;\n"
-    "\t\t\tfloat s2 = texture2D(u_shadowMap, v_uv + rx * -0.3688 + ry *  0.3375).r;\n"
-    "\t\t\tfloat s3 = texture2D(u_shadowMap, v_uv + rx *  0.0437 + ry * -0.6108).r;\n"
-    "\t\t\tfloat s4 = texture2D(u_shadowMap, v_uv + rx *  0.4535 + ry *  0.5513).r;\n"
-    "\t\t\tcov = (s0 * 2.2 + (s1 + s2 + s3 + s4) * 1.15 + (s5 + s6 + s7 + s8) * 0.80) * 0.10;\n"
-    "\t\t\tcov = clamp(cov, 0.0, 1.0) * boxFade;\n"
+    "\t\t\tvec4 t0 = texture2D(u_shadowMap, v_uv + rx *  0.2041               );\n"
+    "\t\t\tvec4 t1 = texture2D(u_shadowMap, v_uv + rx * -0.2607 + ry *  0.2388);\n"
+    "\t\t\tvec4 t2 = texture2D(u_shadowMap, v_uv + rx *  0.0400 + ry * -0.4547);\n"
+    "\t\t\tvec4 t3 = texture2D(u_shadowMap, v_uv + rx *  0.3285 + ry *  0.4286);\n"
+    "\t\t\tvec4 t4 = texture2D(u_shadowMap, v_uv + rx * -0.6029 + ry * -0.1067);\n"
+    "\t\t\tvec4 t5 = texture2D(u_shadowMap, v_uv + rx *  0.5712 + ry * -0.3635);\n"
+    "\t\t\tvec4 t6 = texture2D(u_shadowMap, v_uv + rx * -0.1939 + ry *  0.7100);\n"
+    "\t\t\tvec4 t7 = texture2D(u_shadowMap, v_uv + rx * -0.3713 + ry * -0.6979);\n"
+    "\t\t\tvec4 ring1 = (t0 + t1 + t2 + t3 + t4) * 0.20;\n"
+    "\t\t\tvec4 ring2 = (t5 + t6 + t7 + t8 + t9 + t10 + t11) * (1.0 / 7.0);\n"
+    "\t\t\tfloat invPenMax = 1.0 / max(penMax, 0.50);\n"
+    "\t\t\tvisFilt.r = hs_blendRings(visC.r, ring1.r, ring2.r, clamp(sunPen * invPenMax, 0.15, 1.0));\n"
+    "\t\t\tvisFilt.g = hs_blendRings(visC.g, ring1.g, ring2.g, clamp(u_ptCol0.w * 2.2 * invPenMax, 0.15, 1.0));\n"
+    "\t\t\tvisFilt.b = hs_blendRings(visC.b, ring1.b, ring2.b, clamp(u_ptCol1.w * 2.2 * invPenMax, 0.15, 1.0));\n"
+    "\t\t\tvisFilt.a = hs_blendRings(visC.a, ring1.a, ring2.a, clamp(u_ptCol2.w * 2.2 * invPenMax, 0.15, 1.0));\n"
+    "\t\t\tvisFilt = clamp(visFilt, vec4(0.0), vec4(1.0));\n"
     "\t\t}\n"
     "\t}\n"
-    "\tfloat eff = cov * clamp(u_shadowCfg.w, 0.0, 1.0);\n"
-    "\tvec3 mulCol = mix(vec3(1.0), clamp(u_shadowCfg.rgb, vec3(0.0), vec3(1.0)), eff);\n"
+    "\tfloat d0 = clamp(u_shadowCfg.w, 0.0, 1.0);\n"
+    "\tvec4 c = visFilt * (boxFade * d0);\n"
+    "\tif (max(max(c.r, c.g), max(c.b, c.a)) <= 0.001 && oCanopy <= 0.001) {\n"
+    "\t\tgl_FragColor = vec4(1.0);\n"
+    "\t\treturn;\n"
+    "\t}\n"
+    "\tvec3 eAmb;\n"
+    "\tvec3 eSun;\n"
+    "\tif (u_filterCfg.w > 0.5) {\n"
+    "\t\teAmb = max(u_ambRad.rgb, vec3(0.03));\n"
+    "\t\teSun = max(u_sunRad.rgb, vec3(0.0));\n"
+    "\t} else {\n"
+    "\t\tvec3 tint = clamp(u_shadowCfg.rgb, vec3(0.04), vec3(0.92));\n"
+    "\t\teAmb = tint * 0.45;\n"
+    "\t\teSun = (vec3(1.0) - tint) * max(u_canopyCfg.w, 0.0);\n"
+    "\t}\n"
+    "\tvec3 num = eAmb * (1.0 - 0.38 * oCanopy) + eSun * (1.0 - c.r);\n"
+    "\tvec3 den = eAmb + eSun;\n"
+    "\tif (u_ptPos0.z > 0.5) {\n"
+    "\t\tvec2 dp = v_wxz - u_ptPos0.xy;\n"
+    "\t\tfloat d2 = dot(dp, dp);\n"
+    "\t\tfloat hl = max(u_ptPos0.w, 0.35);\n"
+    "\t\tfloat d2h = d2 + hl * hl;\n"
+    "\t\tfloat fo = 1.0 - smoothstep(u_ptPos0.z * 0.15, u_ptPos0.z, sqrt(d2));\n"
+    "\t\tvec3 eK = max(u_ptCol0.rgb, vec3(0.0)) * ((hl / (d2h * sqrt(d2h))) * fo);\n"
+    "\t\tnum += eK * (1.0 - c.g);\n"
+    "\t\tden += eK;\n"
+    "\t}\n"
+    "\tif (u_ptPos1.z > 0.5) {\n"
+    "\t\tvec2 dp = v_wxz - u_ptPos1.xy;\n"
+    "\t\tfloat d2 = dot(dp, dp);\n"
+    "\t\tfloat hl = max(u_ptPos1.w, 0.35);\n"
+    "\t\tfloat d2h = d2 + hl * hl;\n"
+    "\t\tfloat fo = 1.0 - smoothstep(u_ptPos1.z * 0.15, u_ptPos1.z, sqrt(d2));\n"
+    "\t\tvec3 eK = max(u_ptCol1.rgb, vec3(0.0)) * ((hl / (d2h * sqrt(d2h))) * fo);\n"
+    "\t\tnum += eK * (1.0 - c.b);\n"
+    "\t\tden += eK;\n"
+    "\t}\n"
+    "\tif (u_ptPos2.z > 0.5) {\n"
+    "\t\tvec2 dp = v_wxz - u_ptPos2.xy;\n"
+    "\t\tfloat d2 = dot(dp, dp);\n"
+    "\t\tfloat hl = max(u_ptPos2.w, 0.35);\n"
+    "\t\tfloat d2h = d2 + hl * hl;\n"
+    "\t\tfloat fo = 1.0 - smoothstep(u_ptPos2.z * 0.15, u_ptPos2.z, sqrt(d2));\n"
+    "\t\tvec3 eK = max(u_ptCol2.rgb, vec3(0.0)) * ((hl / (d2h * sqrt(d2h))) * fo);\n"
+    "\t\tnum += eK * (1.0 - c.a);\n"
+    "\t\tden += eK;\n"
+    "\t}\n"
+    "\tvec3 mulCol = clamp(num / max(den, vec3(0.001)), vec3(0.0), vec3(1.0));\n"
     "\tgl_FragColor = vec4(mulCol, 1.0);\n"
     "}\n";
 
@@ -837,15 +1071,15 @@ public:
     void SetOps(const GlShadowOps& ops, bool isNativeGl) noexcept {
         ops_ = ops;
         isNativeGl_ = isNativeGl;
-        if (hdResCap_ == 2048u && isNativeGl) {
-            hdResCap_ = 4096u;
-        }
+        hdResCap_ = kShadowMaxHdRes; // M2: strictly locked at 2048x2048 (never 4096)
     }
 
     bool IsReady() const noexcept { return ready_ && !failed_; }
     bool IsFailed() const noexcept { return failed_; }
-    bool HasBlueNoise() const noexcept { return texBlueNoise_ != 0u; }
+    bool HasBlueNoise() const noexcept { return false; }
+    bool HasCanopy() const noexcept { return canopyReady_; }
     uint32_t Resolution() const noexcept { return res_; }
+    uint32_t HeightResolution() const noexcept { return heightRes_; }
     bool UsesGlMax() const noexcept { return isNativeGl_; }
     uint32_t FrameRecvGen() const noexcept { return frameRecvGen_; }
     uint32_t LastFrameShadowDraws() const noexcept { return lastFrameDraws_; }
@@ -873,14 +1107,25 @@ public:
     bool HasEntityReceiveData(const ShadowConfig& cfg) const noexcept {
         return ready_ && hasPrevMap_ && compositedThisFrame_ &&
                HasActiveDirectionalShadow(cfg) && cfg.dirStrength > 0.05f &&
-               cfg.density > 0.001f && cfg.entityRecv > 0.001f;
+               cfg.density > 0.001f && cfg.entityRecv > 0.001f &&
+               (!cfg.sundialActive || cfg.sunEnergy > 0.005f);
     }
 
     void GetEntityReceiveUniforms(const ShadowConfig& cfg, float outBounds[4], float outTint[4]) const noexcept {
         if (HasEntityReceiveData(cfg)) {
+            float radScale = 1.0f;
+            if (cfg.sundialActive) {
+                const float ambL = 0.299f * std::max(cfg.ambR, 0.03f) +
+                                   0.587f * std::max(cfg.ambG, 0.03f) +
+                                   0.114f * std::max(cfg.ambB, 0.03f);
+                const float sunL = (0.299f * std::max(cfg.sunR, 0.0f) +
+                                    0.587f * std::max(cfg.sunG, 0.0f) +
+                                    0.114f * std::max(cfg.sunB, 0.0f)) * std::max(cfg.sunEnergy, 0.0f);
+                radScale = std::clamp((sunL / std::max(sunL + ambL, 0.001f)) * 1.35f, 0.0f, 1.0f);
+            }
             const float effRecv = std::clamp(cfg.density, 0.0f, 1.0f) *
                                   std::clamp(cfg.entityRecv, 0.0f, 1.0f) *
-                                  std::clamp(cfg.dirStrength, 0.0f, 1.0f);
+                                  std::clamp(cfg.dirStrength, 0.0f, 1.0f) * radScale;
             const bool fast1Tap = cfg.fastEntityReceive1Tap;
             fastEntityReceive1Tap_ = fast1Tap;
             outBounds[0] = prevCenterX_;
@@ -910,18 +1155,34 @@ public:
             fbo_[0] = fbo_[1] = 0;
             tex_[0] = tex_[1] = 0;
             depthRbo_[0] = depthRbo_[1] = 0;
-            texBlueNoise_ = 0;
+            fboHeight_[0] = fboHeight_[1] = 0;
+            texHeight_[0] = texHeight_[1] = 0;
+            depthHeightRbo_[0] = depthHeightRbo_[1] = 0;
+            fboCanopy512_ = texCanopy512_ = 0;
+            fboCanopy256A_ = texCanopy256A_ = 0;
+            fboCanopy128_ = texCanopy128_ = 0;
+            fboCanopy256B_ = texCanopy256B_ = 0;
             progBatch_ = 0;
             progBatchGpu_ = 0;
             progComposite_ = 0;
+            progCanopyExtract_ = 0;
+            progKawaseDown_ = 0;
+            progKawaseUp_ = 0;
             quadVbo_ = 0;
         }
         ready_ = false;
+        canopyReady_ = false;
         failed_ = false;
         res_ = 0;
-        hdResCap_ = isNativeGl_ ? 4096u : 2048u;
+        heightRes_ = 0;
+        hdResCap_ = kShadowMaxHdRes;
         hasPrevMap_ = false;
+        hasCanopyMap_ = false;
         hasCachedSnapshot_ = false;
+        shadowReadGen_ = 0u;
+        canopyBuiltShadowGen_ = 0u;
+        canopyBuiltOccGen_ = 0u;
+        canopyBuiltSlot_ = 0xFFFFFFFFu;
         reuseStreak_ = 0u;
         lastFrameReused_ = false;
         fastEntityReceive1Tap_ = false;
@@ -1005,7 +1266,9 @@ public:
         }
         if (!ops_.IsComplete() || !IsInsideWorldPass(saved.dstFbo)) return false;
 
-        const uint32_t maxTarget = cfg.maxHdRes > 0u ? std::min(cfg.maxHdRes, hdResCap_) : std::min(2048u, hdResCap_);
+        const uint32_t maxTarget = cfg.maxHdRes > 0u
+            ? std::min(std::min(cfg.maxHdRes, hdResCap_), kShadowMaxHdRes)
+            : std::min(kShadowMaxHdRes, hdResCap_);
         const uint32_t wantRes = cfg.hdMode ? maxTarget : 512u;
         if (!EnsureResources(wantRes, saved, glCache)) {
             return false;
@@ -1028,7 +1291,9 @@ public:
         if (CanReuseCachedShadowMap(cfg, cx, cz)) {
             if (didComposite) {
                 const SavedRasterState savedRaster = CaptureRasterState(glCache, saved.glCacheTrusted, saved.blendCacheTrusted);
-                CompositeGroundQuad(cfg, saved, glCache);
+                const uint32_t restoreProg = ResolveHostProgram(saved, glCache);
+                BuildCanopyMaskIfNeeded(cfg, glCache);
+                CompositeGroundQuad(cfg, saved, glCache, restoreProg);
                 compositedThisFrame_ = true;
                 ++frameRecvGen_;
                 RestoreRasterState(savedRaster, glCache, saved.vp, saved.glCacheTrusted,
@@ -1051,10 +1316,12 @@ public:
         // falls back to glGetIntegerv whenever any glCache field is unknown or untrusted!).
         const SavedRasterState savedRaster = CaptureRasterState(glCache, saved.glCacheTrusted, saved.blendCacheTrusted);
 
-        // 1. Composite previous frame's world-space shadow map onto PrimaryRT BEFORE standing entities!
-        //    Defer raster restore until after step 3 clears the write FBO (eliminates redundant double-restore!).
+        // 1. Build 512->256->128->256 Dual-Kawase CanopyMask (when active) & composite previous shadow map
+        //    onto PrimaryRT BEFORE standing entities! Defer raster restore until after clearing write FBOs.
         if (didComposite) {
-            CompositeGroundQuad(cfg, saved, glCache);
+            const uint32_t restoreProg = ResolveHostProgram(saved, glCache);
+            BuildCanopyMaskIfNeeded(cfg, glCache);
+            CompositeGroundQuad(cfg, saved, glCache, restoreProg);
             compositedThisFrame_ = true;
             ++frameRecvGen_;
         }
@@ -1076,20 +1343,33 @@ public:
         writeBounds_[3] = isNativeGl_ ? 0.0f : 1.0f; // 1.0 = ANGLE D3D9 depth-discard anti-overlap
         CaptureShadowSnapshot(cfg, res_, pendingSnapshot_);
 
-        // 3. Clear current write ShadowMask FBO
-        ops_.glBindFramebuffer(kGlFramebuffer, fbo_[writeSlot_]);
-        ops_.glViewport(0, 0, static_cast<int32_t>(res_), static_cast<int32_t>(res_));
+        // 3. Clear current write ShadowVis (2048x2048 RGBA8) and ShadowHeight (1024x1024 RG8) FBOs
         if (!didComposite) {
             ops_.glDisable(kGlScissorTest);
             ops_.glDisable(kGlStencilTest);
         }
         ops_.glColorMask(1, 1, 1, 1);
         ops_.glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        ops_.glBindFramebuffer(kGlFramebuffer, fbo_[writeSlot_]);
+        ops_.glViewport(0, 0, static_cast<int32_t>(res_), static_cast<int32_t>(res_));
         if (isNativeGl_) {
             ops_.glClear(kGlColorBufferBit);
         } else {
             ops_.glDepthMask(1);
             ops_.glClear(kGlColorBufferBit | kGlDepthBufferBit);
+        }
+        if (fboHeight_[writeSlot_] != 0u && heightRes_ > 0u) {
+            ops_.glBindFramebuffer(kGlFramebuffer, fboHeight_[writeSlot_]);
+            ops_.glViewport(0, 0, static_cast<int32_t>(heightRes_), static_cast<int32_t>(heightRes_));
+            if (isNativeGl_) {
+                ops_.glClear(kGlColorBufferBit);
+            } else {
+                ops_.glDepthMask(1);
+                ops_.glClear(kGlColorBufferBit | kGlDepthBufferBit);
+            }
+        }
+        if (std::isfinite(cfg.canopyStrength) && cfg.canopyStrength > 0.001f && cfg.canopyCount > 0u) {
+            wroteAnyThisFrame_ = true;
         }
 
         // Restore DST FBO, viewport, clearColor, and host raster state ONCE!
@@ -1142,11 +1422,10 @@ public:
 
         const SavedRasterState savedRaster = CaptureRasterState(glCache, saved.glCacheTrusted, saved.blendCacheTrusted);
         const uint32_t restoreProg = ResolveHostProgram(saved, glCache);
+        const float ptScale = std::isfinite(cfg.pointStretchScale)
+            ? std::clamp(cfg.pointStretchScale, 0.50f, 1.80f) : 1.0f;
 
-        ops_.glBindFramebuffer(kGlFramebuffer, fbo_[writeSlot_]);
-        ops_.glViewport(0, 0, static_cast<int32_t>(res_), static_cast<int32_t>(res_));
         ApplyShadowWriteRasterState();
-
         ops_.glUseProgram(progBatch_);
         if (!batchUniUploadedFrame_) {
             UploadShadowBatchUniforms(locBatchBounds_, locBatchShadProj_,
@@ -1155,23 +1434,45 @@ public:
         }
 
         const void* const idxPtr = reinterpret_cast<const void*>(indexByteOffset);
-        if (drawDir) {
-            const float dirU[4] = { 0.0f, 0.0f, 0.0f, std::clamp(cfg.dirStrength, 0.0f, 1.0f) };
-            if (locBatchPointLight_ >= 0) ops_.glUniform4fv(locBatchPointLight_, 1, dirU);
-            ops_.glDrawElements(kGlTriangles, static_cast<int32_t>(indexCount), kGlUnsignedShort, idxPtr);
-            ++curFrameDraws_;
-            ++curFrameBatchDraws_;
-            wroteAnyThisFrame_ = true;
-        }
-        for (uint32_t pi = 0u; pi < activePtCnt; ++pi) {
-            const auto& pl = cfg.pointLights[activePtIdx[pi]];
-            const float ptU[4] = { pl.wx, pl.wz, pl.radius, std::clamp(pl.strength, 0.0f, 1.0f) };
-            ops_.glUniform4fv(locBatchPointLight_, 1, ptU);
-            ops_.glDrawElements(kGlTriangles, static_cast<int32_t>(indexCount), kGlUnsignedShort, idxPtr);
-            ++curFrameDraws_;
-            ++curFrameBatchDraws_;
-            wroteAnyThisFrame_ = true;
-        }
+        auto emitPasses = [&](bool isHeightPass) noexcept {
+            const uint32_t tgtFbo = isHeightPass ? fboHeight_[writeSlot_] : fbo_[writeSlot_];
+            const uint32_t tgtRes = isHeightPass ? heightRes_ : res_;
+            if (tgtFbo == 0u || tgtRes == 0u) return;
+            ops_.glBindFramebuffer(kGlFramebuffer, tgtFbo);
+            ops_.glViewport(0, 0, static_cast<int32_t>(tgtRes), static_cast<int32_t>(tgtRes));
+            if (locBatchHeightPass_ >= 0) ops_.glUniform1f(locBatchHeightPass_, isHeightPass ? 1.0f : 0.0f);
+
+            if (drawDir) {
+                ApplyShadowPassBlendAndDepth(isHeightPass, 0u);
+                const float camR[4] = { camRightX_, camRightZ_, 1.35f, ptScale };
+                if (locBatchCamRight_ >= 0) ops_.glUniform4fv(locBatchCamRight_, 1, camR);
+                const float dirU[4] = { 0.0f, 0.0f, 0.0f, std::clamp(cfg.dirStrength, 0.0f, 1.0f) };
+                if (locBatchPointLight_ >= 0) ops_.glUniform4fv(locBatchPointLight_, 1, dirU);
+                ops_.glDrawElements(kGlTriangles, static_cast<int32_t>(indexCount), kGlUnsignedShort, idxPtr);
+                ++curFrameDraws_;
+                ++curFrameBatchDraws_;
+                wroteAnyThisFrame_ = true;
+            }
+            for (uint32_t pi = 0u; pi < activePtCnt; ++pi) {
+                const uint32_t li = activePtIdx[pi];
+                const auto& pl = cfg.pointLights[li];
+                ApplyShadowPassBlendAndDepth(isHeightPass, li + 1u);
+                const float hl = std::isfinite(pl.height) ? std::clamp(pl.height, 0.35f, 10.0f) : 1.35f;
+                const float camR[4] = { camRightX_, camRightZ_, hl, ptScale };
+                if (locBatchCamRight_ >= 0) ops_.glUniform4fv(locBatchCamRight_, 1, camR);
+                const float ptU[4] = { pl.wx, pl.wz, pl.radius, std::clamp(pl.strength, 0.0f, 1.0f) };
+                ops_.glUniform4fv(locBatchPointLight_, 1, ptU);
+                ops_.glDrawElements(kGlTriangles, static_cast<int32_t>(indexCount), kGlUnsignedShort, idxPtr);
+                ++curFrameDraws_;
+                ++curFrameBatchDraws_;
+                wroteAnyThisFrame_ = true;
+            }
+        };
+
+        emitPasses(false);
+        emitPasses(true);
+
+        if (locBatchHeightPass_ >= 0) ops_.glUniform1f(locBatchHeightPass_, 0.0f);
         if (activePtCnt > 0u && locBatchPointLight_ >= 0) {
             const float resetU[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
             ops_.glUniform4fv(locBatchPointLight_, 1, resetU);
@@ -1182,7 +1483,7 @@ public:
         ops_.glBindFramebuffer(kGlFramebuffer, saved.dstFbo);
         ops_.glViewport(saved.vp[0], saved.vp[1], saved.vp[2], saved.vp[3]);
         RestoreRasterState(savedRaster, glCache, saved.vp, saved.glCacheTrusted,
-                           isNativeGl_ /*restoreBlend*/, !isNativeGl_ /*restoreDepthFunc*/);
+                           true /*restoreBlend*/, !isNativeGl_ /*restoreDepthFunc*/);
         if (saved.glCacheTrusted) {
             glCache.curProgram = restoreProg;
         }
@@ -1224,11 +1525,10 @@ public:
 
         const SavedRasterState savedRaster = CaptureRasterState(glCache, saved.glCacheTrusted, saved.blendCacheTrusted);
         const uint32_t restoreProg = ResolveHostProgram(saved, glCache);
+        const float ptScale = std::isfinite(cfg.pointStretchScale)
+            ? std::clamp(cfg.pointStretchScale, 0.50f, 1.80f) : 1.0f;
 
-        ops_.glBindFramebuffer(kGlFramebuffer, fbo_[writeSlot_]);
-        ops_.glViewport(0, 0, static_cast<int32_t>(res_), static_cast<int32_t>(res_));
         ApplyShadowWriteRasterState();
-
         ops_.glUseProgram(progBatchGpu_);
         ops_.glBindBufferBase(kGlShaderStorageBuffer, kGpuInstBinding, ssboId);
         if (!batchGpuUniUploadedFrame_) {
@@ -1238,25 +1538,47 @@ public:
         }
 
         const void* const idxPtr = reinterpret_cast<const void*>(indexByteOffset);
-        if (drawDir) {
-            const float dirU[4] = { 0.0f, 0.0f, 0.0f, std::clamp(cfg.dirStrength, 0.0f, 1.0f) };
-            if (locBatchGpuPointLight_ >= 0) ops_.glUniform4fv(locBatchGpuPointLight_, 1, dirU);
-            ops_.glDrawElementsBaseVertex(kGlTriangles, static_cast<int32_t>(indexCount),
-                                          kGlUnsignedShort, idxPtr, baseVertex);
-            ++curFrameDraws_;
-            ++curFrameBatchDraws_;
-            wroteAnyThisFrame_ = true;
-        }
-        for (uint32_t pi = 0u; pi < activePtCnt; ++pi) {
-            const auto& pl = cfg.pointLights[activePtIdx[pi]];
-            const float ptU[4] = { pl.wx, pl.wz, pl.radius, std::clamp(pl.strength, 0.0f, 1.0f) };
-            ops_.glUniform4fv(locBatchGpuPointLight_, 1, ptU);
-            ops_.glDrawElementsBaseVertex(kGlTriangles, static_cast<int32_t>(indexCount),
-                                          kGlUnsignedShort, idxPtr, baseVertex);
-            ++curFrameDraws_;
-            ++curFrameBatchDraws_;
-            wroteAnyThisFrame_ = true;
-        }
+        auto emitPasses = [&](bool isHeightPass) noexcept {
+            const uint32_t tgtFbo = isHeightPass ? fboHeight_[writeSlot_] : fbo_[writeSlot_];
+            const uint32_t tgtRes = isHeightPass ? heightRes_ : res_;
+            if (tgtFbo == 0u || tgtRes == 0u) return;
+            ops_.glBindFramebuffer(kGlFramebuffer, tgtFbo);
+            ops_.glViewport(0, 0, static_cast<int32_t>(tgtRes), static_cast<int32_t>(tgtRes));
+            if (locBatchGpuHeightPass_ >= 0) ops_.glUniform1f(locBatchGpuHeightPass_, isHeightPass ? 1.0f : 0.0f);
+
+            if (drawDir) {
+                ApplyShadowPassBlendAndDepth(isHeightPass, 0u);
+                const float camR[4] = { camRightX_, camRightZ_, 1.35f, ptScale };
+                if (locBatchGpuCamRight_ >= 0) ops_.glUniform4fv(locBatchGpuCamRight_, 1, camR);
+                const float dirU[4] = { 0.0f, 0.0f, 0.0f, std::clamp(cfg.dirStrength, 0.0f, 1.0f) };
+                if (locBatchGpuPointLight_ >= 0) ops_.glUniform4fv(locBatchGpuPointLight_, 1, dirU);
+                ops_.glDrawElementsBaseVertex(kGlTriangles, static_cast<int32_t>(indexCount),
+                                              kGlUnsignedShort, idxPtr, baseVertex);
+                ++curFrameDraws_;
+                ++curFrameBatchDraws_;
+                wroteAnyThisFrame_ = true;
+            }
+            for (uint32_t pi = 0u; pi < activePtCnt; ++pi) {
+                const uint32_t li = activePtIdx[pi];
+                const auto& pl = cfg.pointLights[li];
+                ApplyShadowPassBlendAndDepth(isHeightPass, li + 1u);
+                const float hl = std::isfinite(pl.height) ? std::clamp(pl.height, 0.35f, 10.0f) : 1.35f;
+                const float camR[4] = { camRightX_, camRightZ_, hl, ptScale };
+                if (locBatchGpuCamRight_ >= 0) ops_.glUniform4fv(locBatchGpuCamRight_, 1, camR);
+                const float ptU[4] = { pl.wx, pl.wz, pl.radius, std::clamp(pl.strength, 0.0f, 1.0f) };
+                ops_.glUniform4fv(locBatchGpuPointLight_, 1, ptU);
+                ops_.glDrawElementsBaseVertex(kGlTriangles, static_cast<int32_t>(indexCount),
+                                              kGlUnsignedShort, idxPtr, baseVertex);
+                ++curFrameDraws_;
+                ++curFrameBatchDraws_;
+                wroteAnyThisFrame_ = true;
+            }
+        };
+
+        emitPasses(false);
+        emitPasses(true);
+
+        if (locBatchGpuHeightPass_ >= 0) ops_.glUniform1f(locBatchGpuHeightPass_, 0.0f);
         if (activePtCnt > 0u && locBatchGpuPointLight_ >= 0) {
             const float resetU[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
             ops_.glUniform4fv(locBatchGpuPointLight_, 1, resetU);
@@ -1423,8 +1745,6 @@ public:
         CaptureShadowSnapshot(cfg, res_, pendingSnapshot_);
         const SavedRasterState savedRaster = CaptureRasterState(glCache, saved.glCacheTrusted, saved.blendCacheTrusted);
         const uint32_t         restoreProg = ResolveHostProgram(saved, glCache);
-        ops_.glBindFramebuffer(kGlFramebuffer, fbo_[writeSlot_]);
-        ops_.glViewport(0, 0, static_cast<int32_t>(res_), static_cast<int32_t>(res_));
         ApplyShadowWriteRasterState();
         ops_.glEnableVertexAttribArray(0u);
         ops_.glEnableVertexAttribArray(7u);
@@ -1441,231 +1761,262 @@ public:
         uint32_t boundSlotTex[kMaxBatchTexSlots];
         for (uint32_t s = 0u; s < kMaxBatchTexSlots; ++s) boundSlotTex[s] = 0xFFFFFFFFu;
         int32_t  lastLightKey      = -2;
+        bool     usedCpuProg       = false;
+        bool     usedGpuProg       = false;
         bool     usedCpuPt         = false;
         bool     usedGpuPt         = false;
         const float dirStrengthClamped = std::clamp(cfg.dirStrength, 0.0f, 1.0f);
+        const float ptScale = std::isfinite(cfg.pointStretchScale)
+            ? std::clamp(cfg.pointStretchScale, 0.50f, 1.80f) : 1.0f;
 
         int32_t*     const mdCounts    = mdCounts_.data();
         const void** const mdPtrs      = mdPtrs_.data();
         int32_t*     const mdBaseVerts = mdBaseVerts_.data();
 
-        for (uint32_t pass = 0u; pass <= ptCnt; ++pass) {
-            const uint8_t passBit = static_cast<uint8_t>(1u << pass);
-            if ((anyPassMask & passBit) == 0u) continue;
+        auto runReplayPass = [&](bool isHeightPass) noexcept {
+            const uint32_t tgtFbo = isHeightPass ? fboHeight_[writeSlot_] : fbo_[writeSlot_];
+            const uint32_t tgtRes = isHeightPass ? heightRes_ : res_;
+            if (tgtFbo == 0u || tgtRes == 0u) return;
+            ops_.glBindFramebuffer(kGlFramebuffer, tgtFbo);
+            ops_.glViewport(0, 0, static_cast<int32_t>(tgtRes), static_cast<int32_t>(tgtRes));
+            bool gpuHpUploaded = false;
+            bool cpuHpUploaded = false;
 
-            const int32_t curLightKey = (pass == 0u) ? -1 : static_cast<int32_t>(pass - 1u);
-            float lightU[4];
-            if (pass == 0u) {
-                lightU[0] = 0.0f; lightU[1] = 0.0f; lightU[2] = 0.0f; lightU[3] = dirStrengthClamped;
-            } else {
-                const auto& pl = cfg.pointLights[pass - 1u];
-                lightU[0] = pl.wx; lightU[1] = pl.wz; lightU[2] = pl.radius; lightU[3] = std::clamp(pl.strength, 0.0f, 1.0f);
-            }
+            for (uint32_t pass = 0u; pass <= ptCnt; ++pass) {
+                const uint8_t passBit = static_cast<uint8_t>(1u << pass);
+                if ((anyPassMask & passBit) == 0u) continue;
 
-            size_t i = 0u;
-            while (i < n) {
-                if ((batchLightMask[i] & passBit) == 0u) {
-                    ++i;
-                    continue;
+                ApplyShadowPassBlendAndDepth(isHeightPass, pass);
+                const int32_t curLightKey = (pass == 0u) ? -1 : static_cast<int32_t>(pass - 1u);
+                float lightU[4];
+                float camRU[4] = { camRightX_, camRightZ_, 1.35f, ptScale };
+                if (pass == 0u) {
+                    lightU[0] = 0.0f; lightU[1] = 0.0f; lightU[2] = 0.0f; lightU[3] = dirStrengthClamped;
+                } else {
+                    const auto& pl = cfg.pointLights[pass - 1u];
+                    lightU[0] = pl.wx; lightU[1] = pl.wz; lightU[2] = pl.radius; lightU[3] = std::clamp(pl.strength, 0.0f, 1.0f);
+                    camRU[2]  = std::isfinite(pl.height) ? std::clamp(pl.height, 0.35f, 10.0f) : 1.35f;
                 }
-                const auto& b0 = deferredBatches_[i];
-                const bool wantGpu = batchIsGpu[i];
 
-                if (wantGpu) {
-                    if (progMode != 2u) {
-                        if (cpuAttribsEnabled) {
-                            ops_.glDisableVertexAttribArray(5u);
-                            ops_.glDisableVertexAttribArray(6u);
-                            cpuAttribsEnabled = false;
-                        }
-                        ops_.glUseProgram(progBatchGpu_);
-                        if (!batchGpuUniUploadedFrame_) {
-                            UploadShadowBatchUniforms(locBatchGpuBounds_, locBatchGpuShadProj_,
-                                                      locBatchGpuShadDyn_, locBatchGpuCamRight_, cfg);
-                            batchGpuUniUploadedFrame_ = true;
-                        }
-                        progMode     = 2u;
-                        lastLightKey = -2;
-                        gpuAttribVbo = 0xFFFFFFFFu;
-                        cpuAttribVbo = 0xFFFFFFFFu;
+                size_t i = 0u;
+                while (i < n) {
+                    if ((batchLightMask[i] & passBit) == 0u) {
+                        ++i;
+                        continue;
                     }
-                    if (boundSsbo != b0.ssboId) {
-                        ops_.glBindBufferBase(kGlShaderStorageBuffer, kGpuInstBinding, b0.ssboId);
-                        boundSsbo = b0.ssboId;
-                    }
-                    if (boundVbo != b0.vboId) {
-                        ops_.glBindBuffer(kGlArrayBuffer, b0.vboId);
-                        boundVbo = b0.vboId;
-                    }
-                    if (boundIbo != b0.iboId) {
-                        ops_.glBindBuffer(kGlElementArrayBuffer, b0.iboId);
-                        boundIbo = b0.iboId;
-                    }
-                    if (gpuAttribVbo != b0.vboId) {
-                        ops_.glVertexAttribPointer(0u, 4, kGlFloat, 0, 20, reinterpret_cast<const void*>(0u));
-                        ops_.glVertexAttribPointer(7u, 1, kGlFloat, 0, 20, reinterpret_cast<const void*>(16u));
-                        gpuAttribVbo = b0.vboId;
-                    }
-                    if (locBatchGpuPointLight_ >= 0 && lastLightKey != curLightKey) {
-                        ops_.glUniform4fv(locBatchGpuPointLight_, 1, lightU);
-                        lastLightKey = curLightKey;
-                    }
+                    const auto& b0 = deferredBatches_[i];
+                    const bool wantGpu = batchIsGpu[i];
 
-                    // Coalesce consecutive active GPU batches sharing (vbo, ibo, ssbo):
-                    //   Level 1: merge contiguous index ranges with identical baseVertex into one draw.
-                    //   Level 2: when glMultiDrawElementsBaseVertex is available, issue ALL distinct
-                    //            baseVertex ranges in ONE single driver call (363 batches -> 1 draw)!
-                    uint32_t  subCnt       = 0u;
-                    uint32_t  mergedInRun  = 0u;
-                    uintptr_t lastEndOff   = 0u;
-                    int32_t   lastBaseVert = 0;
-                    size_t j = i;
-                    while (j < n) {
-                        if ((batchLightMask[j] & passBit) == 0u) {
+                    if (wantGpu) {
+                        if (progMode != 2u) {
+                            if (cpuAttribsEnabled) {
+                                ops_.glDisableVertexAttribArray(5u);
+                                ops_.glDisableVertexAttribArray(6u);
+                                cpuAttribsEnabled = false;
+                            }
+                            ops_.glUseProgram(progBatchGpu_);
+                            if (!batchGpuUniUploadedFrame_) {
+                                UploadShadowBatchUniforms(locBatchGpuBounds_, locBatchGpuShadProj_,
+                                                          locBatchGpuShadDyn_, locBatchGpuCamRight_, cfg);
+                                batchGpuUniUploadedFrame_ = true;
+                            }
+                            progMode     = 2u;
+                            usedGpuProg  = true;
+                            lastLightKey = -2;
+                            gpuAttribVbo = 0xFFFFFFFFu;
+                            cpuAttribVbo = 0xFFFFFFFFu;
+                        }
+                        if (!gpuHpUploaded) {
+                            if (locBatchGpuHeightPass_ >= 0) ops_.glUniform1f(locBatchGpuHeightPass_, isHeightPass ? 1.0f : 0.0f);
+                            gpuHpUploaded = true;
+                        }
+                        if (boundSsbo != b0.ssboId) {
+                            ops_.glBindBufferBase(kGlShaderStorageBuffer, kGpuInstBinding, b0.ssboId);
+                            boundSsbo = b0.ssboId;
+                        }
+                        if (boundVbo != b0.vboId) {
+                            ops_.glBindBuffer(kGlArrayBuffer, b0.vboId);
+                            boundVbo = b0.vboId;
+                        }
+                        if (boundIbo != b0.iboId) {
+                            ops_.glBindBuffer(kGlElementArrayBuffer, b0.iboId);
+                            boundIbo = b0.iboId;
+                        }
+                        if (gpuAttribVbo != b0.vboId) {
+                            ops_.glVertexAttribPointer(0u, 4, kGlFloat, 0, 20, reinterpret_cast<const void*>(0u));
+                            ops_.glVertexAttribPointer(7u, 1, kGlFloat, 0, 20, reinterpret_cast<const void*>(16u));
+                            gpuAttribVbo = b0.vboId;
+                        }
+                        if (lastLightKey != curLightKey) {
+                            if (locBatchGpuPointLight_ >= 0) ops_.glUniform4fv(locBatchGpuPointLight_, 1, lightU);
+                            if (locBatchGpuCamRight_ >= 0)   ops_.glUniform4fv(locBatchGpuCamRight_, 1, camRU);
+                            lastLightKey = curLightKey;
+                        }
+
+                        // Coalesce consecutive active GPU batches sharing (vbo, ibo, ssbo):
+                        uint32_t  subCnt       = 0u;
+                        uint32_t  mergedInRun  = 0u;
+                        uintptr_t lastEndOff   = 0u;
+                        int32_t   lastBaseVert = 0;
+                        size_t j = i;
+                        while (j < n) {
+                            if ((batchLightMask[j] & passBit) == 0u) {
+                                ++j;
+                                continue;
+                            }
+                            if (!batchIsGpu[j]) break;
+                            const auto& bj = deferredBatches_[j];
+                            if (bj.vboId != b0.vboId || bj.iboId != b0.iboId || bj.ssboId != b0.ssboId) break;
+
+                            if (subCnt > 0u &&
+                                bj.baseVertex == lastBaseVert &&
+                                bj.indexByteOffset == lastEndOff &&
+                                static_cast<uint64_t>(mdCounts[subCnt - 1u]) + static_cast<uint64_t>(bj.indexCount) <= 0x3FFFFFFFULL) {
+                                mdCounts[subCnt - 1u] += static_cast<int32_t>(bj.indexCount);
+                                lastEndOff += static_cast<uintptr_t>(bj.indexCount) * sizeof(uint16_t);
+                                ++mergedInRun;
+                            } else {
+                                mdCounts[subCnt]    = static_cast<int32_t>(bj.indexCount);
+                                mdPtrs[subCnt]      = reinterpret_cast<const void*>(bj.indexByteOffset);
+                                mdBaseVerts[subCnt] = bj.baseVertex;
+                                lastBaseVert        = bj.baseVertex;
+                                lastEndOff          = bj.indexByteOffset + static_cast<uintptr_t>(bj.indexCount) * sizeof(uint16_t);
+                                ++subCnt;
+                            }
                             ++j;
-                            continue;
                         }
-                        if (!batchIsGpu[j]) break;
-                        const auto& bj = deferredBatches_[j];
-                        if (bj.vboId != b0.vboId || bj.iboId != b0.iboId || bj.ssboId != b0.ssboId) break;
+                        i = j;
 
-                        if (subCnt > 0u &&
-                            bj.baseVertex == lastBaseVert &&
-                            bj.indexByteOffset == lastEndOff &&
-                            static_cast<uint64_t>(mdCounts[subCnt - 1u]) + static_cast<uint64_t>(bj.indexCount) <= 0x3FFFFFFFULL) {
-                            mdCounts[subCnt - 1u] += static_cast<int32_t>(bj.indexCount);
-                            lastEndOff += static_cast<uintptr_t>(bj.indexCount) * sizeof(uint16_t);
-                            ++mergedInRun;
-                        } else {
-                            mdCounts[subCnt]    = static_cast<int32_t>(bj.indexCount);
-                            mdPtrs[subCnt]      = reinterpret_cast<const void*>(bj.indexByteOffset);
-                            mdBaseVerts[subCnt] = bj.baseVertex;
-                            lastBaseVert        = bj.baseVertex;
-                            lastEndOff          = bj.indexByteOffset + static_cast<uintptr_t>(bj.indexCount) * sizeof(uint16_t);
-                            ++subCnt;
-                        }
-                        ++j;
-                    }
-                    i = j;
-
-                    if (subCnt == 1u) {
-                        ops_.glDrawElementsBaseVertex(kGlTriangles, mdCounts[0], kGlUnsignedShort, mdPtrs[0], mdBaseVerts[0]);
-                        ++curFrameDraws_;
-                        ++curFrameBatchDraws_;
-                        curFrameCoalescedDraws_ += mergedInRun;
-                    } else if (ops_.glMultiDrawElementsBaseVertex != nullptr) {
-                        ops_.glMultiDrawElementsBaseVertex(kGlTriangles, mdCounts, kGlUnsignedShort, mdPtrs,
-                                                           static_cast<int32_t>(subCnt), mdBaseVerts);
-                        ++curFrameDraws_;
-                        ++curFrameBatchDraws_;
-                        curFrameCoalescedDraws_ += mergedInRun + (subCnt - 1u);
-                    } else {
-                        for (uint32_t k = 0u; k < subCnt; ++k) {
-                            ops_.glDrawElementsBaseVertex(kGlTriangles, mdCounts[k], kGlUnsignedShort, mdPtrs[k], mdBaseVerts[k]);
+                        if (subCnt == 1u) {
+                            ops_.glDrawElementsBaseVertex(kGlTriangles, mdCounts[0], kGlUnsignedShort, mdPtrs[0], mdBaseVerts[0]);
                             ++curFrameDraws_;
                             ++curFrameBatchDraws_;
+                            curFrameCoalescedDraws_ += mergedInRun;
+                        } else if (ops_.glMultiDrawElementsBaseVertex != nullptr) {
+                            ops_.glMultiDrawElementsBaseVertex(kGlTriangles, mdCounts, kGlUnsignedShort, mdPtrs,
+                                                               static_cast<int32_t>(subCnt), mdBaseVerts);
+                            ++curFrameDraws_;
+                            ++curFrameBatchDraws_;
+                            curFrameCoalescedDraws_ += mergedInRun + (subCnt - 1u);
+                        } else {
+                            for (uint32_t k = 0u; k < subCnt; ++k) {
+                                ops_.glDrawElementsBaseVertex(kGlTriangles, mdCounts[k], kGlUnsignedShort, mdPtrs[k], mdBaseVerts[k]);
+                                ++curFrameDraws_;
+                                ++curFrameBatchDraws_;
+                            }
+                            curFrameCoalescedDraws_ += mergedInRun;
                         }
-                        curFrameCoalescedDraws_ += mergedInRun;
-                    }
-                    wroteAnyThisFrame_ = true;
-                    if (pass > 0u) usedGpuPt = true;
-                } else {
-                    if (progMode != 1u) {
-                        ops_.glUseProgram(progBatch_);
-                        if (!batchUniUploadedFrame_) {
-                            UploadShadowBatchUniforms(locBatchBounds_, locBatchShadProj_,
-                                                      locBatchShadDyn_, locBatchCamRight_, cfg);
-                            batchUniUploadedFrame_ = true;
+                        wroteAnyThisFrame_ = true;
+                        if (pass > 0u) usedGpuPt = true;
+                    } else {
+                        if (progMode != 1u) {
+                            ops_.glUseProgram(progBatch_);
+                            if (!batchUniUploadedFrame_) {
+                                UploadShadowBatchUniforms(locBatchBounds_, locBatchShadProj_,
+                                                          locBatchShadDyn_, locBatchCamRight_, cfg);
+                                batchUniUploadedFrame_ = true;
+                            }
+                            if (!cpuAttribsEnabled) {
+                                ops_.glEnableVertexAttribArray(5u);
+                                ops_.glEnableVertexAttribArray(6u);
+                                cpuAttribsEnabled = true;
+                            }
+                            progMode     = 1u;
+                            usedCpuProg  = true;
+                            lastLightKey = -2;
+                            gpuAttribVbo = 0xFFFFFFFFu;
+                            cpuAttribVbo = 0xFFFFFFFFu;
                         }
-                        if (!cpuAttribsEnabled) {
-                            ops_.glEnableVertexAttribArray(5u);
-                            ops_.glEnableVertexAttribArray(6u);
-                            cpuAttribsEnabled = true;
+                        if (!cpuHpUploaded) {
+                            if (locBatchHeightPass_ >= 0) ops_.glUniform1f(locBatchHeightPass_, isHeightPass ? 1.0f : 0.0f);
+                            cpuHpUploaded = true;
                         }
-                        progMode     = 1u;
-                        lastLightKey = -2;
-                        gpuAttribVbo = 0xFFFFFFFFu;
-                        cpuAttribVbo = 0xFFFFFFFFu;
-                    }
-                    if (boundVbo != b0.vboId) {
-                        ops_.glBindBuffer(kGlArrayBuffer, b0.vboId);
-                        boundVbo = b0.vboId;
-                    }
-                    if (boundIbo != b0.iboId) {
-                        ops_.glBindBuffer(kGlElementArrayBuffer, b0.iboId);
-                        boundIbo = b0.iboId;
-                    }
-                    if (cpuAttribVbo != b0.vboId || cpuAttribOff != b0.vertByteOffset) {
-                        constexpr int32_t kStride = 64;
-                        ops_.glVertexAttribPointer(0u, 4, kGlFloat, 0, kStride, reinterpret_cast<const void*>(b0.vertByteOffset + 0u));
-                        ops_.glVertexAttribPointer(7u, 4, kGlFloat, 0, kStride, reinterpret_cast<const void*>(b0.vertByteOffset + 16u));
-                        ops_.glVertexAttribPointer(5u, 4, kGlFloat, 0, kStride, reinterpret_cast<const void*>(b0.vertByteOffset + 32u));
-                        ops_.glVertexAttribPointer(6u, 4, kGlFloat, 0, kStride, reinterpret_cast<const void*>(b0.vertByteOffset + 48u));
-                        cpuAttribVbo = b0.vboId;
-                        cpuAttribOff = b0.vertByteOffset;
-                    }
-                    for (uint32_t s = 0u; s < b0.texCount; ++s) {
-                        if (boundSlotTex[s] != b0.texIds[s]) {
-                            ops_.glActiveTexture(kGlTexture0 + BatchSlotToTexUnit(s));
-                            ops_.glBindTexture(kGlTexture2D, b0.texIds[s]);
-                            boundSlotTex[s] = b0.texIds[s];
-                            touchedActiveTex = true;
+                        if (boundVbo != b0.vboId) {
+                            ops_.glBindBuffer(kGlArrayBuffer, b0.vboId);
+                            boundVbo = b0.vboId;
                         }
-                    }
-                    if (locBatchPointLight_ >= 0 && lastLightKey != curLightKey) {
-                        ops_.glUniform4fv(locBatchPointLight_, 1, lightU);
-                        lastLightKey = curLightKey;
-                    }
-
-                    // Coalesce consecutive contiguous CPU shadow batches sharing identical VBO/IBO/offset/textures
-                    uint32_t  accCount    = b0.indexCount;
-                    uintptr_t endByteOff  = b0.indexByteOffset + static_cast<uintptr_t>(b0.indexCount) * sizeof(uint16_t);
-                    uint32_t  mergedInRun = 0u;
-                    size_t j = i + 1u;
-                    while (j < n) {
-                        if ((batchLightMask[j] & passBit) == 0u) {
-                            ++j;
-                            continue;
+                        if (boundIbo != b0.iboId) {
+                            ops_.glBindBuffer(kGlElementArrayBuffer, b0.iboId);
+                            boundIbo = b0.iboId;
                         }
-                        if (batchIsGpu[j]) break;
-                        const auto& bj = deferredBatches_[j];
-                        if (bj.vboId != b0.vboId || bj.iboId != b0.iboId ||
-                            bj.vertByteOffset != b0.vertByteOffset || bj.texCount != b0.texCount ||
-                            bj.indexByteOffset != endByteOff ||
-                            static_cast<uint64_t>(accCount) + static_cast<uint64_t>(bj.indexCount) > 0x3FFFFFFFULL) {
-                            break;
+                        if (cpuAttribVbo != b0.vboId || cpuAttribOff != b0.vertByteOffset) {
+                            constexpr int32_t kStride = 64;
+                            ops_.glVertexAttribPointer(0u, 4, kGlFloat, 0, kStride, reinterpret_cast<const void*>(b0.vertByteOffset + 0u));
+                            ops_.glVertexAttribPointer(7u, 4, kGlFloat, 0, kStride, reinterpret_cast<const void*>(b0.vertByteOffset + 16u));
+                            ops_.glVertexAttribPointer(5u, 4, kGlFloat, 0, kStride, reinterpret_cast<const void*>(b0.vertByteOffset + 32u));
+                            ops_.glVertexAttribPointer(6u, 4, kGlFloat, 0, kStride, reinterpret_cast<const void*>(b0.vertByteOffset + 48u));
+                            cpuAttribVbo = b0.vboId;
+                            cpuAttribOff = b0.vertByteOffset;
                         }
-                        bool sameTex = true;
                         for (uint32_t s = 0u; s < b0.texCount; ++s) {
-                            if (bj.texIds[s] != b0.texIds[s]) { sameTex = false; break; }
+                            if (boundSlotTex[s] != b0.texIds[s]) {
+                                ops_.glActiveTexture(kGlTexture0 + BatchSlotToTexUnit(s));
+                                ops_.glBindTexture(kGlTexture2D, b0.texIds[s]);
+                                boundSlotTex[s] = b0.texIds[s];
+                                touchedActiveTex = true;
+                            }
                         }
-                        if (!sameTex) break;
-                        accCount   += bj.indexCount;
-                        endByteOff += static_cast<uintptr_t>(bj.indexCount) * sizeof(uint16_t);
-                        ++mergedInRun;
-                        ++j;
-                    }
-                    i = j;
+                        if (lastLightKey != curLightKey) {
+                            if (locBatchPointLight_ >= 0) ops_.glUniform4fv(locBatchPointLight_, 1, lightU);
+                            if (locBatchCamRight_ >= 0)   ops_.glUniform4fv(locBatchCamRight_, 1, camRU);
+                            lastLightKey = curLightKey;
+                        }
 
-                    ops_.glDrawElements(kGlTriangles, static_cast<int32_t>(accCount), kGlUnsignedShort,
-                                        reinterpret_cast<const void*>(b0.indexByteOffset));
-                    ++curFrameDraws_;
-                    ++curFrameBatchDraws_;
-                    curFrameCoalescedDraws_ += mergedInRun;
-                    wroteAnyThisFrame_ = true;
-                    if (pass > 0u) usedCpuPt = true;
+                        // Coalesce consecutive contiguous CPU shadow batches sharing identical VBO/IBO/offset/textures
+                        uint32_t  accCount    = b0.indexCount;
+                        uintptr_t endByteOff  = b0.indexByteOffset + static_cast<uintptr_t>(b0.indexCount) * sizeof(uint16_t);
+                        uint32_t  mergedInRun = 0u;
+                        size_t j = i + 1u;
+                        while (j < n) {
+                            if ((batchLightMask[j] & passBit) == 0u) {
+                                ++j;
+                                continue;
+                            }
+                            if (batchIsGpu[j]) break;
+                            const auto& bj = deferredBatches_[j];
+                            if (bj.vboId != b0.vboId || bj.iboId != b0.iboId ||
+                                bj.vertByteOffset != b0.vertByteOffset || bj.texCount != b0.texCount ||
+                                bj.indexByteOffset != endByteOff ||
+                                static_cast<uint64_t>(accCount) + static_cast<uint64_t>(bj.indexCount) > 0x3FFFFFFFULL) {
+                                break;
+                            }
+                            bool sameTex = true;
+                            for (uint32_t s = 0u; s < b0.texCount; ++s) {
+                                if (bj.texIds[s] != b0.texIds[s]) { sameTex = false; break; }
+                            }
+                            if (!sameTex) break;
+                            accCount   += bj.indexCount;
+                            endByteOff += static_cast<uintptr_t>(bj.indexCount) * sizeof(uint16_t);
+                            ++mergedInRun;
+                            ++j;
+                        }
+                        i = j;
+
+                        ops_.glDrawElements(kGlTriangles, static_cast<int32_t>(accCount), kGlUnsignedShort,
+                                            reinterpret_cast<const void*>(b0.indexByteOffset));
+                        ++curFrameDraws_;
+                        ++curFrameBatchDraws_;
+                        curFrameCoalescedDraws_ += mergedInRun;
+                        wroteAnyThisFrame_ = true;
+                        if (pass > 0u) usedCpuPt = true;
+                    }
                 }
             }
-        }
+        };
+
+        runReplayPass(false);
+        runReplayPass(true);
 
         const float resetU[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-        if (usedCpuPt && locBatchPointLight_ >= 0) {
-            if (progMode != 1u) ops_.glUseProgram(progBatch_);
-            ops_.glUniform4fv(locBatchPointLight_, 1, resetU);
+        if (usedCpuProg) {
+            if (progMode != 1u) { ops_.glUseProgram(progBatch_); progMode = 1u; }
+            if (locBatchHeightPass_ >= 0) ops_.glUniform1f(locBatchHeightPass_, 0.0f);
+            if (usedCpuPt && locBatchPointLight_ >= 0) ops_.glUniform4fv(locBatchPointLight_, 1, resetU);
         }
-        if (usedGpuPt && locBatchGpuPointLight_ >= 0 && progBatchGpu_ != 0u) {
-            ops_.glUseProgram(progBatchGpu_);
-            ops_.glUniform4fv(locBatchGpuPointLight_, 1, resetU);
+        if (usedGpuProg && progBatchGpu_ != 0u) {
+            if (progMode != 2u) { ops_.glUseProgram(progBatchGpu_); progMode = 2u; }
+            if (locBatchGpuHeightPass_ >= 0) ops_.glUniform1f(locBatchGpuHeightPass_, 0.0f);
+            if (usedGpuPt && locBatchGpuPointLight_ >= 0) ops_.glUniform4fv(locBatchGpuPointLight_, 1, resetU);
         }
 
         // Restore host attribs, VBO/IBO, texture unit, program, FBO, viewport & raster state ONCE!
@@ -1764,37 +2115,52 @@ public:
         if (!drawDir && activePtCnt == 0u) return;
 
         const SavedRasterState savedRaster = CaptureRasterState(glCache, saved.glCacheTrusted, saved.blendCacheTrusted);
-
-        ops_.glBindFramebuffer(kGlFramebuffer, fbo_[writeSlot_]);
-        ops_.glViewport(0, 0, static_cast<int32_t>(res_), static_cast<int32_t>(res_));
         ApplyShadowWriteRasterState();
 
         const float ptScale = std::isfinite(cfg.pointStretchScale)
             ? std::clamp(cfg.pointStretchScale, 0.50f, 1.80f) : 1.0f;
-        const float camR[4] = { camRightX_, camRightZ_, cfg.skipNightmare ? 1.0f : 0.0f, ptScale };
         if (locShadowBounds >= 0) ops_.glUniform4fv(locShadowBounds, 1, writeBounds_);
-        if (locShadowCamR >= 0)   ops_.glUniform4fv(locShadowCamR, 1, camR);
-        ops_.glUniform1f(locShadowPass, 1.0f);
 
-        if (drawDir) {
-            if (locShadowPt >= 0) {
-                const float dirU[4] = { 0.0f, 0.0f, 0.0f, std::clamp(cfg.dirStrength, 0.0f, 1.0f) };
-                ops_.glUniform4fv(locShadowPt, 1, dirU);
+        auto emitUnbPasses = [&](bool isHeightPass) noexcept {
+            const uint32_t tgtFbo = isHeightPass ? fboHeight_[writeSlot_] : fbo_[writeSlot_];
+            const uint32_t tgtRes = isHeightPass ? heightRes_ : res_;
+            if (tgtFbo == 0u || tgtRes == 0u) return;
+            ops_.glBindFramebuffer(kGlFramebuffer, tgtFbo);
+            ops_.glViewport(0, 0, static_cast<int32_t>(tgtRes), static_cast<int32_t>(tgtRes));
+            ops_.glUniform1f(locShadowPass, isHeightPass ? 1.5f : 1.0f);
+
+            if (drawDir) {
+                ApplyShadowPassBlendAndDepth(isHeightPass, 0u);
+                const float camR[4] = { camRightX_, camRightZ_, 1.35f, ptScale };
+                if (locShadowCamR >= 0) ops_.glUniform4fv(locShadowCamR, 1, camR);
+                if (locShadowPt >= 0) {
+                    const float dirU[4] = { 0.0f, 0.0f, 0.0f, std::clamp(cfg.dirStrength, 0.0f, 1.0f) };
+                    ops_.glUniform4fv(locShadowPt, 1, dirU);
+                }
+                issueDraw();
+                ++curFrameDraws_;
+                ++curFrameUnbatchedDraws_;
+                wroteAnyThisFrame_ = true;
             }
-            issueDraw();
-            ++curFrameDraws_;
-            ++curFrameUnbatchedDraws_;
-            wroteAnyThisFrame_ = true;
-        }
-        for (uint32_t pi = 0u; pi < activePtCnt; ++pi) {
-            const auto& pl = cfg.pointLights[activePtIdx[pi]];
-            const float ptU[4] = { pl.wx, pl.wz, pl.radius, std::clamp(pl.strength, 0.0f, 1.0f) };
-            ops_.glUniform4fv(locShadowPt, 1, ptU);
-            issueDraw();
-            ++curFrameDraws_;
-            ++curFrameUnbatchedDraws_;
-            wroteAnyThisFrame_ = true;
-        }
+            for (uint32_t pi = 0u; pi < activePtCnt; ++pi) {
+                const uint32_t li = activePtIdx[pi];
+                const auto& pl = cfg.pointLights[li];
+                ApplyShadowPassBlendAndDepth(isHeightPass, li + 1u);
+                const float hl = std::isfinite(pl.height) ? std::clamp(pl.height, 0.35f, 10.0f) : 1.35f;
+                const float camR[4] = { camRightX_, camRightZ_, hl, ptScale };
+                if (locShadowCamR >= 0) ops_.glUniform4fv(locShadowCamR, 1, camR);
+                const float ptU[4] = { pl.wx, pl.wz, pl.radius, std::clamp(pl.strength, 0.0f, 1.0f) };
+                ops_.glUniform4fv(locShadowPt, 1, ptU);
+                issueDraw();
+                ++curFrameDraws_;
+                ++curFrameUnbatchedDraws_;
+                wroteAnyThisFrame_ = true;
+            }
+        };
+
+        emitUnbPasses(false);
+        emitUnbPasses(true);
+
         if (locShadowPt >= 0) {
             const float resetU[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
             ops_.glUniform4fv(locShadowPt, 1, resetU);
@@ -1811,7 +2177,7 @@ public:
         ops_.glBindFramebuffer(kGlFramebuffer, saved.dstFbo);
         ops_.glViewport(saved.vp[0], saved.vp[1], saved.vp[2], saved.vp[3]);
         RestoreRasterState(savedRaster, glCache, saved.vp, saved.glCacheTrusted,
-                           isNativeGl_ /*restoreBlend*/, !isNativeGl_ /*restoreDepthFunc*/);
+                           true /*restoreBlend*/, !isNativeGl_ /*restoreDepthFunc*/);
     }
 
     void OnEndFrame() noexcept {
@@ -1821,6 +2187,7 @@ public:
                 prevCenterZ_ = writeCenterZ_;
                 readSlot_ = writeSlot_;
                 writeSlot_ ^= 1u;
+                ++shadowReadGen_;
                 hasPrevMap_ = true;
                 cachedSnapshot_ = pendingSnapshot_;
                 hasCachedSnapshot_ = true;
@@ -1961,6 +2328,7 @@ private:
             if (dpos >= (0.15f * kWorldUnitsPerTile)) return false;
             if (std::fabs(curPts[i].radius - cachedSnapshot_.pts[i].radius) >= 0.50f) return false;
             if (std::fabs(curPts[i].strength - cachedSnapshot_.pts[i].strength) >= 0.04f) return false;
+            if (std::fabs(curPts[i].height - cachedSnapshot_.pts[i].height) >= 0.05f) return false;
         }
         return true;
     }
@@ -1986,7 +2354,7 @@ private:
         const float dyn[4]  = { cfg.windTime, cfg.swayAmp, cfg.heightFade, cfg.penumbraBias };
         const float ptScale = std::isfinite(cfg.pointStretchScale)
             ? std::clamp(cfg.pointStretchScale, 0.50f, 1.80f) : 1.0f;
-        const float camR[4] = { camRightX_, camRightZ_, cfg.skipNightmare ? 1.0f : 0.0f, ptScale };
+        const float camR[4] = { camRightX_, camRightZ_, 1.35f, ptScale };
         if (locB >= 0) ops_.glUniform4fv(locB, 1, writeBounds_);
         if (locP >= 0) ops_.glUniform4fv(locP, 1, proj);
         if (locD >= 0) ops_.glUniform4fv(locD, 1, dyn);
@@ -2103,6 +2471,45 @@ private:
             ops_.glEnable(kGlDepthTest);
             ops_.glDepthMask(1);
             ops_.glDepthFunc(kGlLess);
+        }
+    }
+
+    void ApplyShadowColorMask(bool isHeightPass, uint32_t passIndex) noexcept {
+        if (isHeightPass) {
+            // Directional pass (0): R = contact prox (1 - h_min/7.5), G = directional h_max/7.5
+            // Point light passes (1..3): R = contact prox ONLY (G stays pure directional height!)
+            if (passIndex == 0u) ops_.glColorMask(1, 1, 0, 0);
+            else                 ops_.glColorMask(1, 0, 0, 0);
+        } else {
+            switch (passIndex) {
+                case 0u: ops_.glColorMask(1, 0, 0, 0); break; // R = Directional Sun/Moon c0
+                case 1u: ops_.glColorMask(0, 1, 0, 0); break; // G = Point Light #1 c1
+                case 2u: ops_.glColorMask(0, 0, 1, 0); break; // B = Point Light #2 c2
+                default: ops_.glColorMask(0, 0, 0, 1); break; // A = Point Light #3 c3
+            }
+        }
+    }
+
+    void ApplyShadowPassBlendAndDepth(bool isHeightPass, uint32_t passIndex) noexcept {
+        ApplyShadowColorMask(isHeightPass, passIndex);
+        if (isNativeGl_) {
+            // Native GL: GL_MAX blend already armed by ApplyShadowWriteRasterState
+            return;
+        }
+        // ANGLE D3D9 fallback (no GL_EXT_blend_minmax):
+        //   - Directional pass (0): DEPTH16 GL_LESS prevents overlap blobs
+        //   - Point light passes (1..3): saturated additive blend per isolated G/B/A channel
+        if (passIndex == 0u) {
+            ops_.glDisable(kGlBlend);
+            ops_.glEnable(kGlDepthTest);
+            ops_.glDepthMask(1);
+            ops_.glDepthFunc(kGlLess);
+        } else {
+            ops_.glDisable(kGlDepthTest);
+            ops_.glDepthMask(0);
+            ops_.glEnable(kGlBlend);
+            ops_.glBlendEquation(kGlFuncAdd);
+            ops_.glBlendFunc(kGlOne, kGlOne);
         }
     }
 
@@ -2296,10 +2703,95 @@ private:
         }
     }
 
+    void BuildCanopyMaskIfNeeded(const ShadowConfig& cfg,
+                                 hs_gl_cache::ThreadState& glCache) noexcept {
+        if (!canopyReady_ || !std::isfinite(cfg.canopyStrength) || cfg.canopyStrength <= 0.001f) {
+            return;
+        }
+        if (hasCanopyMap_ &&
+            canopyBuiltShadowGen_ == shadowReadGen_ &&
+            canopyBuiltOccGen_ == cfg.canopyGen &&
+            canopyBuiltSlot_ == readSlot_) {
+            return;
+        }
+
+        ops_.glDisable(kGlBlend);
+        ops_.glDisable(kGlDepthTest);
+        ops_.glDepthMask(0);
+        ops_.glDisable(kGlCullFace);
+        ops_.glDisable(kGlScissorTest);
+        ops_.glDisable(kGlStencilTest);
+        ops_.glColorMask(1, 1, 1, 1);
+
+        ops_.glBindBuffer(kGlArrayBuffer, quadVbo_);
+        ops_.glEnableVertexAttribArray(0u);
+        ops_.glVertexAttribPointer(0u, 2, kGlFloat, 0, 8, nullptr);
+
+        // Pass 1: Extract high-elevation canopy (ShadowHeight.g > 2.0m) + Lua canopy/shelter discs -> 512x512 RG8
+        ops_.glBindFramebuffer(kGlFramebuffer, fboCanopy512_);
+        ops_.glViewport(0, 0, static_cast<int32_t>(kCanopyRes512), static_cast<int32_t>(kCanopyRes512));
+        ops_.glUseProgram(progCanopyExtract_);
+        ops_.glActiveTexture(kGlTexture0 + kShadowHeightTexUnit);
+        ops_.glBindTexture(kGlTexture2D, texHeight_[readSlot_]);
+        const float prevBounds[4] = { prevCenterX_, prevCenterZ_, kShadowHalfExtent, 0.0f };
+        if (locCanExtBounds_ >= 0) ops_.glUniform4fv(locCanExtBounds_, 1, prevBounds);
+        const uint32_t cnt = (cfg.canopyCount <= kMaxCanopyOccluders) ? cfg.canopyCount : kMaxCanopyOccluders;
+        if (locCanExtCount_ >= 0) ops_.glUniform1i(locCanExtCount_, static_cast<int32_t>(cnt));
+        if (cnt > 0u && locCanExtDiscs_ >= 0) {
+            float discs[kMaxCanopyOccluders * 4u];
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                discs[i * 4u + 0u] = cfg.canopyOccluders[i].wx;
+                discs[i * 4u + 1u] = cfg.canopyOccluders[i].wz;
+                discs[i * 4u + 2u] = cfg.canopyOccluders[i].radius;
+                discs[i * 4u + 3u] = cfg.canopyOccluders[i].isTree;
+            }
+            ops_.glUniform4fv(locCanExtDiscs_, static_cast<int32_t>(cnt), discs);
+        }
+        ops_.glDrawArrays(kGlTriangleStrip, 0, 4);
+
+        // Pass 2: Dual-Kawase Downsample 512 -> 256A
+        ops_.glBindFramebuffer(kGlFramebuffer, fboCanopy256A_);
+        ops_.glViewport(0, 0, static_cast<int32_t>(kCanopyRes256), static_cast<int32_t>(kCanopyRes256));
+        ops_.glUseProgram(progKawaseDown_);
+        ops_.glActiveTexture(kGlTexture0 + kCanopyCompositeTexUnit);
+        ops_.glBindTexture(kGlTexture2D, texCanopy512_);
+        const float hpDown1[4] = { 1.5f / static_cast<float>(kCanopyRes512), 1.5f / static_cast<float>(kCanopyRes512), 0.0f, 0.0f };
+        if (locKawDownHp_ >= 0) ops_.glUniform4fv(locKawDownHp_, 1, hpDown1);
+        ops_.glDrawArrays(kGlTriangleStrip, 0, 4);
+
+        // Pass 3: Dual-Kawase Downsample 256A -> 128
+        ops_.glBindFramebuffer(kGlFramebuffer, fboCanopy128_);
+        ops_.glViewport(0, 0, static_cast<int32_t>(kCanopyRes128), static_cast<int32_t>(kCanopyRes128));
+        ops_.glBindTexture(kGlTexture2D, texCanopy256A_);
+        const float hpDown2[4] = { 2.0f / static_cast<float>(kCanopyRes256), 2.0f / static_cast<float>(kCanopyRes256), 0.0f, 0.0f };
+        if (locKawDownHp_ >= 0) ops_.glUniform4fv(locKawDownHp_, 1, hpDown2);
+        ops_.glDrawArrays(kGlTriangleStrip, 0, 4);
+
+        // Pass 4: Dual-Kawase Upsample 128 -> 256B (velvety 1.5-3.5m sky occlusion field)
+        ops_.glBindFramebuffer(kGlFramebuffer, fboCanopy256B_);
+        ops_.glViewport(0, 0, static_cast<int32_t>(kCanopyRes256), static_cast<int32_t>(kCanopyRes256));
+        ops_.glUseProgram(progKawaseUp_);
+        ops_.glBindTexture(kGlTexture2D, texCanopy128_);
+        const float hpUp1[4] = { 2.0f / static_cast<float>(kCanopyRes128), 2.0f / static_cast<float>(kCanopyRes128), 0.0f, 0.0f };
+        if (locKawUpHp_ >= 0) ops_.glUniform4fv(locKawUpHp_, 1, hpUp1);
+        ops_.glDrawArrays(kGlTriangleStrip, 0, 4);
+
+        hasCanopyMap_         = true;
+        canopyBuiltShadowGen_ = shadowReadGen_;
+        canopyBuiltOccGen_    = cfg.canopyGen;
+        canopyBuiltSlot_      = readSlot_;
+        if (kCanopyCompositeTexUnit < hs_gl_cache::kMaxTexUnits) {
+            glCache.boundTex2D[kCanopyCompositeTexUnit] = hs_gl_cache::kInvalidId;
+        }
+        if (kShadowHeightTexUnit < hs_gl_cache::kMaxTexUnits) {
+            glCache.boundTex2D[kShadowHeightTexUnit] = hs_gl_cache::kInvalidId;
+        }
+    }
+
     void CompositeGroundQuad(const ShadowConfig& cfg,
                              const ShadowPassState& saved,
-                             hs_gl_cache::ThreadState& glCache) noexcept {
-        const uint32_t restoreProg = ResolveHostProgram(saved, glCache);
+                             hs_gl_cache::ThreadState& glCache,
+                             uint32_t restoreProg) noexcept {
         ops_.glBindFramebuffer(kGlFramebuffer, saved.dstFbo);
         ops_.glViewport(saved.vp[0], saved.vp[1], saved.vp[2], saved.vp[3]);
         ops_.glDisable(kGlDepthTest);
@@ -2315,9 +2807,13 @@ private:
         ops_.glUseProgram(progComposite_);
         ops_.glActiveTexture(kGlTexture0 + kCompositeTexUnit);
         ops_.glBindTexture(kGlTexture2D, tex_[readSlot_]);
-        if (texBlueNoise_ != 0u) {
-            ops_.glActiveTexture(kGlTexture0 + kBlueNoiseTexUnit);
-            ops_.glBindTexture(kGlTexture2D, texBlueNoise_);
+        ops_.glActiveTexture(kGlTexture0 + kShadowHeightTexUnit);
+        ops_.glBindTexture(kGlTexture2D, texHeight_[readSlot_]);
+        const bool useCanopy = canopyReady_ && hasCanopyMap_ &&
+                               std::isfinite(cfg.canopyStrength) && cfg.canopyStrength > 0.001f;
+        if (useCanopy) {
+            ops_.glActiveTexture(kGlTexture0 + kCanopyCompositeTexUnit);
+            ops_.glBindTexture(kGlTexture2D, texCanopy256B_);
         }
 
         const float prevBounds[4] = { prevCenterX_, prevCenterZ_, kShadowHalfExtent, 0.0f };
@@ -2326,13 +2822,70 @@ private:
         const float filterCfg[4]  = {
             filterUnit,
             std::clamp(cfg.soft, 0.0f, 2.0f),
-            cfg.penumbraBias,
-            (texBlueNoise_ != 0u) ? 1.0f : 0.0f
+            std::isfinite(cfg.penumbraBias) ? std::clamp(cfg.penumbraBias, 0.50f, 3.00f) : 1.0f,
+            cfg.sundialActive ? 1.0f : 0.0f
         };
+        const float sunE = std::isfinite(cfg.sunEnergy) ? std::clamp(cfg.sunEnergy, 0.0f, 4.0f) : 0.0f;
+        const float sunRad[4] = {
+            std::max(cfg.sunR, 0.0f) * sunE,
+            std::max(cfg.sunG, 0.0f) * sunE,
+            std::max(cfg.sunB, 0.0f) * sunE,
+            std::isfinite(cfg.sunFactor) ? std::clamp(cfg.sunFactor, 0.0f, 1.0f) : 0.0f
+        };
+        const float ambRad[4] = {
+            std::max(cfg.ambR, 0.0f),
+            std::max(cfg.ambG, 0.0f),
+            std::max(cfg.ambB, 0.0f),
+            useCanopy ? std::clamp(cfg.canopyStrength, 0.0f, 1.5f) : 0.0f
+        };
+        const float canopyCfg[4] = {
+            std::isfinite(cfg.dappleStrength) ? std::clamp(cfg.dappleStrength, 0.0f, 1.0f) : 0.0f,
+            std::isfinite(cfg.windTime) ? cfg.windTime : 0.0f,
+            useCanopy ? 1.0f : 0.0f,
+            std::clamp(cfg.dirStrength, 0.0f, 1.0f)
+        };
+        float ptPos[kMaxPointShadowLights][4];
+        float ptCol[kMaxPointShadowLights][4];
+        const uint32_t ptCnt = (cfg.pointLightCount < kMaxPointShadowLights)
+            ? cfg.pointLightCount : kMaxPointShadowLights;
+        for (uint32_t k = 0u; k < kMaxPointShadowLights; ++k) {
+            if (k < ptCnt && IsPointLightValid(cfg.pointLights[k])) {
+                const auto& pl = cfg.pointLights[k];
+                const float rl    = std::clamp(pl.radius, 0.5f, 48.0f);
+                const float hl    = std::isfinite(pl.height) ? std::clamp(pl.height, 0.35f, 10.0f) : 1.35f;
+                const float sl    = std::isfinite(pl.sourceSize) ? std::clamp(pl.sourceSize, 0.05f, 2.0f) : 0.45f;
+                const float inten = std::clamp(pl.strength, 0.0f, 2.0f);
+                // Calibrated inverse-square luminous power so low campfires, torches, and 4.5m dwarf stars
+                // naturally match physical ground irradiance relative to E_sun & E_amb!
+                const float power = inten * (hl * hl + 0.12f * rl * rl) * 1.8f;
+                const float tr    = std::isfinite(pl.tintR) ? std::clamp(pl.tintR, 0.0f, 2.0f) : 1.00f;
+                const float tg    = std::isfinite(pl.tintG) ? std::clamp(pl.tintG, 0.0f, 2.0f) : 0.72f;
+                const float tb    = std::isfinite(pl.tintB) ? std::clamp(pl.tintB, 0.0f, 2.0f) : 0.42f;
+                ptPos[k][0] = pl.wx;
+                ptPos[k][1] = pl.wz;
+                ptPos[k][2] = rl;
+                ptPos[k][3] = hl;
+                ptCol[k][0] = tr * power;
+                ptCol[k][1] = tg * power;
+                ptCol[k][2] = tb * power;
+                ptCol[k][3] = sl;
+            } else {
+                ptPos[k][0] = 0.0f; ptPos[k][1] = 0.0f; ptPos[k][2] = 0.0f; ptPos[k][3] = 1.35f;
+                ptCol[k][0] = 0.0f; ptCol[k][1] = 0.0f; ptCol[k][2] = 0.0f; ptCol[k][3] = 0.20f;
+            }
+        }
+
         if (locCompPV_ >= 0)         ops_.glUniformMatrix4fv(locCompPV_, 1, 0, curPV_);
         if (locCompPrevBounds_ >= 0) ops_.glUniform4fv(locCompPrevBounds_, 1, prevBounds);
         if (locCompShadowCfg_ >= 0)  ops_.glUniform4fv(locCompShadowCfg_, 1, shadCfg);
         if (locCompFilterCfg_ >= 0)  ops_.glUniform4fv(locCompFilterCfg_, 1, filterCfg);
+        if (locCompSunRad_ >= 0)     ops_.glUniform4fv(locCompSunRad_, 1, sunRad);
+        if (locCompAmbRad_ >= 0)     ops_.glUniform4fv(locCompAmbRad_, 1, ambRad);
+        if (locCompCanopyCfg_ >= 0)  ops_.glUniform4fv(locCompCanopyCfg_, 1, canopyCfg);
+        for (uint32_t k = 0u; k < kMaxPointShadowLights; ++k) {
+            if (locCompPtPos_[k] >= 0) ops_.glUniform4fv(locCompPtPos_[k], 1, ptPos[k]);
+            if (locCompPtCol_[k] >= 0) ops_.glUniform4fv(locCompPtCol_[k], 1, ptCol[k]);
+        }
 
         ops_.glBindBuffer(kGlArrayBuffer, quadVbo_);
         ops_.glEnableVertexAttribArray(0u);
@@ -2358,11 +2911,14 @@ private:
         }
         ops_.glActiveTexture(kGlTexture0 + saved.activeUnit);
         ops_.glUseProgram(restoreProg);
+        if (useCanopy && kCanopyCompositeTexUnit < hs_gl_cache::kMaxTexUnits) {
+            glCache.boundTex2D[kCanopyCompositeTexUnit] = hs_gl_cache::kInvalidId;
+        }
         if (kCompositeTexUnit < hs_gl_cache::kMaxTexUnits) {
             glCache.boundTex2D[kCompositeTexUnit] = hs_gl_cache::kInvalidId;
         }
-        if (kBlueNoiseTexUnit < hs_gl_cache::kMaxTexUnits) {
-            glCache.boundTex2D[kBlueNoiseTexUnit] = hs_gl_cache::kInvalidId;
+        if (kShadowHeightTexUnit < hs_gl_cache::kMaxTexUnits) {
+            glCache.boundTex2D[kShadowHeightTexUnit] = hs_gl_cache::kInvalidId;
         }
         if (saved.glCacheTrusted) {
             glCache.curProgram = restoreProg;
@@ -2471,6 +3027,7 @@ private:
             bool                      touchedRbo       = false;
             bool                      touchedArrayBuf  = false;
             bool                      touchedActiveTex = false;
+            bool                      touchedUnit13    = false;
             bool                      touchedUnit14    = false;
             bool                      touchedUnit15    = false;
             bool                      restored         = false;
@@ -2478,6 +3035,13 @@ private:
             void Restore() noexcept {
                 if (restored) return;
                 restored = true;
+                if (touchedUnit13) {
+                    ops.glActiveTexture(kGlTexture0 + kCanopyCompositeTexUnit);
+                    ops.glBindTexture(kGlTexture2D, 0u);
+                    if (saved.glCacheTrusted && kCanopyCompositeTexUnit < hs_gl_cache::kMaxTexUnits) {
+                        glCache.boundTex2D[kCanopyCompositeTexUnit] = hs_gl_cache::kInvalidId;
+                    }
+                }
                 if (touchedUnit14) {
                     ops.glActiveTexture(kGlTexture0 + kCompositeTexUnit);
                     ops.glBindTexture(kGlTexture2D, 0u);
@@ -2485,8 +3049,12 @@ private:
                         glCache.boundTex2D[kCompositeTexUnit] = hs_gl_cache::kInvalidId;
                     }
                 }
-                if (touchedUnit15 && saved.glCacheTrusted && kBlueNoiseTexUnit < hs_gl_cache::kMaxTexUnits) {
-                    glCache.boundTex2D[kBlueNoiseTexUnit] = hs_gl_cache::kInvalidId;
+                if (touchedUnit15) {
+                    ops.glActiveTexture(kGlTexture0 + kShadowHeightTexUnit);
+                    ops.glBindTexture(kGlTexture2D, 0u);
+                    if (saved.glCacheTrusted && kShadowHeightTexUnit < hs_gl_cache::kMaxTexUnits) {
+                        glCache.boundTex2D[kShadowHeightTexUnit] = hs_gl_cache::kInvalidId;
+                    }
                 }
                 if (touchedFbo) {
                     ops.glBindFramebuffer(kGlFramebuffer, saved.dstFbo);
@@ -2522,7 +3090,7 @@ private:
         int32_t maxUnits = 0;
         if (ops_.glGetIntegerv) {
             ops_.glGetIntegerv(kGlMaxTextureImageUnits, &maxUnits);
-            if (maxUnits > 0 && maxUnits <= static_cast<int32_t>(kCompositeTexUnit)) {
+            if (maxUnits > 0 && maxUnits <= static_cast<int32_t>(kShadowHeightTexUnit)) {
                 failed_ = true;
                 return false;
             }
@@ -2550,8 +3118,10 @@ private:
             locBatchShadDyn_    = ops_.glGetUniformLocation(progBatch_, "u_shadDyn");
             locBatchCamRight_   = ops_.glGetUniformLocation(progBatch_, "u_camRight");
             locBatchPointLight_ = ops_.glGetUniformLocation(progBatch_, "u_pointLight");
+            locBatchHeightPass_ = ops_.glGetUniformLocation(progBatch_, "u_heightPass");
             guard.touchedProg = true;
             ops_.glUseProgram(progBatch_);
+            if (locBatchHeightPass_ >= 0) ops_.glUniform1f(locBatchHeightPass_, 0.0f);
             const uint32_t slotCnt = use16BatchSlots ? kMaxBatchTexSlots : kLegacyBatchTexSlots;
             for (uint32_t s = 0; s < slotCnt; ++s) {
                 char uName[24];
@@ -2570,6 +3140,10 @@ private:
                 locBatchGpuShadDyn_    = ops_.glGetUniformLocation(progBatchGpu_, "u_shadDyn");
                 locBatchGpuCamRight_   = ops_.glGetUniformLocation(progBatchGpu_, "u_camRight");
                 locBatchGpuPointLight_ = ops_.glGetUniformLocation(progBatchGpu_, "u_pointLight");
+                locBatchGpuHeightPass_ = ops_.glGetUniformLocation(progBatchGpu_, "u_heightPass");
+                guard.touchedProg = true;
+                ops_.glUseProgram(progBatchGpu_);
+                if (locBatchGpuHeightPass_ >= 0) ops_.glUniform1f(locBatchGpuHeightPass_, 0.0f);
             }
         }
         if (progComposite_ == 0u) {
@@ -2584,43 +3158,54 @@ private:
             locCompPrevBounds_ = ops_.glGetUniformLocation(progComposite_, "u_prevBounds");
             locCompShadowCfg_  = ops_.glGetUniformLocation(progComposite_, "u_shadowCfg");
             locCompFilterCfg_  = ops_.glGetUniformLocation(progComposite_, "u_filterCfg");
-            const int32_t locMap = ops_.glGetUniformLocation(progComposite_, "u_shadowMap");
-            const int32_t locBn  = ops_.glGetUniformLocation(progComposite_, "u_blueNoise");
+            locCompSunRad_     = ops_.glGetUniformLocation(progComposite_, "u_sunRad");
+            locCompAmbRad_     = ops_.glGetUniformLocation(progComposite_, "u_ambRad");
+            locCompCanopyCfg_  = ops_.glGetUniformLocation(progComposite_, "u_canopyCfg");
+            locCompPtPos_[0]   = ops_.glGetUniformLocation(progComposite_, "u_ptPos0");
+            locCompPtPos_[1]   = ops_.glGetUniformLocation(progComposite_, "u_ptPos1");
+            locCompPtPos_[2]   = ops_.glGetUniformLocation(progComposite_, "u_ptPos2");
+            locCompPtCol_[0]   = ops_.glGetUniformLocation(progComposite_, "u_ptCol0");
+            locCompPtCol_[1]   = ops_.glGetUniformLocation(progComposite_, "u_ptCol1");
+            locCompPtCol_[2]   = ops_.glGetUniformLocation(progComposite_, "u_ptCol2");
+            const int32_t locMap    = ops_.glGetUniformLocation(progComposite_, "u_shadowMap");
+            const int32_t locHeight = ops_.glGetUniformLocation(progComposite_, "u_shadowHeight");
+            const int32_t locCanopy = ops_.glGetUniformLocation(progComposite_, "u_canopyMap");
             guard.touchedProg = true;
             ops_.glUseProgram(progComposite_);
-            if (locMap >= 0) {
-                ops_.glUniform1i(locMap, static_cast<int32_t>(kCompositeTexUnit));
-            }
-            if (locBn >= 0) {
-                ops_.glUniform1i(locBn, static_cast<int32_t>(kBlueNoiseTexUnit));
+            if (locMap >= 0)    ops_.glUniform1i(locMap, static_cast<int32_t>(kCompositeTexUnit));
+            if (locHeight >= 0) ops_.glUniform1i(locHeight, static_cast<int32_t>(kShadowHeightTexUnit));
+            if (locCanopy >= 0) ops_.glUniform1i(locCanopy, static_cast<int32_t>(kCanopyCompositeTexUnit));
+        }
+        if (progCanopyExtract_ == 0u) {
+            progCanopyExtract_ = BuildProgram(kCanopyQuadVs, kCanopyExtractFs, "CanopyExtract", false);
+            if (progCanopyExtract_ != 0u) {
+                locCanExtBounds_ = ops_.glGetUniformLocation(progCanopyExtract_, "u_prevBounds");
+                locCanExtCount_  = ops_.glGetUniformLocation(progCanopyExtract_, "u_canopyCount");
+                locCanExtDiscs_  = ops_.glGetUniformLocation(progCanopyExtract_, "u_canopyDiscs");
+                const int32_t locH = ops_.glGetUniformLocation(progCanopyExtract_, "u_shadowHeight");
+                guard.touchedProg = true;
+                ops_.glUseProgram(progCanopyExtract_);
+                if (locH >= 0) ops_.glUniform1i(locH, static_cast<int32_t>(kShadowHeightTexUnit));
             }
         }
-
-        // Upload precomputed 64x64 Void-and-Cluster Blue Noise texture once per context (16KB RGBA8)
-        if (texBlueNoise_ == 0u) {
-            const int32_t bnUnits = (maxUnits > 0) ? maxUnits : 16;
-            if (bnUnits >= static_cast<int32_t>(kBlueNoiseTexUnit + 1u)) {
-                ops_.glGenTextures(1, &texBlueNoise_);
-                if (texBlueNoise_ != 0u) {
-                    uint8_t rgba[kBlueNoiseSize * kBlueNoiseSize * 4u];
-                    for (uint32_t i = 0; i < kBlueNoiseSize * kBlueNoiseSize; ++i) {
-                        rgba[i * 4u + 0u] = kBlueNoise64R[i];
-                        rgba[i * 4u + 1u] = kBlueNoise64G[i];
-                        rgba[i * 4u + 2u] = 0u;
-                        rgba[i * 4u + 3u] = 255u;
-                    }
-                    guard.touchedActiveTex = true;
-                    guard.touchedUnit15 = true;
-                    ops_.glActiveTexture(kGlTexture0 + kBlueNoiseTexUnit);
-                    ops_.glBindTexture(kGlTexture2D, texBlueNoise_);
-                    ops_.glTexParameteri(kGlTexture2D, kGlTextureMinFilter, static_cast<int32_t>(kGlNearest));
-                    ops_.glTexParameteri(kGlTexture2D, kGlTextureMagFilter, static_cast<int32_t>(kGlNearest));
-                    ops_.glTexParameteri(kGlTexture2D, kGlTextureWrapS, static_cast<int32_t>(kGlRepeat));
-                    ops_.glTexParameteri(kGlTexture2D, kGlTextureWrapT, static_cast<int32_t>(kGlRepeat));
-                    ops_.glTexImage2D(kGlTexture2D, 0, static_cast<int32_t>(kGlRgba),
-                                      static_cast<int32_t>(kBlueNoiseSize), static_cast<int32_t>(kBlueNoiseSize),
-                                      0, kGlRgba, kGlUnsignedByte, rgba);
-                }
+        if (progKawaseDown_ == 0u) {
+            progKawaseDown_ = BuildProgram(kCanopyQuadVs, kCanopyKawaseDownFs, "CanopyKawaseDown", false);
+            if (progKawaseDown_ != 0u) {
+                locKawDownHp_ = ops_.glGetUniformLocation(progKawaseDown_, "u_halfPixel");
+                const int32_t locS = ops_.glGetUniformLocation(progKawaseDown_, "u_srcTex");
+                guard.touchedProg = true;
+                ops_.glUseProgram(progKawaseDown_);
+                if (locS >= 0) ops_.glUniform1i(locS, static_cast<int32_t>(kCanopyCompositeTexUnit));
+            }
+        }
+        if (progKawaseUp_ == 0u) {
+            progKawaseUp_ = BuildProgram(kCanopyQuadVs, kCanopyKawaseUpFs, "CanopyKawaseUp", false);
+            if (progKawaseUp_ != 0u) {
+                locKawUpHp_ = ops_.glGetUniformLocation(progKawaseUp_, "u_halfPixel");
+                const int32_t locS = ops_.glGetUniformLocation(progKawaseUp_, "u_srcTex");
+                guard.touchedProg = true;
+                ops_.glUseProgram(progKawaseUp_);
+                if (locS >= 0) ops_.glUniform1i(locS, static_cast<int32_t>(kCanopyCompositeTexUnit));
             }
         }
 
@@ -2643,12 +3228,12 @@ private:
             ops_.glBufferData(kGlArrayBuffer, sizeof(kQuadVerts), kQuadVerts, kGlStaticDraw);
         }
 
-        // 2. Build 2-slot ping-pong RGBA8 ShadowMask FBOs (+ DEPTH16 RBO on ANGLE D3D9)
-        //    Gracefully degrades 4096 -> 2048 -> 1024 if a low-VRAM / legacy driver cannot allocate high-res FBOs!
+        // 2. Build 2-slot ping-pong ShadowVis (locked <=2048x2048 RGBA8) + ShadowHeight (<=1024x1024 RG8/RGBA8) FBOs
         guard.touchedActiveTex = true;
         guard.touchedUnit14 = true;
+        guard.touchedUnit15 = true;
         ops_.glActiveTexture(kGlTexture0 + kCompositeTexUnit);
-        uint32_t tryRes = wantRes;
+        uint32_t tryRes = std::min(wantRes, kShadowMaxHdRes);
         if (ops_.glGetIntegerv) {
             int32_t maxTexSz = 0;
             ops_.glGetIntegerv(0x0D33u /*GL_MAX_TEXTURE_SIZE*/, &maxTexSz);
@@ -2657,19 +3242,29 @@ private:
                 if (hdResCap_ > tryRes) hdResCap_ = tryRes;
             }
         }
+        const int32_t  rgIntFmt = isNativeGl_ ? static_cast<int32_t>(kGlRg8) : static_cast<int32_t>(kGlRgba);
+        const uint32_t rgFmt    = isNativeGl_ ? kGlRg : kGlRgba;
+        uint32_t tryHeightRes = 0u;
         bool allOk = false;
         for (int attempt = 0; attempt < 3; ++attempt) {
+            tryHeightRes = std::min(std::max(tryRes / 2u, 256u), kShadowHeightMaxRes);
             ops_.glGenFramebuffers(2, fbo_);
             ops_.glGenTextures(2, tex_);
+            ops_.glGenFramebuffers(2, fboHeight_);
+            ops_.glGenTextures(2, texHeight_);
             if (!isNativeGl_) {
                 ops_.glGenRenderbuffers(2, depthRbo_);
+                ops_.glGenRenderbuffers(2, depthHeightRbo_);
             }
             allOk = true;
             for (int i = 0; i < 2; ++i) {
-                if (fbo_[i] == 0u || tex_[i] == 0u || (!isNativeGl_ && depthRbo_[i] == 0u)) {
+                if (fbo_[i] == 0u || tex_[i] == 0u || fboHeight_[i] == 0u || texHeight_[i] == 0u ||
+                    (!isNativeGl_ && (depthRbo_[i] == 0u || depthHeightRbo_[i] == 0u))) {
                     allOk = false;
                     break;
                 }
+                // RT0: ShadowVis (2048x2048 RGBA8)
+                ops_.glActiveTexture(kGlTexture0 + kCompositeTexUnit);
                 ops_.glBindTexture(kGlTexture2D, tex_[i]);
                 ops_.glTexParameteri(kGlTexture2D, kGlTextureMinFilter, static_cast<int32_t>(kGlLinear));
                 ops_.glTexParameteri(kGlTexture2D, kGlTextureMagFilter, static_cast<int32_t>(kGlLinear));
@@ -2689,12 +3284,44 @@ private:
                                                static_cast<int32_t>(tryRes), static_cast<int32_t>(tryRes));
                     ops_.glFramebufferRenderbuffer(kGlFramebuffer, kGlDepthAttachment, kGlRenderbuffer, depthRbo_[i]);
                 }
-                const uint32_t status = ops_.glCheckFramebufferStatus(kGlFramebuffer);
+                uint32_t status = ops_.glCheckFramebufferStatus(kGlFramebuffer);
                 if (status != kGlFramebufferComplete) {
                     if (ops_.logFn) {
                         char msg[192]{};
-                        std::snprintf(msg, sizeof(msg), "[SHADOW][ERR] FBO[%d] incomplete: status=0x%X (res=%u nativeGl=%d)",
+                        std::snprintf(msg, sizeof(msg), "[SHADOW][ERR] ShadowVis FBO[%d] incomplete: status=0x%X (res=%u nativeGl=%d)",
                                       i, status, tryRes, isNativeGl_ ? 1 : 0);
+                        ops_.logFn(msg);
+                    }
+                    allOk = false;
+                    break;
+                }
+
+                // RT1: ShadowHeight (1024x1024 RG8 on Native GL, RGBA8+DEPTH16 on ANGLE)
+                ops_.glActiveTexture(kGlTexture0 + kShadowHeightTexUnit);
+                ops_.glBindTexture(kGlTexture2D, texHeight_[i]);
+                ops_.glTexParameteri(kGlTexture2D, kGlTextureMinFilter, static_cast<int32_t>(kGlLinear));
+                ops_.glTexParameteri(kGlTexture2D, kGlTextureMagFilter, static_cast<int32_t>(kGlLinear));
+                ops_.glTexParameteri(kGlTexture2D, kGlTextureWrapS, static_cast<int32_t>(kGlClampToEdge));
+                ops_.glTexParameteri(kGlTexture2D, kGlTextureWrapT, static_cast<int32_t>(kGlClampToEdge));
+                ops_.glTexImage2D(kGlTexture2D, 0, rgIntFmt,
+                                  static_cast<int32_t>(tryHeightRes), static_cast<int32_t>(tryHeightRes),
+                                  0, rgFmt, kGlUnsignedByte, nullptr);
+
+                ops_.glBindFramebuffer(kGlFramebuffer, fboHeight_[i]);
+                ops_.glFramebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, kGlTexture2D, texHeight_[i], 0);
+                if (!isNativeGl_) {
+                    guard.touchedRbo = true;
+                    ops_.glBindRenderbuffer(kGlRenderbuffer, depthHeightRbo_[i]);
+                    ops_.glRenderbufferStorage(kGlRenderbuffer, kGlDepthComponent16,
+                                               static_cast<int32_t>(tryHeightRes), static_cast<int32_t>(tryHeightRes));
+                    ops_.glFramebufferRenderbuffer(kGlFramebuffer, kGlDepthAttachment, kGlRenderbuffer, depthHeightRbo_[i]);
+                }
+                status = ops_.glCheckFramebufferStatus(kGlFramebuffer);
+                if (status != kGlFramebufferComplete) {
+                    if (ops_.logFn) {
+                        char msg[192]{};
+                        std::snprintf(msg, sizeof(msg), "[SHADOW][ERR] ShadowHeight FBO[%d] incomplete: status=0x%X (res=%u nativeGl=%d)",
+                                      i, status, tryHeightRes, isNativeGl_ ? 1 : 0);
                         ops_.logFn(msg);
                     }
                     allOk = false;
@@ -2703,14 +3330,46 @@ private:
             }
             if (allOk) break;
             DestroyFbosOnly();
-            if (tryRes > 2048u) {
-                tryRes = 2048u;
-                hdResCap_ = 2048u;
-            } else if (tryRes > 1024u) {
+            if (tryRes > 1024u) {
                 tryRes = 1024u;
                 hdResCap_ = 1024u;
+            } else if (tryRes > 512u) {
+                tryRes = 512u;
+                hdResCap_ = 512u;
             } else {
                 break;
+            }
+        }
+
+        // 3. Build 512->256->128->256 Dual-Kawase Canopy Soft Occlusion FBO chain (fail-closed if unavailable)
+        if (allOk && !canopyReady_ && progCanopyExtract_ != 0u && progKawaseDown_ != 0u && progKawaseUp_ != 0u) {
+            guard.touchedUnit13 = true;
+            ops_.glActiveTexture(kGlTexture0 + kCanopyCompositeTexUnit);
+            auto makeCanopyFbo = [&](uint32_t& outFbo, uint32_t& outTex, uint32_t sz) -> bool {
+                ops_.glGenFramebuffers(1, &outFbo);
+                ops_.glGenTextures(1, &outTex);
+                if (outFbo == 0u || outTex == 0u) return false;
+                ops_.glBindTexture(kGlTexture2D, outTex);
+                ops_.glTexParameteri(kGlTexture2D, kGlTextureMinFilter, static_cast<int32_t>(kGlLinear));
+                ops_.glTexParameteri(kGlTexture2D, kGlTextureMagFilter, static_cast<int32_t>(kGlLinear));
+                ops_.glTexParameteri(kGlTexture2D, kGlTextureWrapS, static_cast<int32_t>(kGlClampToEdge));
+                ops_.glTexParameteri(kGlTexture2D, kGlTextureWrapT, static_cast<int32_t>(kGlClampToEdge));
+                ops_.glTexImage2D(kGlTexture2D, 0, rgIntFmt,
+                                  static_cast<int32_t>(sz), static_cast<int32_t>(sz),
+                                  0, rgFmt, kGlUnsignedByte, nullptr);
+                guard.touchedFbo = true;
+                ops_.glBindFramebuffer(kGlFramebuffer, outFbo);
+                ops_.glFramebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, kGlTexture2D, outTex, 0);
+                return ops_.glCheckFramebufferStatus(kGlFramebuffer) == kGlFramebufferComplete;
+            };
+            const bool cOk = makeCanopyFbo(fboCanopy512_, texCanopy512_, kCanopyRes512) &&
+                             makeCanopyFbo(fboCanopy256A_, texCanopy256A_, kCanopyRes256) &&
+                             makeCanopyFbo(fboCanopy128_, texCanopy128_, kCanopyRes128) &&
+                             makeCanopyFbo(fboCanopy256B_, texCanopy256B_, kCanopyRes256);
+            if (cOk) {
+                canopyReady_ = true;
+            } else {
+                DestroyCanopyFbosOnly();
             }
         }
 
@@ -2724,16 +3383,34 @@ private:
         }
 
         res_ = tryRes;
+        heightRes_ = tryHeightRes;
         ready_ = true;
         if (ops_.logFn) {
-            char msg[224]{};
+            char msg[280]{};
             std::snprintf(msg, sizeof(msg),
-                          "[VISUAL][SHADOW_V2] World-Space ShadowMask FBO ready (%ux%u RGBA8, mode=%s, halfExtent=%.0f, blueNoise64=%d, entityRecv3D=1)",
-                          res_, res_, isNativeGl_ ? "GL_MAX" : "DEPTH16", static_cast<double>(kShadowHalfExtent),
-                          texBlueNoise_ != 0u ? 1 : 0);
+                          "[VISUAL][SHADOW_V2] World-Space 4-Ch ShadowMask ready (vis=%ux%u RGBA8, height=%ux%u %s, canopy=%s, mode=%s, halfExtent=%.0f, entityRecv3D=1)",
+                          res_, res_, heightRes_, heightRes_, isNativeGl_ ? "RG8" : "RGBA8",
+                          canopyReady_ ? "512->256->128->256" : "off",
+                          isNativeGl_ ? "GL_MAX" : "DEPTH16", static_cast<double>(kShadowHalfExtent));
             ops_.logFn(msg);
         }
         return true;
+    }
+
+    void DestroyCanopyFbosOnly() noexcept {
+        auto delFboTex = [&](uint32_t& f, uint32_t& t) {
+            if (f) { ops_.glDeleteFramebuffers(1, &f); f = 0; }
+            if (t) { ops_.glDeleteTextures(1, &t);     t = 0; }
+        };
+        delFboTex(fboCanopy512_, texCanopy512_);
+        delFboTex(fboCanopy256A_, texCanopy256A_);
+        delFboTex(fboCanopy128_, texCanopy128_);
+        delFboTex(fboCanopy256B_, texCanopy256B_);
+        canopyReady_ = false;
+        hasCanopyMap_ = false;
+        canopyBuiltShadowGen_ = 0u;
+        canopyBuiltOccGen_ = 0u;
+        canopyBuiltSlot_ = 0xFFFFFFFFu;
     }
 
     void DestroyFbosOnly() noexcept {
@@ -2749,7 +3426,21 @@ private:
             ops_.glDeleteRenderbuffers(2, depthRbo_);
             depthRbo_[0] = depthRbo_[1] = 0;
         }
+        if (fboHeight_[0] || fboHeight_[1]) {
+            ops_.glDeleteFramebuffers(2, fboHeight_);
+            fboHeight_[0] = fboHeight_[1] = 0;
+        }
+        if (texHeight_[0] || texHeight_[1]) {
+            ops_.glDeleteTextures(2, texHeight_);
+            texHeight_[0] = texHeight_[1] = 0;
+        }
+        if (depthHeightRbo_[0] || depthHeightRbo_[1]) {
+            ops_.glDeleteRenderbuffers(2, depthHeightRbo_);
+            depthHeightRbo_[0] = depthHeightRbo_[1] = 0;
+        }
+        DestroyCanopyFbosOnly();
         res_ = 0;
+        heightRes_ = 0;
         ready_ = false;
         hasPrevMap_ = false;
         hasCachedSnapshot_ = false;
@@ -2758,28 +3449,49 @@ private:
 
     void DestroyResources() noexcept {
         DestroyFbosOnly();
-        if (texBlueNoise_)  { ops_.glDeleteTextures(1, &texBlueNoise_); texBlueNoise_ = 0; }
-        if (progBatch_)     { ops_.glDeleteProgram(progBatch_);         progBatch_ = 0; }
-        if (progBatchGpu_)  { ops_.glDeleteProgram(progBatchGpu_);      progBatchGpu_ = 0; }
-        if (progComposite_) { ops_.glDeleteProgram(progComposite_);     progComposite_ = 0; }
-        if (quadVbo_)       { ops_.glDeleteBuffers(1, &quadVbo_);       quadVbo_ = 0; }
+        if (progBatch_)         { ops_.glDeleteProgram(progBatch_);         progBatch_ = 0; }
+        if (progBatchGpu_)      { ops_.glDeleteProgram(progBatchGpu_);      progBatchGpu_ = 0; }
+        if (progComposite_)     { ops_.glDeleteProgram(progComposite_);     progComposite_ = 0; }
+        if (progCanopyExtract_) { ops_.glDeleteProgram(progCanopyExtract_); progCanopyExtract_ = 0; }
+        if (progKawaseDown_)    { ops_.glDeleteProgram(progKawaseDown_);    progKawaseDown_ = 0; }
+        if (progKawaseUp_)      { ops_.glDeleteProgram(progKawaseUp_);      progKawaseUp_ = 0; }
+        if (quadVbo_)           { ops_.glDeleteBuffers(1, &quadVbo_);       quadVbo_ = 0; }
     }
 
     GlShadowOps ops_{};
-    bool        isNativeGl_ = false;
-    bool        ready_      = false;
-    bool        failed_     = false;
-    uint32_t    res_        = 0;
-    uint32_t    hdResCap_   = 2048u;
+    bool        isNativeGl_  = false;
+    bool        ready_       = false;
+    bool        canopyReady_ = false;
+    bool        failed_      = false;
+    uint32_t    res_         = 0;
+    uint32_t    heightRes_   = 0;
+    uint32_t    hdResCap_    = kShadowMaxHdRes;
 
-    uint32_t    fbo_[2]       = {};
-    uint32_t    tex_[2]       = {};
-    uint32_t    depthRbo_[2]  = {};
-    uint32_t    texBlueNoise_ = 0;
-    uint32_t    readSlot_     = 0;
-    uint32_t    writeSlot_    = 0;
-    bool        hasPrevMap_   = false;
-    uint32_t    frameRecvGen_ = 1;
+    uint32_t    fbo_[2]            = {};
+    uint32_t    tex_[2]            = {};
+    uint32_t    depthRbo_[2]       = {};
+    uint32_t    fboHeight_[2]      = {};
+    uint32_t    texHeight_[2]      = {};
+    uint32_t    depthHeightRbo_[2] = {};
+
+    uint32_t    fboCanopy512_      = 0;
+    uint32_t    texCanopy512_      = 0;
+    uint32_t    fboCanopy256A_     = 0;
+    uint32_t    texCanopy256A_     = 0;
+    uint32_t    fboCanopy128_      = 0;
+    uint32_t    texCanopy128_      = 0;
+    uint32_t    fboCanopy256B_     = 0;
+    uint32_t    texCanopy256B_     = 0;
+
+    uint32_t    readSlot_             = 0;
+    uint32_t    writeSlot_            = 0;
+    bool        hasPrevMap_           = false;
+    bool        hasCanopyMap_         = false;
+    uint32_t    frameRecvGen_         = 1;
+    uint32_t    shadowReadGen_        = 0;
+    uint32_t    canopyBuiltShadowGen_ = 0;
+    uint32_t    canopyBuiltOccGen_    = 0;
+    uint32_t    canopyBuiltSlot_      = 0xFFFFFFFFu;
 
     uint32_t    progBatch_          = 0;
     int32_t     locBatchBounds_     = -1;
@@ -2787,6 +3499,7 @@ private:
     int32_t     locBatchShadDyn_    = -1;
     int32_t     locBatchCamRight_   = -1;
     int32_t     locBatchPointLight_ = -1;
+    int32_t     locBatchHeightPass_ = -1;
 
     uint32_t    progBatchGpu_          = 0;
     int32_t     locBatchGpuBounds_     = -1;
@@ -2794,12 +3507,27 @@ private:
     int32_t     locBatchGpuShadDyn_    = -1;
     int32_t     locBatchGpuCamRight_   = -1;
     int32_t     locBatchGpuPointLight_ = -1;
+    int32_t     locBatchGpuHeightPass_ = -1;
 
-    uint32_t    progComposite_    = 0;
-    int32_t     locCompPV_        = -1;
-    int32_t     locCompPrevBounds_ = -1;
-    int32_t     locCompShadowCfg_ = -1;
-    int32_t     locCompFilterCfg_ = -1;
+    uint32_t    progComposite_                       = 0;
+    int32_t     locCompPV_                           = -1;
+    int32_t     locCompPrevBounds_                   = -1;
+    int32_t     locCompShadowCfg_                    = -1;
+    int32_t     locCompFilterCfg_                    = -1;
+    int32_t     locCompSunRad_                       = -1;
+    int32_t     locCompAmbRad_                       = -1;
+    int32_t     locCompCanopyCfg_                    = -1;
+    int32_t     locCompPtPos_[kMaxPointShadowLights] = { -1, -1, -1 };
+    int32_t     locCompPtCol_[kMaxPointShadowLights] = { -1, -1, -1 };
+
+    uint32_t    progCanopyExtract_ = 0;
+    int32_t     locCanExtBounds_   = -1;
+    int32_t     locCanExtCount_    = -1;
+    int32_t     locCanExtDiscs_    = -1;
+    uint32_t    progKawaseDown_    = 0;
+    int32_t     locKawDownHp_      = -1;
+    uint32_t    progKawaseUp_      = 0;
+    int32_t     locKawUpHp_        = -1;
 
     uint32_t    quadVbo_ = 0;
 
