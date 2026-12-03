@@ -214,29 +214,31 @@ local TUNE_KEYS = {
     "vol_lightrays_everywhere",
     -- v2.9.7-beta2 Reversible Enlightenment/Lunacy Filter (#118!)
     "lunacy_filter",
+    -- Studio M1 Tonemap Mode (0 = Khronos PBR Neutral, 1 = Mild AgX) (#119!)
+    "tonemap_mode",
 }
 local TUNE_BOUNDS = {
     -- Sharpen / Ink / Bilateral / AURA / Texture
-    sharp          = { min = 0.00,  max = 1.60,  default = 1.00 },
-    ink            = { min = 0.00,  max = 1.60,  default = 1.00 },
+    sharp          = { min = 0.00,  max = 1.60,  default = 0.60 },
+    ink            = { min = 0.00,  max = 1.60,  default = 0.55 },
     deconv_gate    = { min = 0.010, max = 0.080, default = 0.025, prec = 3 },
     deconv_penetr  = { min = 0.00,  max = 1.00,  default = 0.80 },
-    anti_ring      = { min = 0.00,  max = 1.00,  default = 0.90 },
+    anti_ring      = { min = 0.00,  max = 1.00,  default = 0.92 },
     dark_prot      = { min = 0.00,  max = 1.00,  default = 0.25 },
     chroma_prot    = { min = 0.00,  max = 1.00,  default = 1.00 },
     noise_reduce   = { min = 0.00,  max = 1.00,  default = 0.65 },
     range_sigma    = { min = 0.05,  max = 1.50,  default = 0.26 },
     spatial_sigma  = { min = 0.40,  max = 3.00,  default = 1.10 },
-    noise_floor    = { min = 0.002, max = 0.050, default = 0.010, prec = 3 },
+    noise_floor    = { min = 0.002, max = 0.050, default = 0.030, prec = 3 },
     ar_thresh      = { min = 0.000, max = 0.030, default = 0.000, prec = 3 },
     ar_l_over      = { min = 0.000, max = 0.080, default = 0.001, prec = 3 },
     ar_d_over      = { min = 0.000, max = 0.080, default = 0.001, prec = 3 },
     dither         = { min = 0.00,  max = 2.00,  default = 1.00 },
-    mip_bias       = { min = -1.20, max = 0.00,  default = -0.45 },
+    mip_bias       = { min = -1.20, max = 0.00,  default = -0.30 },
     -- Glow Pyramid & Atmospheric FX
-    bloom_str      = { min = 0.00,  max = 2.50,  default = 0.70 },
-    bloom_thresh   = { min = 0.00,  max = 0.80,  default = 0.04 },
-    bloom_knee     = { min = 0.00,  max = 1.00,  default = 0.55 },
+    bloom_str      = { min = 0.00,  max = 2.50,  default = 0.35 },
+    bloom_thresh   = { min = 0.00,  max = 0.95,  default = 0.65 },
+    bloom_knee     = { min = 0.00,  max = 1.00,  default = 0.30 },
     bloom_chr      = { min = -0.50, max = 0.60,  default = 0.12 },
     bloom_prot     = { min = 0.00,  max = 0.92,  default = 0.85 },
     bloom_warmth   = { min = -1.00, max = 1.00,  default = 0.25 },
@@ -326,6 +328,7 @@ local TUNE_BOUNDS = {
     filmic         = { min = 0.00,  max = 1.00,  default = 0.00 },
     hl_desat       = { min = 0.00,  max = 1.00,  default = 0.00 },
     sun_fill       = { min = 0.00,  max = 1.00,  default = 0.00 },
+    tonemap_mode   = { min = 0,     max = 1,     default = 0, is_bool = true },
     original_mix   = { min = 0.00,  max = 1.00,  default = 0.00 },
     slope_r        = { min = 0.50,  max = 1.60,  default = 1.00 },
     slope_g        = { min = 0.50,  max = 1.60,  default = 1.00 },
@@ -387,29 +390,32 @@ local PRESET_TUNE = {
         shadow_weather = 0.00, shadow_moon_blue = 0.00, shadow_night = 0, shadow_dusk_point = 1.00, shadow_min_height = 0.00, shadow_flash_lights = 0,
         ocean_pbr = 0.00, ocean_sky_refl = 0.00, ocean_sun_glow = 0.00, ocean_hide_waves = 0, vol_edge_fog = 0.00, vol_ground_fog = 0.00, vol_lightrays_everywhere = 0,
         exposure = 0.00, temp = 0.00, tint = 0.00, contrast = 0.00, lightness = 0.00, gamma = 1.00,
-        sat = 1.00, vibrance = 0.00, filmic = 0.00, hl_desat = 0.00, sun_fill = 0.00, original_mix = 0.00,
+        sat = 1.00, vibrance = 0.00, filmic = 0.00, hl_desat = 0.00, sun_fill = 0.00, tonemap_mode = 0, original_mix = 0.00,
         vignette = 0.00, grain = 0.00,
         vanilla_cc = 1.00, snow_cap = 1.00, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
     }),
-    -- Preset 1: Eye-Care HD (crisp BCAS + 1.0x LM + gentle non-glaring bloom, vanilla brightness)
+    -- Preset 1: Eye-Care HD (clean anti-ringing CAS + 1.0x LM + physical linear bloom + Khronos PBR Neutral)
     [1] = MakePresetTune({
-        sharp = 0.85, ink = 0.85, anti_ring = 0.90, dither = 1.00, mip_bias = -0.45,
-        bloom_str = 0.28, bloom_thresh = 0.55, bloom_knee = 0.35, bloom_chr = 0.06, bloom_prot = 0.90,
-        bloom_warmth = 0.10, bloom_spread = 0.40, bloom_compress = 0.25, glow_tail = 0.15,
+        sharp = 0.55, ink = 0.50, anti_ring = 0.92, dither = 1.00, mip_bias = -0.30, noise_floor = 0.030,
+        bloom_str = 0.28, bloom_thresh = 0.68, bloom_knee = 0.28, bloom_chr = 0.06, bloom_prot = 0.90,
+        bloom_warmth = 0.10, bloom_spread = 0.38, bloom_compress = 0.25, glow_tail = 0.12,
         ao_str = 1.00, env_str = 0.00, dark_str = 0.00,
         surface_light = 0.00, shadow_density = 0.00, shadow_point_lights = 0, glint_str = 0.00,
         water_refl_str = 0.00, wind_sway_enabled = 0,
-        anim_spline = 0.75, anim_crossfade = 55.00, sprite_detail = 0.65, ground_detail = 0.55,
+        anim_spline = 0.75, anim_crossfade = 55.00, sprite_detail = 0.30, ground_detail = 0.25,
         hitfeel_enabled = 1, hitfeel_hitstop = 0.85, hitfeel_recoil = 0.90, hitfeel_flash = 0.85, hitfeel_campunch = 0.75, hitfeel_vfx = 0.85,
         vfx_fire_embers = 0.85, vfx_ambient_motes = 0.70, vfx_footsteps = 0.80,
         vol_lightrays = 0.00, vol_cloud_shade = 0.45, vol_canopy_shade = 0.45,
+        exposure = 0.00, temp = 0.00, tint = 0.00, contrast = 0.00, lightness = 0.00, gamma = 1.00,
+        sat = 1.00, vibrance = 0.00, filmic = 0.40, hl_desat = 0.00, sun_fill = 0.00, tonemap_mode = 0, original_mix = 0.00,
+        vignette = 0.00, grain = 0.00,
         vanilla_cc = 1.00, snow_cap = 1.00, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
     }),
-    -- Preset 2: Cinematic Storybook Studio (BCAS + Warm ACES + 3D Relief Lighting + Velvety Ground Shadows + Ocean Caustics!)
+    -- Preset 2: Cinematic Storybook Studio (Restrained CAS + Mild AgX + 3D Relief Lighting + Velvety Ground Shadows + PBR Ocean)
     [2] = MakePresetTune({
-        sharp = 1.00, ink = 1.00, anti_ring = 0.90, dither = 1.00, mip_bias = -0.45,
-        bloom_str = 0.82, bloom_thresh = 0.04, bloom_knee = 0.50, bloom_chr = 0.14, bloom_prot = 0.85,
-        bloom_warmth = 0.45, bloom_spread = 0.62, bloom_compress = 0.10, glow_tail = 0.45, god_rays = 0.35,
+        sharp = 0.65, ink = 0.55, anti_ring = 0.92, dither = 1.00, mip_bias = -0.30, noise_floor = 0.030,
+        bloom_str = 0.42, bloom_thresh = 0.65, bloom_knee = 0.30, bloom_chr = 0.10, bloom_prot = 0.88,
+        bloom_warmth = 0.32, bloom_spread = 0.48, bloom_compress = 0.20, glow_tail = 0.22, god_rays = 0.20,
         ao_str = 1.10, env_str = 1.00, dark_str = 0.00,
         surface_light = 0.75, shade_warm = 0.62, shade_contrast = 0.52, shade_cool = 0.72, shade_dark = 0.45,
         shadow_density = 0.45, shadow_length = 1.05, shadow_soft = 1.30, shadow_fade = 0.60, shadow_sway = 0.50, shadow_smooth = 0.65,
@@ -418,16 +424,16 @@ local PRESET_TUNE = {
         shadow_weather = 0.75, shadow_moon_blue = 0.45, shadow_dusk_point = 1.00, shadow_min_height = 0.00, shadow_flash_lights = 1,
         water_refl_str = 0.48, water_refl_ripple = 0.55,
         wind_sway_enabled = 1, wind_sway_strength = 0.55, wind_wake_strength = 0.70,
-        anim_spline = 0.80, anim_crossfade = 55.00, sprite_detail = 0.85, ground_detail = 0.75,
+        anim_spline = 0.80, anim_crossfade = 55.00, sprite_detail = 0.40, ground_detail = 0.35,
         hitfeel_enabled = 1, hitfeel_hitstop = 1.00, hitfeel_recoil = 1.00, hitfeel_flash = 1.00, hitfeel_campunch = 0.95, hitfeel_vfx = 1.05,
-        vfx_fire_embers = 1.05, vfx_ambient_motes = 1.00, vfx_footsteps = 1.00,
+        vfx_fire_embers = 1.05, vfx_ambient_motes = 0.80, vfx_footsteps = 1.00,
         vol_lightrays = 1.00, vol_cloud_shade = 1.00, vol_canopy_shade = 0.90,
         ocean_pbr = 0.80, ocean_sky_refl = 0.70, ocean_sun_glow = 0.75, ocean_hide_waves = 0, vol_edge_fog = 0.85, vol_ground_fog = 0.70,
         glint_str = 0.45, glint_density = 0.92, glint_grain = 0.85, glint_soft = 0.88,
-        exposure = 0.05, temp = 0.22, tint = -0.02, contrast = 0.03, lightness = 0.00, gamma = 1.00,
-        sat = 1.04, vibrance = 0.22, filmic = 0.28, hl_desat = 0.35, sun_fill = 0.25, original_mix = 0.00,
-        vignette = 0.06, grain = 0.00,
-        vanilla_cc = 0.80, snow_cap = 1.00, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
+        exposure = 0.00, temp = 0.14, tint = -0.01, contrast = 0.04, lightness = 0.00, gamma = 1.00,
+        sat = 1.02, vibrance = 0.14, filmic = 0.60, hl_desat = 0.25, sun_fill = 0.00, tonemap_mode = 1, original_mix = 0.00,
+        vignette = 0.08, grain = 0.00,
+        vanilla_cc = 0.88, snow_cap = 0.95, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
     }),
 }
 
@@ -611,7 +617,7 @@ end
 -- Note: dark_clarity & clean_filter stay false in ALL presets unless explicitly opted in by the player!
 local VISUAL_PRESET_FLAGS = {
     [0] = { af16 = false, full_lm = false, cas = false, ao = false, env = false, soft_bloom = false, tone = false, mip_sharp = false, dark_clarity = false, clean_filter = false },
-    [1] = { af16 = true,  full_lm = true,  cas = true,  ao = true,  env = false, soft_bloom = true,  tone = false, mip_sharp = true,  dark_clarity = false, clean_filter = false },
+    [1] = { af16 = true,  full_lm = true,  cas = true,  ao = true,  env = false, soft_bloom = true,  tone = true,  mip_sharp = true,  dark_clarity = false, clean_filter = false },
     [2] = { af16 = true,  full_lm = true,  cas = true,  ao = true,  env = true,  soft_bloom = true,  tone = true,  mip_sharp = true,  dark_clarity = false, clean_filter = false },
 }
 
@@ -1636,22 +1642,9 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
             if is_van or IsExternalBcasActive() then
                 pcall(fnDet, 0.0, 0.0, 0.0, 0.0)
             else
-                local gd = ClampTuneValue("ground_detail", tn.ground_detail)
-                local sd = ClampTuneValue("sprite_detail", tn.sprite_detail)
-                local eff_cg = HS_CFG.clarity_grade or 0
-                if eff_cg >= 3 then
-                    sd = math.max(sd, 1.30)
-                    gd = math.max(gd, 1.20)
-                elseif eff_cg == 2 then
-                    sd = math.max(sd, 1.05)
-                    gd = math.max(gd, 0.95)
-                elseif eff_cg == 1 then
-                    sd = math.max(sd, 0.80)
-                    gd = math.max(gd, 0.70)
-                end
-                if sd > 1.50 then sd = 1.50 end
-                if gd > 1.50 then gd = 1.50 end
-                pcall(fnDet, gd, sd * 0.85, sd, 0.0)
+                local gd = math.min(0.85, ClampTuneValue("ground_detail", tn.ground_detail))
+                local sd = math.min(0.85, ClampTuneValue("sprite_detail", tn.sprite_detail))
+                pcall(fnDet, gd, sd * 0.65, sd * 0.75, 0.0)
             end
         end
         local hf_on = (not is_van) and (ClampTuneValue("hitfeel_enabled", tn.hitfeel_enabled) > 0.5)
@@ -1996,6 +1989,19 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
     end
 end
 
+local last_gpu_clarity_on = nil
+
+local function IsGpuClarityActive()
+    local fnClarSt = rawget(GLOBAL, "HyperSmooth_GetClarityStats")
+    if type(fnClarSt) == "function" then
+        local okC, cg, csup, cact = pcall(fnClarSt)
+        if okC and (cact == true or (csup == true and type(cg) == "number" and cg >= 2)) then
+            return true
+        end
+    end
+    return false
+end
+
 local function ApplyVisualPostProcess()
     local pp = rawget(GLOBAL, "PostProcessor")
     local ppe = rawget(GLOBAL, "PostProcessorEffects")
@@ -2039,25 +2045,13 @@ local function ApplyVisualPostProcess()
     local god_rays       = ClampTuneValue("god_rays", tn.god_rays)
     local bloom_compress = ClampTuneValue("bloom_compress", tn.bloom_compress)
 
-    -- 2. 100% parameter-driven BCAS Pro Sharpening + Ink Deconv + Bilateral + AURA
+    -- 2. Single anti-ringing FidelityFX-style CAS Clarity (never stacks with GpuClarity!)
     local sharp_t = ClampTuneValue("sharp", tn.sharp)
-    local ink_t   = ClampTuneValue("ink", tn.ink)
-    if fl.cas and current_visual_preset ~= 3 then
-        local eff_cg = HS_CFG.clarity_grade or 0
-        if eff_cg == 1 then
-            sharp_t = math.max(sharp_t, 1.00)
-            ink_t   = math.max(ink_t,   1.00)
-        elseif eff_cg == 2 then
-            sharp_t = math.max(sharp_t, 0.95)
-            ink_t   = math.max(ink_t,   0.95)
-        elseif eff_cg >= 3 then
-            sharp_t = math.max(sharp_t, 0.90)
-            ink_t   = math.max(ink_t,   0.90)
-        end
-    end
-    local bcas_val      = fl.cas and (sharp_t * 5.20) or 0.0
-    local deconv_val    = fl.cas and (ink_t   * 1.25) or 0.0
-    local dither_val    = fl.cas and ClampTuneValue("dither", tn.dither) or 0.0
+    local gpu_clarity_on = (not is_van) and IsGpuClarityActive()
+    last_gpu_clarity_on = gpu_clarity_on
+    local bcas_val      = (fl.cas and not gpu_clarity_on) and math.min(1.80, sharp_t) or 0.0
+    local deconv_val    = 0.0
+    local dither_val    = (fl.cas and not gpu_clarity_on) and ClampTuneValue("dither", tn.dither) or 0.0
     local anti_ring     = ClampTuneValue("anti_ring", tn.anti_ring)
     local dark_prot     = ClampTuneValue("dark_prot", tn.dark_prot)
     local chroma_prot   = ClampTuneValue("chroma_prot", tn.chroma_prot)
@@ -2065,7 +2059,7 @@ local function ApplyVisualPostProcess()
     local deconv_gate   = ClampTuneValue("deconv_gate", tn.deconv_gate)
     local deconv_penetr = ClampTuneValue("deconv_penetr", tn.deconv_penetr)
     local range_sigma   = ClampTuneValue("range_sigma", tn.range_sigma)
-    local noise_floor   = ClampTuneValue("noise_floor", tn.noise_floor)
+    local noise_floor   = math.max(0.030, ClampTuneValue("noise_floor", tn.noise_floor))
     local ar_thresh     = ClampTuneValue("ar_thresh", tn.ar_thresh)
     local ar_l_over     = ClampTuneValue("ar_l_over", tn.ar_l_over)
     local ar_d_over     = ClampTuneValue("ar_d_over", tn.ar_d_over)
@@ -2082,7 +2076,7 @@ local function ApplyVisualPostProcess()
     local hl_desat   = fl.tone and ClampTuneValue("hl_desat", tn.hl_desat) or 0.0
     local light_o    = fl.tone and ClampTuneValue("lightness", tn.lightness) or 0.0
     local gam_val    = fl.tone and ClampTuneValue("gamma", tn.gamma) or 1.0
-    local sun_fill   = fl.tone and ClampTuneValue("sun_fill", tn.sun_fill) or 0.0
+    local tm_mode    = fl.tone and ClampTuneValue("tonemap_mode", tn.tonemap_mode) or 0.0
     local orig_mix   = fl.tone and ClampTuneValue("original_mix", tn.original_mix) or 0.0
     local slope_r    = fl.tone and ClampTuneValue("slope_r", tn.slope_r) or 1.0
     local slope_g    = fl.tone and ClampTuneValue("slope_g", tn.slope_g) or 1.0
@@ -2122,7 +2116,7 @@ local function ApplyVisualPostProcess()
     local has_grade = (math.abs(exp_ev) + math.abs(wb_temp) + math.abs(wb_tint)
         + math.abs(sat_val - 1.0) + math.abs(vib_val) + math.abs(con_val)
         + film_val + hl_desat + math.abs(light_o) + math.abs(gam_val - 1.0)
-        + sun_fill + vig_val + grain_val + cdl_act) > 0.001
+        + vig_val + grain_val + cdl_act) > 0.001
     local use_final = has_sharp or has_grade or (shadow_eff > 0.001)
 
     if uv.HS_BLOOM_PARAMS then pcall(pp.SetUniformVariable, pp, uv.HS_BLOOM_PARAMS, bloom_str, bloom_knee, bloom_chr, bloom_prot) end
@@ -2136,7 +2130,7 @@ local function ApplyVisualPostProcess()
     if uv.HS_AURA_EX       then pcall(pp.SetUniformVariable, pp, uv.HS_AURA_EX, ar_thresh, ar_l_over, ar_d_over, spatial_sigma) end
     if uv.HS_GRADE_A       then pcall(pp.SetUniformVariable, pp, uv.HS_GRADE_A, exp_ev, wb_temp, wb_tint, sat_val) end
     if uv.HS_GRADE_B       then pcall(pp.SetUniformVariable, pp, uv.HS_GRADE_B, vib_val, con_val, film_val, hl_desat) end
-    if uv.HS_GRADE_C       then pcall(pp.SetUniformVariable, pp, uv.HS_GRADE_C, light_o, gam_val, sun_fill, orig_mix) end
+    if uv.HS_GRADE_C       then pcall(pp.SetUniformVariable, pp, uv.HS_GRADE_C, light_o, gam_val, tm_mode, orig_mix) end
     if uv.HS_CDL_S         then pcall(pp.SetUniformVariable, pp, uv.HS_CDL_S, slope_r, slope_g, slope_b, studio_grain_clock) end
     if uv.HS_CDL_O         then pcall(pp.SetUniformVariable, pp, uv.HS_CDL_O, offset_r, offset_g, offset_b, shadow_soft) end
     if uv.HS_CDL_P         then pcall(pp.SetUniformVariable, pp, uv.HS_CDL_P, power_r, power_g, power_b, grain_val) end
@@ -2240,6 +2234,10 @@ local function TickVisualStudioDynamic(dt_step)
     end
     if current_visual_preset == 0 or IsExternalBcasActive() then
         return
+    end
+    local gpu_clarity_on = IsGpuClarityActive()
+    if last_gpu_clarity_on ~= gpu_clarity_on then
+        ApplyVisualPostProcess()
     end
     local fl = GetActiveVisualFlags()
     if fl.tone and ClampTuneValue("grain", tn.grain) > 0.001 and not paused then
@@ -2462,11 +2460,7 @@ SyncToNativePlugin = function(save_persist)
         local tn = GetActiveVisTune()
         local eff_mip = 0.0
         if fl.mip_sharp then
-            if current_visual_preset ~= 3 and eff_cg >= 1 then
-                eff_mip = (eff_cg >= 3) and -0.95 or ((eff_cg == 2) and -0.75 or -0.60)
-            else
-                eff_mip = ClampTuneValue("mip_bias", tn.mip_bias)
-            end
+            eff_mip = ClampTuneValue("mip_bias", tn.mip_bias)
         end
         pcall(fnVis, fl.af16 and 16 or 1, fl.full_lm, eff_mip)
     end
@@ -2526,7 +2520,7 @@ if TheSim and TheSim.GetPersistentString then
     end
     TheSim:GetPersistentString(CFG_FILENAME, function(load_success, str)
         if load_success and type(str) == "string" and #str > 0 then
-            local sf = tonumber(str:match("fps=(%d+)"))
+            local sf = tonumber(str:match("fps=([%-%d]+)"))
             local ss = tonumber(str:match("skeletal=(%d+)"))
             local sh = tonumber(str:match("hud=(%d+)"))
             local svp = tonumber(str:match("vp=(%d+)"))
@@ -2537,7 +2531,7 @@ if TheSim and TheSim.GetPersistentString then
             local sht = tonumber(str:match(";ht=(%d+)"))
             local scg = tonumber(str:match(";cg=(%d+)"))
             local scs = tonumber(str:match(";cs=([%d%.]+)"))
-            local mf = tonumber(str:match("mf=(%d+)"))
+            local mf = tonumber(str:match("mf=([%-%d]+)"))
             local ms = tonumber(str:match("ms=(%d+)"))
             local mh = tonumber(str:match("mh=(%d+)"))
             local mvp = tonumber(str:match("mvp=(%d+)"))
@@ -3294,7 +3288,6 @@ local function HasAnyGradingTune(tn)
         or math.abs(ClampTuneValue("vibrance", tn.vibrance)) > 0.001
         or ClampTuneValue("filmic", tn.filmic) > 0.001
         or ClampTuneValue("hl_desat", tn.hl_desat) > 0.001
-        or ClampTuneValue("sun_fill", tn.sun_fill) > 0.001
         or ClampTuneValue("vignette", tn.vignette) > 0.001
         or ClampTuneValue("grain", tn.grain) > 0.001
         or math.abs(ClampTuneValue("slope_r", tn.slope_r) - 1.0) > 0.001
@@ -3417,16 +3410,18 @@ local function EnsureFlagTuneOnToggle(field, enabled)
             vis_tune.contrast = p2.contrast
             vis_tune.sat      = p2.sat
             vis_tune.vibrance = p2.vibrance
-            vis_tune.filmic   = p2.filmic
-            vis_tune.hl_desat = p2.hl_desat
-            vis_tune.vignette = p2.vignette
+            vis_tune.filmic       = p2.filmic
+            vis_tune.hl_desat     = p2.hl_desat
+            vis_tune.tonemap_mode = p2.tonemap_mode
+            vis_tune.sun_fill     = 0.00
+            vis_tune.vignette     = p2.vignette
         end
     end
 end
 
 local GRADE_KEY_SET = {
     exposure = true, temp = true, tint = true, contrast = true, lightness = true, gamma = true,
-    sat = true, vibrance = true, filmic = true, hl_desat = true, sun_fill = true, original_mix = true,
+    sat = true, vibrance = true, filmic = true, hl_desat = true, tonemap_mode = true, original_mix = true,
     slope_r = true, slope_g = true, slope_b = true, offset_r = true, offset_g = true, offset_b = true,
     power_r = true, power_g = true, power_b = true, vignette = true, grain = true,
 }
@@ -3584,6 +3579,7 @@ local TUNE_ALIASES = {
     vibrance = "vibrance", vib = "vibrance",
     filmic = "filmic", aces = "filmic",
     hl_desat = "hl_desat", hldesat = "hl_desat",
+    tonemap_mode = "tonemap_mode", tonemap = "tonemap_mode",
     sun_fill = "sun_fill", sunfill = "sun_fill",
     original_mix = "original_mix", origmix = "original_mix",
     slope_r = "slope_r", slope_g = "slope_g", slope_b = "slope_b",
@@ -4597,8 +4593,8 @@ do
             accent    = { 0.48, 0.84, 1.00 },
             flags     = CopyFlags(2, { dark_clarity = false, clean_filter = false }),
             tune      = BuildGalleryTune(2, {
-                sharp = 0.95, ink = 0.90, sprite_detail = 0.80, ground_detail = 0.65,
-                bloom_str = 0.68, bloom_warmth = 0.12, bloom_spread = 0.52, glow_tail = 0.30, god_rays = 0.25,
+                sharp = 0.55, ink = 0.50, sprite_detail = 0.35, ground_detail = 0.30,
+                bloom_str = 0.36, bloom_thresh = 0.68, bloom_knee = 0.28, bloom_warmth = 0.12, bloom_spread = 0.45, glow_tail = 0.18, god_rays = 0.18,
                 ao_str = 0.95, surface_light = 0.58, shade_warm = 0.55, shade_contrast = 0.45, shade_cool = 0.65, shade_dark = 0.35,
                 shadow_density = 0.36, shadow_soft = 1.35, shadow_point_lights = 1, shadow_point_strength = 0.72,
                 shadow_weather = 0.75, shadow_moon_blue = 0.50,
@@ -4606,9 +4602,9 @@ do
                 vol_ground_fog = 0.00, vol_edge_fog = 0.65,
                 ocean_pbr = 0.75, ocean_sky_refl = 0.75, ocean_sun_glow = 0.70, water_refl_str = 0.45,
                 wind_sway_enabled = 1, wind_sway_strength = 0.45, wind_wake_strength = 0.60, glint_str = 0.40,
-                vfx_fire_embers = 0.80, vfx_ambient_motes = 0.85, vfx_footsteps = 0.85, hitfeel_enabled = 1,
-                exposure = 0.08, temp = -0.06, tint = 0.01, contrast = 0.02, lightness = 0.02, gamma = 1.02,
-                sat = 1.06, vibrance = 0.18, filmic = 0.16, hl_desat = 0.22, sun_fill = 0.22,
+                vfx_fire_embers = 0.80, vfx_ambient_motes = 0.75, vfx_footsteps = 0.85, hitfeel_enabled = 1,
+                exposure = 0.04, temp = -0.06, tint = 0.01, contrast = 0.02, lightness = 0.01, gamma = 1.00,
+                sat = 1.04, vibrance = 0.14, filmic = 0.35, hl_desat = 0.20, sun_fill = 0.00, tonemap_mode = 0,
                 vignette = 0.00, grain = 0.00, vanilla_cc = 0.88, snow_cap = 0.80,
             }),
         },
@@ -4624,8 +4620,8 @@ do
             accent    = { 1.00, 0.56, 0.30 },
             flags     = CopyFlags(2, { dark_clarity = true, clean_filter = false }),
             tune      = BuildGalleryTune(2, {
-                sharp = 0.95, ink = 0.95, sprite_detail = 0.80, ground_detail = 0.70, dark_str = 0.55,
-                bloom_str = 0.96, bloom_warmth = 0.62, bloom_spread = 0.72, bloom_prot = 0.86, glow_tail = 0.62, light_wrap = 0.22, god_rays = 0.25,
+                sharp = 0.60, ink = 0.55, sprite_detail = 0.40, ground_detail = 0.35, dark_str = 0.55,
+                bloom_str = 0.48, bloom_thresh = 0.62, bloom_knee = 0.30, bloom_warmth = 0.52, bloom_spread = 0.55, bloom_prot = 0.88, glow_tail = 0.35, light_wrap = 0.18, god_rays = 0.20,
                 ao_str = 1.15, surface_light = 0.82, shade_warm = 0.74, shade_contrast = 0.58, shade_cool = 0.76, shade_dark = 0.50,
                 shadow_density = 0.52, shadow_length = 1.12, shadow_soft = 1.25, shadow_point_lights = 1, shadow_point_strength = 0.98,
                 shadow_dusk_point = 1.15, shadow_weather = 0.75, shadow_moon_blue = 0.65, shadow_flash_lights = 1,
@@ -4633,10 +4629,10 @@ do
                 vol_ground_fog = 0.65, vol_edge_fog = 0.80,
                 ocean_pbr = 0.75, ocean_sky_refl = 0.60, ocean_sun_glow = 0.70, water_refl_str = 0.45,
                 wind_sway_enabled = 1, wind_sway_strength = 0.50, wind_wake_strength = 0.65, glint_str = 0.35,
-                vfx_fire_embers = 1.30, vfx_ambient_motes = 0.90, vfx_footsteps = 0.90, hitfeel_enabled = 1,
-                exposure = 0.04, temp = 0.34, tint = -0.03, contrast = 0.05, lightness = 0.00, gamma = 0.98,
-                sat = 1.02, vibrance = 0.24, filmic = 0.38, hl_desat = 0.40, sun_fill = 0.30,
-                vignette = 0.10, grain = 0.00, vanilla_cc = 0.76,
+                vfx_fire_embers = 1.20, vfx_ambient_motes = 0.80, vfx_footsteps = 0.90, hitfeel_enabled = 1,
+                exposure = 0.02, temp = 0.28, tint = -0.02, contrast = 0.05, lightness = 0.00, gamma = 0.98,
+                sat = 1.02, vibrance = 0.18, filmic = 0.55, hl_desat = 0.30, sun_fill = 0.00, tonemap_mode = 1,
+                vignette = 0.10, grain = 0.00, vanilla_cc = 0.78,
             }),
         },
         {
@@ -4651,8 +4647,8 @@ do
             accent    = { 0.46, 0.90, 0.62 },
             flags     = CopyFlags(2, { dark_clarity = false, clean_filter = false }),
             tune      = BuildGalleryTune(2, {
-                sharp = 0.92, ink = 0.92, sprite_detail = 0.80, ground_detail = 0.75,
-                bloom_str = 0.86, bloom_warmth = 0.32, bloom_spread = 0.68, glow_tail = 0.48, light_wrap = 0.18, god_rays = 0.55,
+                sharp = 0.58, ink = 0.50, sprite_detail = 0.38, ground_detail = 0.35,
+                bloom_str = 0.44, bloom_thresh = 0.65, bloom_knee = 0.30, bloom_warmth = 0.28, bloom_spread = 0.52, glow_tail = 0.28, light_wrap = 0.14, god_rays = 0.35,
                 ao_str = 1.05, surface_light = 0.78, shade_warm = 0.60, shade_contrast = 0.50, shade_cool = 0.78, shade_dark = 0.45,
                 shadow_density = 0.46, shadow_length = 1.10, shadow_soft = 1.38, shadow_point_lights = 1, shadow_point_strength = 0.85,
                 shadow_weather = 0.85, shadow_moon_blue = 0.60, shadow_flash_lights = 1,
@@ -4660,10 +4656,10 @@ do
                 vol_ground_fog = 0.95, vol_edge_fog = 1.00,
                 ocean_pbr = 1.00, ocean_sky_refl = 0.90, ocean_sun_glow = 0.90, water_refl_str = 0.62, water_refl_ripple = 0.60,
                 wind_sway_enabled = 1, wind_sway_strength = 0.72, wind_wake_strength = 0.80, glint_str = 0.55,
-                vfx_fire_embers = 1.00, vfx_ambient_motes = 1.25, vfx_footsteps = 0.95, hitfeel_enabled = 1,
-                exposure = 0.05, temp = 0.14, tint = 0.02, contrast = 0.01, lightness = 0.01, gamma = 1.00,
-                sat = 1.03, vibrance = 0.20, filmic = 0.32, hl_desat = 0.38, sun_fill = 0.34,
-                vignette = 0.06, grain = 0.00, vanilla_cc = 0.82,
+                vfx_fire_embers = 1.00, vfx_ambient_motes = 1.00, vfx_footsteps = 0.95, hitfeel_enabled = 1,
+                exposure = 0.02, temp = 0.12, tint = 0.02, contrast = 0.02, lightness = 0.01, gamma = 1.00,
+                sat = 1.02, vibrance = 0.16, filmic = 0.50, hl_desat = 0.28, sun_fill = 0.00, tonemap_mode = 1,
+                vignette = 0.06, grain = 0.00, vanilla_cc = 0.84,
             }),
         },
     }
@@ -4716,7 +4712,7 @@ function HS_SHARE.ApplyBuiltinPreset(id_or_idx)
         if entry.preset_id == 0 then
             HS_CFG.clarity_grade = 0
         elseif (HS_CFG.clarity_grade or 0) == 0 then
-            HS_CFG.clarity_grade = (entry.preset_id >= 2) and 2 or 1
+            HS_CFG.clarity_grade = 1
         end
     else
         for i = 1, #HS_SHARE.FLAG_KEYS_ORDER do
@@ -4731,7 +4727,7 @@ function HS_SHARE.ApplyBuiltinPreset(id_or_idx)
         HS_SHARE.current_scheme_name = ui_zh and entry.zh or entry.en
         HS_CFG.active_builtin_id = entry.id
         if (HS_CFG.clarity_grade or 0) == 0 then
-            HS_CFG.clarity_grade = 2
+            HS_CFG.clarity_grade = 1
         end
     end
 
@@ -7147,22 +7143,39 @@ if HS_CFG.REDUCE_240HZ_CHURN then
         if ctx == nil then
             return false, true
         end
-        local os_lib = rawget(GLOBAL, "os")
-        local fn_clock = (type(os_lib) == "table" and type(os_lib.clock) == "function") and os_lib.clock or nil
+        local fn_clock = rawget(GLOBAL, "GetTimeRealSeconds")
+        local clock_scale = 1.0
+        if type(fn_clock) ~= "function" then
+            fn_clock = rawget(GLOBAL, "GetTimeReal")
+            clock_scale = 0.001
+        end
+        if type(fn_clock) ~= "function" then
+            local os_lib = rawget(GLOBAL, "os")
+            fn_clock = (type(os_lib) == "table" and type(os_lib.clock) == "function") and os_lib.clock or nil
+            clock_scale = 1.0
+        end
         local start_t = fn_clock ~= nil and fn_clock() or nil
-        local max_cnt = max_fallback_cnt or 24
+        local max_cnt = math.min(max_fallback_cnt or 8, 8)
         local restore_has = HsInstallCraftHasFastPath(owner, inv_rep)
         local done = false
         local ok, err = pcall(function()
             local gen = hud._hs_rebuild_gen or 1
+            local cnt = 0
             local pinned = HsCollectPinnedRecipeNames(hud)
             for i = 1, #pinned do
+                if cnt >= max_cnt then
+                    break
+                end
+                if start_t ~= nil and ((fn_clock() - start_t) * clock_scale) >= budget_sec then
+                    break
+                end
                 local rname = pinned[i]
                 local entry = hud.valid_recipes and hud.valid_recipes[rname] or nil
                 if entry == nil or entry._hs_gen ~= gen then
                     local r = all_recipes[rname]
                     if r ~= nil then
                         HsEvalSingleRecipe(hud, r, ctx, gen)
+                        cnt = cnt + 1
                     end
                 end
             end
@@ -7178,12 +7191,11 @@ if HS_CFG.REDUCE_240HZ_CHURN then
             end
             local idx = hud._hs_sweep_idx or 1
             local n_keys = #keys
-            local cnt = 0
             while idx <= n_keys do
                 if cnt >= max_cnt then
                     break
                 end
-                if start_t ~= nil and (fn_clock() - start_t) >= budget_sec then
+                if start_t ~= nil and ((fn_clock() - start_t) * clock_scale) >= budget_sec then
                     break
                 end
                 local rname = keys[idx]
@@ -9117,7 +9129,7 @@ local function ApplyClarityGrade(grade, save_persist)
             custom_vis_flags.mip_sharp = true
             custom_vis_flags.cas = true
             EnsureFlagTuneOnToggle("cas", true)
-            vis_tune.mip_bias = (g >= 3) and -0.95 or ((g == 2) and -0.75 or -0.60)
+            vis_tune.mip_bias = (g >= 3) and -0.55 or ((g == 2) and -0.45 or -0.35)
         end
     end
     visual_bench_timer = 12.0
@@ -9140,7 +9152,7 @@ HS_PanelApi = {
             HS_CFG.active_builtin_id = "eyecare_hd"
             HS_SHARE.current_scheme_name = ""
         elseif preset_id == 2 then
-            if (HS_CFG.clarity_grade or 0) < 2 then HS_CFG.clarity_grade = 2 end
+            if (HS_CFG.clarity_grade or 0) == 0 then HS_CFG.clarity_grade = 1 end
             HS_CFG.active_builtin_id = "storybook"
             HS_SHARE.current_scheme_name = ""
         end
@@ -9258,58 +9270,62 @@ HS_PanelApi = {
             vis_tune.contrast   = 0.03
             vis_tune.sat        = 1.02
             vis_tune.vibrance   = 0.22
-            vis_tune.filmic     = 0.32
-            vis_tune.hl_desat   = 0.35
-            vis_tune.sun_fill   = 0.35
-            vis_tune.vignette   = 0.06
-            vis_tune.grain      = 0.00
-            vis_tune.vanilla_cc = 0.75
+            vis_tune.filmic       = 0.50
+            vis_tune.hl_desat     = 0.25
+            vis_tune.sun_fill     = 0.00
+            vis_tune.tonemap_mode = 1
+            vis_tune.vignette     = 0.06
+            vis_tune.grain        = 0.00
+            vis_tune.vanilla_cc   = 0.80
             custom_vis_flags.tone = true
         elseif mood == "cool" then
-            vis_tune.exposure   = 0.02
-            vis_tune.temp       = -0.18
-            vis_tune.tint       = 0.02
-            vis_tune.contrast   = 0.04
-            vis_tune.sat        = 0.96
-            vis_tune.vibrance   = 0.12
-            vis_tune.filmic     = 0.20
-            vis_tune.hl_desat   = 0.25
-            vis_tune.sun_fill   = 0.00
-            vis_tune.vignette   = 0.04
-            vis_tune.grain      = 0.00
-            vis_tune.vanilla_cc = 0.85
+            vis_tune.exposure     = 0.02
+            vis_tune.temp         = -0.18
+            vis_tune.tint         = 0.02
+            vis_tune.contrast     = 0.04
+            vis_tune.sat          = 0.96
+            vis_tune.vibrance     = 0.12
+            vis_tune.filmic       = 0.35
+            vis_tune.hl_desat     = 0.20
+            vis_tune.sun_fill     = 0.00
+            vis_tune.tonemap_mode = 0
+            vis_tune.vignette     = 0.04
+            vis_tune.grain        = 0.00
+            vis_tune.vanilla_cc   = 0.88
             custom_vis_flags.tone = true
         elseif mood == "film" then
-            vis_tune.exposure   = 0.04
-            vis_tune.temp       = 0.18
-            vis_tune.tint       = -0.04
-            vis_tune.contrast   = 0.08
-            vis_tune.gamma      = 0.96
-            vis_tune.sat        = 0.94
-            vis_tune.vibrance   = 0.28
-            vis_tune.filmic     = 0.55
-            vis_tune.hl_desat   = 0.50
-            vis_tune.sun_fill   = 0.45
-            vis_tune.slope_r    = 1.03
-            vis_tune.slope_b    = 0.96
-            vis_tune.offset_b   = 0.01
-            vis_tune.vignette   = 0.12
-            vis_tune.grain      = 0.08
-            vis_tune.vanilla_cc = 0.70
+            vis_tune.exposure     = 0.02
+            vis_tune.temp         = 0.18
+            vis_tune.tint         = -0.04
+            vis_tune.contrast     = 0.08
+            vis_tune.gamma        = 0.96
+            vis_tune.sat          = 0.94
+            vis_tune.vibrance     = 0.22
+            vis_tune.filmic       = 0.70
+            vis_tune.hl_desat     = 0.35
+            vis_tune.sun_fill     = 0.00
+            vis_tune.tonemap_mode = 1
+            vis_tune.slope_r      = 1.03
+            vis_tune.slope_b      = 0.96
+            vis_tune.offset_b     = 0.01
+            vis_tune.vignette     = 0.12
+            vis_tune.grain        = 0.08
+            vis_tune.vanilla_cc   = 0.75
             custom_vis_flags.tone = true
         else
-            vis_tune.exposure   = 0.00
-            vis_tune.temp       = 0.00
-            vis_tune.tint       = 0.00
-            vis_tune.contrast   = 0.00
-            vis_tune.sat        = 1.00
-            vis_tune.vibrance   = 0.00
-            vis_tune.filmic     = 0.00
-            vis_tune.hl_desat   = 0.00
-            vis_tune.sun_fill   = 0.00
-            vis_tune.vignette   = 0.00
-            vis_tune.grain      = 0.00
-            vis_tune.vanilla_cc = 1.00
+            vis_tune.exposure     = 0.00
+            vis_tune.temp         = 0.00
+            vis_tune.tint         = 0.00
+            vis_tune.contrast     = 0.00
+            vis_tune.sat          = 1.00
+            vis_tune.vibrance     = 0.00
+            vis_tune.filmic       = 0.00
+            vis_tune.hl_desat     = 0.00
+            vis_tune.sun_fill     = 0.00
+            vis_tune.tonemap_mode = 0
+            vis_tune.vignette     = 0.00
+            vis_tune.grain        = 0.00
+            vis_tune.vanilla_cc   = 1.00
             custom_vis_flags.tone = false
         end
         current_visual_preset = HasAnyCustomActive() and 3 or 0

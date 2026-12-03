@@ -536,6 +536,9 @@ std::atomic<bool>              g_foreignLuaVmDetected{false};
 std::atomic<uint32_t> g_hd2dStateGen{1};
 std::atomic<bool>     g_optHd2dWorldShaders{true};
 std::atomic<float>    g_hd2dMasterStr{0.0f};
+std::atomic<float>    g_hd2dShadowDensity{0.0f};
+std::atomic<uint32_t> g_hd2dPointLightCount{0u};
+std::atomic<float>    g_hd2dWaterReflStr{0.0f};
 std::atomic<uint32_t> g_hd2dShadersInjected{0};
 std::atomic<uint32_t> g_ccAntiAnisoShadersPatched{0};
 std::atomic<uint32_t> g_hd2dProgsLinked{0};
@@ -6935,10 +6938,7 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                               "\t\tHS_LOCAL_METRES = vec2(HS_BATCH_CADD.w, max(HS_BATCH_WPOS.y, 0.0));\n"
                               "\t} else {\n";
                         static constexpr const char* kBatchElseTail =
-                            "\t\tvec3 hs_r = MatrixW[0].xyz;\n"
-                            "\t\ths_r /= max(length(hs_r), 0.0001);\n"
-                            "\t\tvec3 hs_d = world_pos.xyz - MatrixW[3].xyz;\n"
-                            "\t\tHS_LOCAL_METRES = vec2(dot(hs_d, hs_r), max(hs_d.y, 0.0));\n"
+                            "\t\tHS_LOCAL_METRES = vec2(0.0, 1.0);\n"
                             "\t\tif (HS_SHADOW_PASS > 1.5) {\n"
                             "\t\t\tfloat hs_rh = clamp(world_pos.y, 0.0, 8.5);\n"
                             "\t\t\tfloat hs_eyeY = max(HS_SHADOW_CAMR.y, 6.0);\n"
@@ -6995,7 +6995,7 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                             "\t\t} else if (HS_FOLIAGE_CLS > 0.5 && (HS_WIND_PARAMS.y > 0.001 || HS_WIND_PARAMS.z > 0.001)) {\n"
                             "\t\t\tvec2 hs_wcr = normalize(HS_WIND_PLAYER.zw + vec2(1e-6, 0.0));\n"
                             "\t\t\tvec2 hs_wa = MatrixW[3].xz;\n"
-                            "\t\t\tfloat hs_wh = max(hs_d.y, 0.0);\n"
+                            "\t\t\tfloat hs_wh = max(world_pos.y - MatrixW[3].y, 0.0);\n"
                             "\t\t\tfloat hs_wph = hs_wa.x * 0.29 + hs_wa.y * 0.21;\n"
                             "\t\t\tfloat hs_wbz = sin(HS_WIND_PARAMS.x * 1.15 + hs_wph) * 0.65 + sin(HS_WIND_PARAMS.x * 2.03 + hs_wph * 1.70) * 0.35;\n"
                             "\t\t\tif (HS_FOLIAGE_CLS < 1.5) {\n"
@@ -7021,18 +7021,18 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                         const std::string batchLocal = std::string(kBatchPrefix) + kBatchElseTail;
                         s.replace(posP, strlen(kPsPosLine), batchLocal);
                     } else {
+                        // NOTE (NVIDIA 610.x / OpenGL 4.6 Compat): Never compute HS_LOCAL_METRES from world_pos on the
+                        // default normal-pass path in ANIM_VS (doing so triggers a driver VS->FS miscompilation that
+                        // drops standing entities). Keep HS_LOCAL_METRES constant on normal draws (populated only in
+                        // shadow/reflection passes) and compute 3D relief local coords directly from PS_POS in ANIM FS.
                         static constexpr const char* kStdLocal =
                             "PS_POS = world_pos.xyz;\n"
                             "#ifdef SKINNED\n"
                             "\tvec3 hs_o = fastanim_xform[3].xyz;\n"
-                            "\tvec3 hs_r = fastanim_xform[0].xyz;\n"
                             "#else\n"
                             "\tvec3 hs_o = MatrixW[3].xyz;\n"
-                            "\tvec3 hs_r = MatrixW[0].xyz;\n"
                             "#endif\n"
-                            "\ths_r /= max(length(hs_r), 0.0001);\n"
-                            "\tvec3 hs_d = world_pos.xyz - hs_o;\n"
-                            "\tHS_LOCAL_METRES = vec2(dot(hs_d, hs_r), max(hs_d.y, 0.0));\n"
+                            "\tHS_LOCAL_METRES = vec2(0.0, 1.0);\n"
                             "\tif (HS_SHADOW_PASS > 1.5) {\n"
                             "\t\tfloat hs_rh = clamp(world_pos.y, 0.0, 8.5);\n"
                             "\t\tfloat hs_eyeY = max(HS_SHADOW_CAMR.y, 6.0);\n"
@@ -7089,7 +7089,7 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                             "\t} else if (HS_FOLIAGE_CLS > 0.5 && (HS_WIND_PARAMS.y > 0.001 || HS_WIND_PARAMS.z > 0.001)) {\n"
                             "\t\tvec2 hs_wcr = normalize(HS_WIND_PLAYER.zw + vec2(1e-6, 0.0));\n"
                             "\t\tvec2 hs_wa = hs_o.xz;\n"
-                            "\t\tfloat hs_wh = max(hs_d.y, 0.0);\n"
+                            "\t\tfloat hs_wh = max(world_pos.y - hs_o.y, 0.0);\n"
                             "\t\tfloat hs_wph = hs_wa.x * 0.29 + hs_wa.y * 0.21;\n"
                             "\t\tfloat hs_wbz = sin(HS_WIND_PARAMS.x * 1.15 + hs_wph) * 0.65 + sin(HS_WIND_PARAMS.x * 2.03 + hs_wph * 1.70) * 0.35;\n"
                             "\t\tif (HS_FOLIAGE_CLS < 1.5) {\n"
@@ -7501,10 +7501,9 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
 
     // 3. ANIM (anim, anim_skinned; strictly excludes BLOOM, UI_CC, FADE_OUT, HOLO, and HAUNT shaders!):
     //    Keeping anim_fade, anim_haunted, anim_fade_haunted, and anim_holo 100% vanilla pass-through
-    //    ensures zero HD-2D alpha sharpening or HS_SHADOW_PASS mutation on hologram/erosion/haunted entities.
-    //    a) Ground Contact AO + soft highlight shoulder (HS_HD2D_PARAMS.x)
+    //    ensures zero HD-2D alpha mutation or HS_SHADOW_PASS mutation on hologram/erosion/haunted entities.
+    //    a) Ground Contact AO + post-lighting highlight shoulder compression (HS_HD2D_PARAMS.x)
     //    b) 3D Rounded-Relief Directional Surface Lighting (HS_HD2D_SHADE & HS_HD2D_SHADE2)
-    //    c) v2.9.5-A High-DPI Derivative-Adaptive Ink Silhouette Crispness & Internal Linework Clarity (HS_DETAIL_PARAMS.yz)
     static constexpr const char* kAnimAnchor =
         "gl_FragColor.rgb *= max( light.rgb, vec3( LIGHT_OVERRIDE, LIGHT_OVERRIDE, LIGHT_OVERRIDE ) );";
     if (!hs_sprite_batch::HasDefineLine(src, "FADE_OUT") &&
@@ -7518,7 +7517,7 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
         src.find("#define UI_CC\r") == std::string::npos &&
         src.find("#define UI_CC\n") == std::string::npos) {
         std::string s = src;
-        InsertDerivExtension(s);
+        const bool isBatchedFs = (s.find("HS_BATCH_ACTIVE") != std::string::npos);
         size_t uOff = FindPrecisionEndOffset(s);
         static constexpr const char* kAnimDecls =
             "\nuniform vec4 HS_HD2D_PARAMS;\n"
@@ -7535,6 +7534,9 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
             "uniform sampler2D HS_SHADOW_MASK;\n"
             "uniform vec4 HS_RECV_BOUNDS;\n"
             "uniform vec4 HS_RECV_TINT;\n"
+            "#ifdef SKINNED\n"
+            "uniform mat4 fastanim_xform;\n"
+            "#endif\n"
             "varying vec2 HS_LOCAL_METRES;\n";
         s.insert(uOff, kAnimDecls);
         size_t pos = s.find(kAnimAnchor);
@@ -7559,58 +7561,60 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                 "\t\t\t}\n"
                 "\t\t\treturn;\n"
                 "\t\t}\n\t\t";
-            static constexpr const char* kAnimBody =
-                "\n\t\tif (HS_HD2D_PARAMS.x > 0.001 || HS_SHADE_LIT_PRE.w > 0.001 || HS_RECV_TINT.a > 0.001 || HS_DETAIL_PARAMS.y > 0.001 || HS_DETAIL_PARAMS.z > 0.001) {\n"
+            const char* kReliefLocalCoords = isBatchedFs
+                ? "\t\t\t\t\tfloat hs_lx = HS_LOCAL_METRES.x;\n"
+                  "\t\t\t\t\tfloat hs_ly = HS_LOCAL_METRES.y;\n"
+                  "\t\t\t\t\tif (HS_BATCH_ACTIVE <= 0.5) {\n"
+                  "\t\t\t\t\t\tvec3 hs_fo = MatrixW[3].xyz;\n"
+                  "\t\t\t\t\t\tvec3 hs_fr = MatrixW[0].xyz;\n"
+                  "\t\t\t\t\t\ths_fr *= inversesqrt(max(dot(hs_fr, hs_fr), 1e-8));\n"
+                  "\t\t\t\t\t\tvec3 hs_fd = PS_POS - hs_fo;\n"
+                  "\t\t\t\t\t\ths_lx = dot(hs_fd, hs_fr);\n"
+                  "\t\t\t\t\t\ths_ly = max(hs_fd.y, 0.0);\n"
+                  "\t\t\t\t\t}\n"
+                : "#ifdef SKINNED\n"
+                  "\t\t\t\t\tvec3 hs_fo = fastanim_xform[3].xyz;\n"
+                  "\t\t\t\t\tvec3 hs_fr = fastanim_xform[0].xyz;\n"
+                  "#else\n"
+                  "\t\t\t\t\tvec3 hs_fo = MatrixW[3].xyz;\n"
+                  "\t\t\t\t\tvec3 hs_fr = MatrixW[0].xyz;\n"
+                  "#endif\n"
+                  "\t\t\t\t\ths_fr *= inversesqrt(max(dot(hs_fr, hs_fr), 1e-8));\n"
+                  "\t\t\t\t\tvec3 hs_fd = PS_POS - hs_fo;\n"
+                  "\t\t\t\t\tfloat hs_lx = dot(hs_fd, hs_fr);\n"
+                  "\t\t\t\t\tfloat hs_ly = max(hs_fd.y, 0.0);\n";
+            static constexpr const char* kAnimBodyPre =
+                "\n\t\tif (HS_HD2D_PARAMS.x > 0.001 || HS_SHADE_LIT_PRE.w > 0.001 || HS_RECV_TINT.a > 0.001) {\n"
                 "\t\t\tfloat hs_a = gl_FragColor.a;\n"
-                "\t\t\tfloat hs_effMask = step(0.08, hs_a) * (1.0 - smoothstep(0.05, 0.35, LIGHT_OVERRIDE));\n"
                 "\t\t\tfloat hs_aSafe = max(hs_a, 0.001);\n"
                 "\t\t\tvec3 hs_col = gl_FragColor.rgb / hs_aSafe;\n"
-                "\t\t\tfloat hs_luma = dot(hs_col, vec3(0.299, 0.587, 0.114));\n"
-                "\t\t\tvec3 hs_res = hs_col;\n"
-                "\t\t\tfloat hs_outA = hs_a;\n"
-                "#ifdef GL_OES_standard_derivatives\n"
-                "\t\t\tif (HS_DETAIL_PARAMS.y > 0.001 || HS_DETAIL_PARAMS.z > 0.001) {\n"
-                "\t\t\t\tfloat hs_fa = fwidth(hs_a);\n"
-                "\t\t\t\tfloat hs_lgrad = length(vec2(dFdx(hs_luma), dFdy(hs_luma)));\n"
-                "\t\t\t\tfloat hs_litGate = 1.0 - smoothstep(0.05, 0.28, LIGHT_OVERRIDE);\n"
-                "\t\t\t\tif (HS_DETAIL_PARAMS.y > 0.001 && hs_a > 0.005 && hs_a < 0.995) {\n"
-                "\t\t\t\t\tfloat hs_eMask = smoothstep(0.14, 0.44, hs_fa) * hs_litGate;\n"
-                "\t\t\t\t\tfloat hs_crisp = clamp((hs_a - 0.48) / max(hs_fa * 0.72, 0.22) + 0.50, 0.0, 1.0);\n"
-                "\t\t\t\t\ths_outA = mix(hs_a, hs_crisp, clamp(clamp(HS_DETAIL_PARAMS.y, 0.0, 1.5) * 0.55 * hs_eMask, 0.0, 0.85));\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\tif (HS_DETAIL_PARAMS.z > 0.001 && hs_a > 0.50) {\n"
-                "\t\t\t\t\tfloat hs_dInkStr = clamp(HS_DETAIL_PARAMS.z, 0.0, 1.5);\n"
-                "\t\t\t\t\tfloat hs_dStroke = smoothstep(0.045, 0.22, hs_lgrad) * smoothstep(0.015, 0.06, hs_luma) * (1.0 - smoothstep(0.12, 0.38, hs_luma));\n"
-                "\t\t\t\t\ths_res *= (1.0 - 0.22 * hs_dInkStr * hs_dStroke);\n"
-                "\t\t\t\t\tfloat hs_solidMask = smoothstep(0.85, 0.98, hs_a) * (1.0 - smoothstep(0.18, 0.42, hs_fa));\n"
-                "\t\t\t\t\tfloat hs_bEdge = smoothstep(0.06, 0.26, hs_lgrad) * smoothstep(0.28, 0.65, hs_luma) * (1.0 - smoothstep(0.82, 0.98, hs_luma));\n"
-                "\t\t\t\t\ths_res *= (1.0 + 0.075 * hs_dInkStr * hs_bEdge * hs_solidMask);\n"
-                "\t\t\t\t}\n"
-                "\t\t\t}\n"
-                "#endif\n"
+                "\t\t\tfloat hs_peak = max(hs_col.r, max(hs_col.g, hs_col.b));\n"
+                "\t\t\tfloat hs_effMask = smoothstep(0.06, 0.45, hs_a) * (1.0 - smoothstep(0.05, 0.35, LIGHT_OVERRIDE)) * (1.0 - smoothstep(1.02, 1.30, hs_peak));\n"
                 "\t\t\tif (hs_effMask > 0.001) {\n"
+                "\t\t\t\tfloat hs_luma = dot(hs_col, vec3(0.299, 0.587, 0.114));\n"
                 "\t\t\t\tfloat hs_ink = smoothstep(0.05, 0.22, hs_luma);\n"
+                "\t\t\t\tvec3 hs_res = hs_col;\n"
                 "\t\t\t\tif (HS_HD2D_PARAMS.x > 0.001) {\n"
                 "\t\t\t\t\tfloat hs_s = min(HS_HD2D_PARAMS.x, 1.50);\n"
                 "\t\t\t\t\tfloat hs_y = max(PS_POS.y, 0.0);\n"
                 "\t\t\t\t\tfloat hs_ao = mix(1.0 - 0.13 * hs_s, 1.0, smoothstep(0.0, 0.45, hs_y));\n"
                 "\t\t\t\t\ths_res *= mix(1.0, hs_ao, hs_ink);\n"
-                "\t\t\t\t\tvec3 hs_over = max(hs_res - vec3(0.86), vec3(0.0));\n"
-                "\t\t\t\t\ths_res -= hs_over * (0.35 * min(hs_s, 1.0));\n"
                 "\t\t\t\t}\n"
-                "\t\t\t\tif (HS_SHADE_LIT_PRE.w > 0.001) {\n"
-                "\t\t\t\t\tfloat hs_lx = HS_LOCAL_METRES.x;\n"
+                "\t\t\t\tif (HS_SHADE_LIT_PRE.w > 0.001) {\n";
+            static constexpr const char* kAnimBodyPost =
                 "\t\t\t\t\tfloat hs_nx = hs_lx / sqrt(hs_lx * hs_lx + 0.72);\n"
-                "\t\t\t\t\tfloat hs_nup = 0.22 + smoothstep(0.30, 2.30, HS_LOCAL_METRES.y) * 0.28;\n"
+                "\t\t\t\t\tfloat hs_nup = 0.22 + smoothstep(0.30, 2.30, hs_ly) * 0.28;\n"
                 "\t\t\t\t\tfloat hs_nfront = sqrt(max(0.06, 1.0 - hs_nx * hs_nx));\n"
                 "\t\t\t\t\tfloat hs_diff = max(hs_nx * HS_SHADE_SUN_PRE.x + hs_nup * HS_SHADE_SUN_PRE.y + hs_nfront * HS_SHADE_SUN_PRE.z, 0.0);\n"
                 "\t\t\t\t\tfloat hs_direct = smoothstep(0.08, 0.90, hs_diff);\n"
-                "\t\t\t\t\tfloat hs_h_mask = smoothstep(0.05, 0.25, max(PS_POS.y, HS_LOCAL_METRES.y));\n"
-                "\t\t\t\t\tfloat hs_str = HS_SHADE_LIT_PRE.w * hs_ink * (0.35 + 0.65 * hs_h_mask);\n"
-                "\t\t\t\t\tvec3 hs_lit_mul = mix(vec3(1.0), HS_SHADE_LIT_PRE.rgb, hs_direct * hs_str);\n"
-                "\t\t\t\t\tvec3 hs_shd_mul = mix(vec3(1.0), HS_SHADE_BCK_PRE.rgb, (1.0 - hs_direct) * hs_str);\n"
+                "\t\t\t\t\tfloat hs_h_mask = smoothstep(0.05, 0.25, max(PS_POS.y, hs_ly));\n"
+                "\t\t\t\t\tfloat hs_str = clamp(HS_SHADE_LIT_PRE.w, 0.0, 1.5) * hs_ink * (0.35 + 0.65 * hs_h_mask);\n"
+                "\t\t\t\t\tfloat hs_litW = clamp(hs_direct * hs_str, 0.0, 1.0);\n"
+                "\t\t\t\t\tfloat hs_shdW = clamp((1.0 - hs_direct) * hs_str, 0.0, 1.0);\n"
+                "\t\t\t\t\tvec3 hs_lit_mul = mix(vec3(1.0), max(HS_SHADE_LIT_PRE.rgb, vec3(0.0)), hs_litW);\n"
+                "\t\t\t\t\tvec3 hs_shd_mul = mix(vec3(1.0), max(HS_SHADE_BCK_PRE.rgb, vec3(0.0)), hs_shdW);\n"
                 "\t\t\t\t\tfloat hs_rt = max(1.0 - hs_nfront, 0.0);\n"
-                "\t\t\t\t\ths_res = hs_res * hs_lit_mul * hs_shd_mul + HS_SHADE_LIT_PRE.rgb * (HS_SHADE_SUN_PRE.w * (hs_rt * sqrt(hs_rt)) * hs_str);\n"
+                "\t\t\t\t\ths_res = hs_res * hs_lit_mul * hs_shd_mul + max(HS_SHADE_LIT_PRE.rgb, vec3(0.0)) * (max(HS_SHADE_SUN_PRE.w, 0.0) * (hs_rt * sqrt(hs_rt)) * min(hs_str, 1.0));\n"
                 "\t\t\t\t}\n"
                 "\t\t\t\tif (HS_RECV_TINT.a > 0.001 && HS_RECV_BOUNDS.w > 0.5) {\n"
                 "\t\t\t\t\tfloat hs_py = max(PS_POS.y, 0.0);\n"
@@ -7642,17 +7646,21 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                 "\t\t\t\t\t\t\ths_occ = (HS_RECV_BOUNDS.w > 1.5) ? max(hs_o0, max((hs_o1 + hs_o2) * 0.50, min(hs_o3, hs_o4))) : (hs_o0 * 0.40 + (hs_o1 + hs_o2 + hs_o3 + hs_o4) * 0.15);\n"
                 "\t\t\t\t\t\t}\n"
                 "\t\t\t\t\t\tfloat hs_rstr = clamp(hs_occ, 0.0, 1.0) * hs_rin * clamp(HS_RECV_TINT.a, 0.0, 1.0);\n"
-                "\t\t\t\t\t\ths_res *= mix(vec3(1.0), clamp(HS_RECV_TINT.rgb, vec3(0.0), vec3(1.0)), hs_rstr * hs_ink);\n"
+                "\t\t\t\t\t\ths_res *= mix(vec3(1.0), clamp(HS_RECV_TINT.rgb, vec3(0.0), vec3(1.0)), clamp(hs_rstr * hs_ink, 0.0, 1.0));\n"
                 "\t\t\t\t\t}\n"
                 "\t\t\t\t}\n"
+                "\t\t\t\tif (HS_HD2D_PARAMS.x > 0.001) {\n"
+                "\t\t\t\t\tvec3 hs_over = max(hs_res - vec3(0.86), vec3(0.0));\n"
+                "\t\t\t\t\ths_res -= hs_over * (0.35 * min(HS_HD2D_PARAMS.x, 1.0));\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tvec3 hs_rgbCap = max(vec3(hs_a), gl_FragColor.rgb);\n"
+                "\t\t\t\tgl_FragColor.rgb = mix(gl_FragColor.rgb, min(max(hs_res, vec3(0.0)) * hs_a, hs_rgbCap), hs_effMask);\n"
                 "\t\t\t}\n"
-                "\t\t\tvec3 hs_origScaled = (hs_a > 0.001) ? (gl_FragColor.rgb * (hs_outA / hs_a)) : vec3(0.0);\n"
-                "\t\t\tgl_FragColor.rgb = mix(hs_origScaled, min(max(hs_res, vec3(0.0)) * hs_outA, vec3(hs_outA)), hs_effMask);\n"
-                "\t\t\tgl_FragColor.a = hs_outA;\n"
                 "\t\t}";
+            const std::string animBody = std::string(kAnimBodyPre) + kReliefLocalCoords + kAnimBodyPost;
             s.insert(pos, kAnimPassPre);
             pos += strlen(kAnimPassPre);
-            s.insert(pos + strlen(kAnimAnchor), kAnimBody);
+            s.insert(pos + strlen(kAnimAnchor), animBody);
             outSrc = std::move(s);
             outTag = "ANIM";
             return true;
@@ -9537,6 +9545,88 @@ static inline void FlushDeferredWorldShadowsIfPending() {
     }
 }
 
+static const std::string& GetHsCapturePpmPath() noexcept {
+    static const std::string s_path = []() -> std::string {
+        char buf[512] = {};
+        const DWORD n = GetEnvironmentVariableA("HS_CAPTURE_PPM", buf, sizeof(buf));
+        return (n > 0 && n < sizeof(buf)) ? std::string(buf, n) : std::string();
+    }();
+    return s_path;
+}
+
+static void MaybeCaptureSwapFrame() noexcept {
+    const std::string& outPath = GetHsCapturePpmPath();
+    if (outPath.empty()) return;
+    static thread_local uint32_t tl_capPollCnt = 0u;
+    if ((++tl_capPollCnt & 15u) != 0u) return;
+    const std::string goPath = outPath + ".go";
+    if (GetFileAttributesA(goPath.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+
+    using ReadPx_t = void (WINAPI*)(int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, void*);
+    using GetIv_t  = void (WINAPI*)(uint32_t, int32_t*);
+    using BindFb_t = void (WINAPI*)(uint32_t, uint32_t);
+    using PixSt_t  = void (WINAPI*)(uint32_t, int32_t);
+    const bool isNat = g_nativeGlActive.load(std::memory_order_acquire);
+    auto fnReadPx = isNat ? reinterpret_cast<ReadPx_t>(g_wglRt.ResolveGlProc("glReadPixels")) : g_origGlReadPixels;
+    if (!fnReadPx) fnReadPx = g_origGlReadPixels;
+    auto fnGetIv  = isNat ? reinterpret_cast<GetIv_t>(g_wglRt.ResolveGlProc("glGetIntegerv")) : g_fnGlGetIntegerv;
+    if (!fnGetIv) fnGetIv = g_fnGlGetIntegerv;
+    auto fnBindFb = isNat ? reinterpret_cast<BindFb_t>(g_wglRt.ResolveGlProc("glBindFramebuffer")) : g_origGlBindFramebuffer;
+    if (!fnBindFb) fnBindFb = g_origGlBindFramebuffer;
+    auto fnPixSt  = isNat ? reinterpret_cast<PixSt_t>(g_wglRt.ResolveGlProc("glPixelStorei")) : g_origGlPixelStorei;
+    if (!fnPixSt) fnPixSt = g_origGlPixelStorei;
+    if (!fnReadPx) return;
+
+    int32_t w = 0, h = 0;
+    if (g_nativeGameHwnd && IsWindow(g_nativeGameHwnd)) {
+        RECT rc{};
+        if (GetClientRect(g_nativeGameHwnd, &rc)) {
+            w = rc.right - rc.left;
+            h = rc.bottom - rc.top;
+        }
+    }
+    if ((w <= 0 || h <= 0) && fnGetIv) {
+        int32_t vp[4] = {0, 0, 0, 0};
+        fnGetIv(0x0BA2u /*GL_VIEWPORT*/, vp);
+        w = vp[2];
+        h = vp[3];
+    }
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return;
+
+    int32_t prevReadFbo = 0, prevPackAlign = 4;
+    if (fnGetIv) {
+        fnGetIv(0x8CAAu /*GL_READ_FRAMEBUFFER_BINDING*/, &prevReadFbo);
+        fnGetIv(0x0D05u /*GL_PACK_ALIGNMENT*/, &prevPackAlign);
+    }
+    if (fnBindFb && prevReadFbo != 0) fnBindFb(0x8CA8u /*GL_READ_FRAMEBUFFER*/, 0u);
+    if (fnPixSt && prevPackAlign != 1) fnPixSt(0x0D05u, 1);
+
+    std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+    fnReadPx(0, 0, w, h, 0x1908u /*GL_RGBA*/, 0x1401u /*GL_UNSIGNED_BYTE*/, buf.data());
+
+    if (fnPixSt && prevPackAlign != 1) fnPixSt(0x0D05u, prevPackAlign);
+    if (fnBindFb && prevReadFbo != 0) fnBindFb(0x8CA8u /*GL_READ_FRAMEBUFFER*/, static_cast<uint32_t>(prevReadFbo));
+
+    const std::string tmpPath = outPath + ".tmp";
+    if (FILE* fp = std::fopen(tmpPath.c_str(), "wb")) {
+        std::fprintf(fp, "P6\n%d %d\n255\n", w, h);
+        std::vector<uint8_t> row(static_cast<size_t>(w) * 3u);
+        for (int32_t y = h - 1; y >= 0; --y) {
+            const uint8_t* src = buf.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+            for (int32_t x = 0; x < w; ++x) {
+                row[x * 3 + 0] = src[x * 4 + 0];
+                row[x * 3 + 1] = src[x * 4 + 1];
+                row[x * 3 + 2] = src[x * 4 + 2];
+            }
+            std::fwrite(row.data(), 1, row.size(), fp);
+        }
+        std::fclose(fp);
+        MoveFileExA(tmpPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+        DeleteFileA(goPath.c_str());
+        LogMsg("[CAPTURE] Dumped swap backbuffer (%dx%d, prevReadFbo=%d) -> %s", w, h, prevReadFbo, outPath.c_str());
+    }
+}
+
 static inline void EnsureShadowCompositeAndBeginWrite(const hs_world_shadow::ShadowConfig& cfg) {
     if (!tl_worldShadow.NeedsCompositeOrBeginWrite(tl_curBoundFbo, cfg)) return;
     // Flush any pending OnGround LAYER_WORLD_BACKGROUND sprites FIRST so our ground shadow quad
@@ -10942,6 +11032,7 @@ static uint32_t WINAPI HookEglSwapBuffers(void* dpy, void* surface) {
     uint32_t rc = 0u;
     if (g_nativeGlActive.load(std::memory_order_acquire)) {
         tl_uiBatcher.EnsureDstProgramBound();
+        MaybeCaptureSwapFrame();
         tl_nativeGpuTimer.EndFrame();
         auto& flip = GetDxgiFlip();
         if (flip.IsActive()) {
@@ -10959,6 +11050,7 @@ static uint32_t WINAPI HookEglSwapBuffers(void* dpy, void* surface) {
         SyncTexIdPool();
         tl_texIdPool.RefillIfLow();
     } else if (g_origEglSwapBuffers) {
+        MaybeCaptureSwapFrame();
         rc = g_origEglSwapBuffers(dpy, surface);
     }
     const int64_t t1 = NowQpc();
@@ -12074,7 +12166,11 @@ static inline void PromoteConfirmedColourCubeSamplers(const hs_gpu_compat::CcPro
 static inline bool ShouldBypassHeavyDrawHooks() noexcept {
     return !g_optSpriteBatch.load(std::memory_order_relaxed) &&
            g_visualClarityGrade.load(std::memory_order_relaxed) < 2 &&
+           !g_gpuClarityActive.load(std::memory_order_relaxed) &&
            g_hd2dMasterStr.load(std::memory_order_relaxed) <= 0.001f &&
+           g_hd2dShadowDensity.load(std::memory_order_relaxed) <= 0.001f &&
+           g_hd2dPointLightCount.load(std::memory_order_relaxed) == 0u &&
+           g_hd2dWaterReflStr.load(std::memory_order_relaxed) <= 0.001f &&
            !g_lookMatcher.IsCaptureArmed() &&
            tl_ccRgbTracker.ShadowBytes() == 0u &&
            !tl_spriteBatcher.HasPending() &&
@@ -12893,10 +12989,13 @@ static void WINAPI HookGlTexImage2D(uint32_t target, int32_t level, int32_t inte
         }
     }
 
-    // 16-bit UNORM LightMap (GL_RGBA16, clamped [0,1]) upgrade inside LightMap::InitRenderTarget (Native OpenGL only)
-    // Using GL_RGBA16 (0x805B) instead of unclamped GL_RGBA16F preserves 65,536-level smooth night gradients
-    // while keeping hardware [0,1] clamping identical to vanilla RGBA8 so daytime additive point lights
-    // (e.g. Magiluminescence / Starcaller Staff) never overexpose past 1.0!
+    // 16-bit UNORM LightMap (GL_RGBA16, clamped [0,1]) upgrade inside LightMap::InitRenderTarget (Native OpenGL only).
+    // Evaluation vs GL_RGBA16F (0x881A): Klei's shaders/lighting.ksh outputs additive LIGHT_COLOUR into an
+    // additively-blended LightMap FBO, and shaders/anim.ksh / ground.ksh multiply directly by
+    // texture2D(LIGHTMAP_TEXTURE, uv).rgb without upper clamping. Using unclamped GL_RGBA16F without modifying
+    // lighting.ksh + anim.ksh/ground.ksh causes daytime/multi-light sums (e.g. Magiluminescence / Starcaller Staff)
+    // to exceed 1.0 and overexpose/blow out. GL_RGBA16 (0x805B) gives 65,536-level night smoothness while
+    // preserving hardware [0,1] clamping identical to vanilla RGBA8 (with clean fallback to RGBA8 if unsupported).
     if (tl_inLightMapRender && isNat &&
         target == 0x0DE1u && level == 0 && pixels == nullptr && width >= 128 && height >= 128 &&
         (internalformat == 0x1908 || internalformat == 0x1907 || internalformat == 0x80E1)) {
@@ -17338,6 +17437,7 @@ int LuaHyperSmoothSetShadowConfig(void* L) {
     }
     ReleaseSRWLockExclusive(&g_hd2dStateLock);
     if (changed) {
+        g_hd2dShadowDensity.store(nDen, std::memory_order_relaxed);
         g_hd2dStateGen.fetch_add(1, std::memory_order_release);
     }
     g_luaPushBoolean(L, g_worldShadowReady.load(std::memory_order_acquire) ? 1 : 0);
@@ -17410,6 +17510,7 @@ int LuaHyperSmoothSetPointLights(void* L) {
     }
     ReleaseSRWLockExclusive(&g_hd2dStateLock);
     if (changed) {
+        g_hd2dPointLightCount.store(outCnt, std::memory_order_relaxed);
         g_hd2dStateGen.fetch_add(1, std::memory_order_release);
     }
     g_luaPushNumber(L, static_cast<double>(outCnt));
@@ -17443,6 +17544,7 @@ int LuaHyperSmoothSetWaterRefl(void* L) {
     }
     ReleaseSRWLockExclusive(&g_hd2dStateLock);
     if (changed) {
+        g_hd2dWaterReflStr.store(nStr, std::memory_order_relaxed);
         g_hd2dStateGen.fetch_add(1, std::memory_order_release);
     }
     g_luaPushBoolean(L, g_waterReflReady.load(std::memory_order_relaxed) ? 1 : 0);
@@ -18884,6 +18986,9 @@ void HookLuaOpenLibs(void* L) {
         g_hd2dState.oceanPbr[3] = 0.0f;
         ReleaseSRWLockExclusive(&g_hd2dStateLock);
         g_hd2dMasterStr.store(0.0f, std::memory_order_relaxed);
+        g_hd2dShadowDensity.store(0.0f, std::memory_order_relaxed);
+        g_hd2dPointLightCount.store(0u, std::memory_order_relaxed);
+        g_hd2dWaterReflStr.store(0.0f, std::memory_order_relaxed);
         g_hd2dStateGen.fetch_add(1, std::memory_order_release);
         {
             AcquireSRWLockExclusive(&g_windLock);
@@ -19251,7 +19356,7 @@ void EnsureDefaultIni() {
         "enable_vb_pool=0\n"
         "enable_sprite_batch=0\n"
         "enable_ime_shield=1\n"
-        "ini_schema=2975\n"
+        "ini_schema=2977\n"
         "hardware_tier=auto\n"
         "\n"
         "[VISUAL]\n"
@@ -19479,8 +19584,13 @@ DWORD WINAPI WorkerProc(LPVOID) {
         WritePrivateProfileStringW(L"OPTIMIZE", L"enable_sprite_batch", L"0", g_iniPath.c_str());
         WritePrivateProfileStringW(L"OPTIMIZE", L"enable_pbo_tex_ring", L"0", g_iniPath.c_str());
         WritePrivateProfileStringW(L"OPTIMIZE", L"enable_klei_fastpath", L"0", g_iniPath.c_str());
-        WritePrivateProfileStringW(L"OPTIMIZE", L"ini_schema", L"2975", g_iniPath.c_str());
-        LogMsg("[COMPAT] Migrated legacy hypersmooth_plugin.ini (schema %d -> 2975) to 2.6-parity safe defaults.", iniSchema);
+        WritePrivateProfileStringW(L"OPTIMIZE", L"ini_schema", L"2977", g_iniPath.c_str());
+        LogMsg("[COMPAT] Migrated legacy hypersmooth_plugin.ini (schema %d -> 2977) to 2.6-parity safe defaults.", iniSchema);
+    } else if (iniSchema == 2976) {
+        // Pure Edition used ini_schema=2976 and forced hd2d_world_shaders=0; restore Studio Edition default without forcing 0.
+        WritePrivateProfileStringW(L"VISUAL", L"hd2d_world_shaders", L"1", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"ini_schema", L"2977", g_iniPath.c_str());
+        LogMsg("[COMPAT] Migrated Pure-Edition hypersmooth_plugin.ini (schema 2976 -> 2977): restored hd2d_world_shaders=1.");
     }
     bool optGlStateCache = ReadIniInt(L"OPTIMIZE", L"gl_state_cache", 0) != 0;
     bool optGlUniformCache = ReadIniInt(L"OPTIMIZE", L"gl_uniform_cache", 0) != 0;

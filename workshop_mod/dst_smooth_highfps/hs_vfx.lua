@@ -109,6 +109,8 @@ local weapon_ent = nil
 local weapon_owner = nil
 
 local last_px, last_pz = nil, nil
+local last_step_real_t = nil
+local foot_dt   = 0.0
 local acc_ember = 0.0
 local acc_mote  = 0.0
 local acc_leaf  = 0.0
@@ -117,6 +119,25 @@ local acc_fleaf = 0.0
 local swing_burst_t = 0.0
 local swing_arcane  = false
 local swing_scale   = 1.0
+
+local function GetRealNowSec()
+    local fnRealSec = rawget(G, "GetTimeRealSeconds")
+    if type(fnRealSec) == "function" then
+        local t = fnRealSec()
+        if type(t) == "number" and t == t then return t end
+    end
+    local fnRealMs = rawget(G, "GetTimeReal")
+    if type(fnRealMs) == "function" then
+        local ms = fnRealMs()
+        if type(ms) == "number" and ms == ms then return ms * 0.001 end
+    end
+    local os_lib = rawget(G, "os")
+    if type(os_lib) == "table" and type(os_lib.clock) == "function" then
+        local c = os_lib.clock()
+        if type(c) == "number" and c == c then return c end
+    end
+    return nil
+end
 
 local envelopes_ready = false
 
@@ -433,26 +454,26 @@ local function EnsureHosts()
         SafeCall(eff, "SetRadius", 1, 32)
         SafeCall(eff, "SetSortOrder", 1, 0)
 
-        -- 2: Surface sun motes
+        -- 2: Surface sun motes (no bloom pass on fine ambient dust)
         SafeCall(eff, "SetRenderResources", 2, texSnow, shAdd)
         SafeCall(eff, "SetMaxNumParticles", 2, 110)
         SafeCall(eff, "SetMaxLifetime", 2, 5.0)
         SafeCall(eff, "SetColourEnvelope", 2, "hs_vfx_mote_day_c")
         SafeCall(eff, "SetScaleEnvelope", 2, "hs_vfx_mote_day_s")
         SafeCall(eff, "SetBlendMode", 2, bmAdd)
-        SafeCall(eff, "EnableBloomPass", 2, true)
+        SafeCall(eff, "EnableBloomPass", 2, false)
         SafeCall(eff, "SetUVFrameSize", 2, 1, 1)
         SafeCall(eff, "SetDragCoefficient", 2, 0.02)
         SafeCall(eff, "SetRadius", 2, 28)
 
-        -- 3: Cave bioluminescent spores
+        -- 3: Cave bioluminescent spores (no bloom pass on fine ambient spores)
         SafeCall(eff, "SetRenderResources", 3, texSnow, shAdd)
         SafeCall(eff, "SetMaxNumParticles", 3, 110)
         SafeCall(eff, "SetMaxLifetime", 3, 5.2)
         SafeCall(eff, "SetColourEnvelope", 3, "hs_vfx_mote_cave_c")
         SafeCall(eff, "SetScaleEnvelope", 3, "hs_vfx_mote_cave_s")
         SafeCall(eff, "SetBlendMode", 3, bmAdd)
-        SafeCall(eff, "EnableBloomPass", 3, true)
+        SafeCall(eff, "EnableBloomPass", 3, false)
         SafeCall(eff, "SetUVFrameSize", 3, 1, 1)
         SafeCall(eff, "SetDragCoefficient", 3, 0.02)
         SafeCall(eff, "SetRadius", 3, 28)
@@ -712,27 +733,39 @@ end
 HS_VFX = {}
 
 function HS_VFX.ApplyConfig(fire_embers, ambient_motes, footsteps, combat_on, combat_vfx)
+    local prev_fire   = cfg.fire_embers > 0.005
+    local prev_mote   = cfg.ambient_motes > 0.005
+    local prev_foot   = cfg.footsteps > 0.005
+    local prev_combat = cfg.combat_on and cfg.combat_vfx > 0.005
+
     cfg.fire_embers   = Clamp(fire_embers or 0.0, 0.0, 1.5)
     cfg.ambient_motes = Clamp(ambient_motes or 0.0, 0.0, 1.5)
     cfg.footsteps     = Clamp(footsteps or 0.0, 0.0, 1.5)
     cfg.combat_on     = (combat_on == true)
     cfg.combat_vfx    = Clamp(combat_vfx or 0.0, 0.0, 1.5)
-    if cfg.fire_embers <= 0.005 then
+
+    local want_fire   = cfg.fire_embers > 0.005
+    local want_mote   = cfg.ambient_motes > 0.005
+    local want_foot   = cfg.footsteps > 0.005
+    local want_combat = cfg.combat_on and cfg.combat_vfx > 0.005
+
+    if not want_fire and prev_fire then
         ClearHostEmitters(atmo_ent, 0, 1)
     end
-    if cfg.ambient_motes <= 0.005 then
+    if not want_mote and prev_mote then
         ClearHostEmitters(atmo_ent, 2, 4)
     end
-    if cfg.footsteps <= 0.005 then
+    if not want_foot and prev_foot then
         ClearHostEmitters(foot_ent, 0, 3)
+        last_px, last_pz = nil, nil
+        foot_dt = 0.0
     end
-    if not (cfg.combat_on and cfg.combat_vfx > 0.005) then
+    if not want_combat and prev_combat then
         swing_burst_t = 0.0
         ClearHostEmitters(combat_ent, 0, 4)
         ClearHostEmitters(weapon_ent, 0, 1)
     end
-    if (cfg.fire_embers > 0.005 or cfg.ambient_motes > 0.005 or cfg.footsteps > 0.005
-        or (cfg.combat_on and cfg.combat_vfx > 0.005)) then
+    if want_fire or want_mote or want_foot or want_combat then
         if rawget(G, "ThePlayer") ~= nil then
             EnsureHosts()
         end
@@ -878,21 +911,45 @@ function HS_VFX.StepTick(dt_override)
     local want_swing  = swing_burst_t > 0.001 and cfg.combat_on and cfg.combat_vfx > 0.005
     if not (want_fire or want_mote or want_foot or want_swing) then
         last_px, last_pz = nil, nil
+        foot_dt = 0.0
+        last_step_real_t = nil
+        return
+    end
+
+    local fnPaused = rawget(G, "IsPaused")
+    if type(fnPaused) == "function" and fnPaused() == true then
+        last_step_real_t = GetRealNowSec()
         return
     end
 
     local player = rawget(G, "ThePlayer")
     if not IsValidEnt(player) then
         last_px, last_pz = nil, nil
+        foot_dt = 0.0
+        last_step_real_t = nil
         return
     end
     local px, py, pz = SafePos(player)
     if px == nil then return end
 
-    local sim = rawget(G, "TheSim")
     local dt = dt_override
     if type(dt) ~= "number" or dt <= 0 then
-        dt = (sim ~= nil and type(sim.GetTickTime) == "function") and sim:GetTickTime() or (1.0 / 30.0)
+        local now_t = GetRealNowSec()
+        if now_t ~= nil then
+            if last_step_real_t ~= nil then
+                dt = now_t - last_step_real_t
+                last_step_real_t = now_t
+                if dt <= 0.0001 then
+                    return
+                end
+            else
+                last_step_real_t = now_t
+                dt = 1.0 / 60.0
+            end
+        else
+            local sim = rawget(G, "TheSim")
+            dt = (sim ~= nil and type(sim.GetTickTime) == "function") and sim:GetTickTime() or (1.0 / 30.0)
+        end
     end
     if dt > 0.1 then dt = 0.1 end
 
@@ -993,87 +1050,100 @@ function HS_VFX.StepTick(dt_override)
     if want_foot and IsValidEnt(foot_ent) and foot_ent.VFXEffect ~= nil then
         local visible = (player.entity == nil or type(player.entity.IsVisible) ~= "function" or player.entity:IsVisible() == true)
         if last_px ~= nil and visible then
+            foot_dt = foot_dt + dt
             local vx = px - last_px
             local vz = pz - last_pz
             local dist = math.sqrt(vx * vx + vz * vz)
-            -- Ignore teleports (dist > 2.5 in 1 tick) and idle micro-jitter (dist < 0.035)
-            if dist >= 0.035 and dist < 2.5 then
-                local move = Clamp(dist * 5.2, 0.0, 1.0)
-                local on_land = true
-                local tile = nil
-                if world ~= nil and world.Map ~= nil then
-                    if type(world.Map.IsVisualGroundAtPoint) == "function" then
-                        on_land = world.Map:IsVisualGroundAtPoint(px, 0, pz) == true
-                    elseif type(world.Map.IsPassableAtPoint) == "function" then
-                        on_land = world.Map:IsPassableAtPoint(px, 0, pz) == true
-                    end
-                    if type(world.Map.GetTileAtPoint) == "function" then
-                        tile = world.Map:GetTileAtPoint(px, 0, pz)
-                    end
-                end
-                if on_land then
-                    local eff = foot_ent.VFXEffect
-                    local nx, nz = -vx / dist, -vz / dist -- kick slightly backward behind heels
-                    local snow_lvl = (wstate ~= nil and type(wstate.snowlevel) == "number") and wstate.snowlevel or 0.0
-                    local is_rain  = (wstate ~= nil and wstate.israining == true)
-                    local is_snow  = (not is_cave) and snow_lvl > 0.20
-
-                    local pps = (is_snow and 15.0 or (is_rain and 14.0 or 10.5)) * move * cfg.footsteps
-                    acc_foot = acc_foot + dt * pps
-                    local emitted_n = 0
-                    while acc_foot >= 1.0 and emitted_n < 3 do
-                        acc_foot = acc_foot - 1.0
-                        emitted_n = emitted_n + 1
-                        local sx = nx * 0.22 + RandRange(-0.24, 0.24)
-                        local sz = nz * 0.22 + RandRange(-0.24, 0.24)
-                        if is_snow then
-                            SafeCall(eff, "AddParticle", 1,
-                                RandRange(0.75, 1.35),
-                                sx, 0.12, sz,
-                                nx * RandRange(0.015, 0.045) + RandRange(-0.02, 0.02),
-                                RandRange(0.028, 0.058),
-                                nz * RandRange(0.015, 0.045) + RandRange(-0.02, 0.02))
-                        elseif is_rain then
-                            SafeCall(eff, "AddParticle", 2,
-                                RandRange(0.35, 0.65),
-                                sx, 0.10, sz,
-                                nx * RandRange(0.025, 0.060) + RandRange(-0.028, 0.028),
-                                RandRange(0.042, 0.078),
-                                nz * RandRange(0.025, 0.060) + RandRange(-0.028, 0.028))
-                        else
-                            SafeCall(eff, "AddRotatingParticleUV", 0,
-                                RandRange(0.55, 1.05),
-                                sx, 0.10, sz,
-                                nx * RandRange(0.010, 0.028) + RandRange(-0.015, 0.015),
-                                RandRange(0.008, 0.022),
-                                nz * RandRange(0.010, 0.028) + RandRange(-0.015, 0.015),
-                                math.random() * 360, RandRange(-2.0, 2.0),
-                                math.random(0, 3) * 0.25, 0)
+            -- Evaluate at >= ~30Hz sim cadence (or immediately when displacement >= 0.035) so 240Hz frames accumulate properly
+            if dist >= 0.035 or foot_dt >= 0.033 then
+                local step_dt = math.max(foot_dt, 1e-4)
+                local speed = dist / step_dt
+                -- Ignore teleports (dist >= 2.5) and idle micro-jitter (speed < 1.05 units/s)
+                if dist >= 0.035 and dist < 2.5 and speed >= 1.05 then
+                    local move = Clamp(speed * (5.2 / 30.0), 0.0, 1.0)
+                    local on_land = true
+                    local tile = nil
+                    if world ~= nil and world.Map ~= nil then
+                        if type(world.Map.IsVisualGroundAtPoint) == "function" then
+                            on_land = world.Map:IsVisualGroundAtPoint(px, 0, pz) == true
+                        elseif type(world.Map.IsPassableAtPoint) == "function" then
+                            on_land = world.Map:IsPassableAtPoint(px, 0, pz) == true
                         end
-                        stats.foot_emitted = stats.foot_emitted + 1
+                        if type(world.Map.GetTileAtPoint) == "function" then
+                            tile = world.Map:GetTileAtPoint(px, 0, pz)
+                        end
                     end
+                    if on_land then
+                        local eff = foot_ent.VFXEffect
+                        local nx, nz = -vx / dist, -vz / dist -- kick slightly backward behind heels
+                        local snow_lvl = (wstate ~= nil and type(wstate.snowlevel) == "number") and wstate.snowlevel or 0.0
+                        local is_rain  = (wstate ~= nil and wstate.israining == true)
+                        local is_snow  = (not is_cave) and snow_lvl > 0.20
 
-                    -- Occasional grass/leaf rustle when running on verdant turf
-                    if (not is_snow) and (not is_cave) and IsGrassOrForestTile(tile) then
-                        acc_fleaf = acc_fleaf + dt * (1.8 * move * cfg.footsteps)
-                        if acc_fleaf >= 1.0 then
-                            acc_fleaf = acc_fleaf - 1.0
-                            SafeCall(eff, "AddRotatingParticleUV", 3,
-                                RandRange(1.0, 1.7),
-                                nx * 0.25 + RandRange(-0.28, 0.28), 0.22, nz * 0.25 + RandRange(-0.28, 0.28),
-                                nx * RandRange(0.02, 0.05) + RandRange(-0.025, 0.025),
-                                RandRange(0.028, 0.052),
-                                nz * RandRange(0.02, 0.05) + RandRange(-0.025, 0.025),
-                                math.random() * 360, RandRange(-5.0, 5.0),
-                                math.random(0, 7) * 0.125, 0)
+                        local pps = (is_snow and 15.0 or (is_rain and 14.0 or 10.5)) * move * cfg.footsteps
+                        acc_foot = acc_foot + step_dt * pps
+                        local emitted_n = 0
+                        while acc_foot >= 1.0 and emitted_n < 3 do
+                            acc_foot = acc_foot - 1.0
+                            emitted_n = emitted_n + 1
+                            local sx = nx * 0.22 + RandRange(-0.24, 0.24)
+                            local sz = nz * 0.22 + RandRange(-0.24, 0.24)
+                            if is_snow then
+                                SafeCall(eff, "AddParticle", 1,
+                                    RandRange(0.75, 1.35),
+                                    sx, 0.12, sz,
+                                    nx * RandRange(0.015, 0.045) + RandRange(-0.02, 0.02),
+                                    RandRange(0.028, 0.058),
+                                    nz * RandRange(0.015, 0.045) + RandRange(-0.02, 0.02))
+                            elseif is_rain then
+                                SafeCall(eff, "AddParticle", 2,
+                                    RandRange(0.35, 0.65),
+                                    sx, 0.10, sz,
+                                    nx * RandRange(0.025, 0.060) + RandRange(-0.028, 0.028),
+                                    RandRange(0.042, 0.078),
+                                    nz * RandRange(0.025, 0.060) + RandRange(-0.028, 0.028))
+                            else
+                                SafeCall(eff, "AddRotatingParticleUV", 0,
+                                    RandRange(0.55, 1.05),
+                                    sx, 0.10, sz,
+                                    nx * RandRange(0.010, 0.028) + RandRange(-0.015, 0.015),
+                                    RandRange(0.008, 0.022),
+                                    nz * RandRange(0.010, 0.028) + RandRange(-0.015, 0.015),
+                                    math.random() * 360, RandRange(-2.0, 2.0),
+                                    math.random(0, 3) * 0.25, 0)
+                            end
                             stats.foot_emitted = stats.foot_emitted + 1
                         end
+
+                        -- Occasional grass/leaf rustle when running on verdant turf
+                        if (not is_snow) and (not is_cave) and IsGrassOrForestTile(tile) then
+                            acc_fleaf = acc_fleaf + step_dt * (1.8 * move * cfg.footsteps)
+                            if acc_fleaf >= 1.0 then
+                                acc_fleaf = acc_fleaf - 1.0
+                                SafeCall(eff, "AddRotatingParticleUV", 3,
+                                    RandRange(1.0, 1.7),
+                                    nx * 0.25 + RandRange(-0.28, 0.28), 0.22, nz * 0.25 + RandRange(-0.28, 0.28),
+                                    nx * RandRange(0.02, 0.05) + RandRange(-0.025, 0.025),
+                                    RandRange(0.028, 0.052),
+                                    nz * RandRange(0.02, 0.05) + RandRange(-0.025, 0.025),
+                                    math.random() * 360, RandRange(-5.0, 5.0),
+                                    math.random(0, 7) * 0.125, 0)
+                                stats.foot_emitted = stats.foot_emitted + 1
+                            end
+                        end
                     end
                 end
+                last_px, last_pz = px, pz
+                foot_dt = 0.0
             end
+        else
+            last_px, last_pz = px, pz
+            foot_dt = 0.0
         end
+    else
+        last_px, last_pz = nil, nil
+        foot_dt = 0.0
     end
-    last_px, last_pz = px, pz
 
     -- -------------------------------------------------------------------------
     -- 4. Brief Weapon-Tip FollowSymbol("swap_object") Glint Burst on Strike
@@ -1122,6 +1192,8 @@ function HS_VFX.Shutdown()
     weapon_owner = nil
     bound_world_vfx = nil
     last_px, last_pz = nil, nil
+    last_step_real_t = nil
+    foot_dt = 0.0
     swing_burst_t = 0.0
 end
 

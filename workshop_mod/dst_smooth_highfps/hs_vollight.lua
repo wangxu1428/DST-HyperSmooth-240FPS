@@ -120,6 +120,7 @@ local cur_cloud_str   = 0.0
 local cur_canopy_str  = 0.0
 
 local stream_timer       = 99.0
+local disarmed_idle      = false
 local edge_fog_acc       = 0.0
 local ground_fog_acc     = 0.0
 local fog_scan_phase     = 0
@@ -955,52 +956,76 @@ end
 HS_VOLLIGHT = {}
 
 function HS_VOLLIGHT.ApplyConfig(lightrays, cloud_shade, canopy_shade, edge_fog, ground_fog, lightrays_all)
-    cfg.lightrays    = Clamp(lightrays or 0.0, 0.0, 1.5)
-    cfg.cloud_shade  = Clamp(cloud_shade or 0.0, 0.0, 1.5)
-    cfg.canopy_shade = Clamp(canopy_shade or 0.0, 0.0, 1.5)
-    if edge_fog ~= nil then
-        cfg.edge_fog = Clamp(edge_fog, 0.0, 1.5)
-    end
-    if ground_fog ~= nil then
-        cfg.ground_fog = Clamp(ground_fog, 0.0, 1.5)
-    end
+    local EPS = 1e-4
+    local prev_lightrays = cfg.lightrays
+    local prev_cloud     = cfg.cloud_shade
+    local prev_canopy    = cfg.canopy_shade
+    local prev_edge      = cfg.edge_fog
+    local prev_ground    = cfg.ground_fog
+    local prev_all       = cfg.lightrays_all
+    local prev_any_on    = (prev_lightrays > 0.005 or prev_cloud > 0.005 or prev_canopy > 0.005
+        or prev_edge > 0.005 or prev_ground > 0.005)
+
+    local new_lightrays = Clamp(lightrays or 0.0, 0.0, 1.5)
+    local new_cloud     = Clamp(cloud_shade or 0.0, 0.0, 1.5)
+    local new_canopy    = Clamp(canopy_shade or 0.0, 0.0, 1.5)
+    local new_edge      = (edge_fog ~= nil) and Clamp(edge_fog, 0.0, 1.5) or prev_edge
+    local new_ground    = (ground_fog ~= nil) and Clamp(ground_fog, 0.0, 1.5) or prev_ground
+    local new_all       = prev_all
     if lightrays_all ~= nil then
-        local want_all = (lightrays_all == true) or (type(lightrays_all) == "number" and lightrays_all > 0.5)
-        if cfg.lightrays_all and not want_all then
-            ClearNonForestRays()
-        end
-        cfg.lightrays_all = want_all
+        new_all = (lightrays_all == true) or (type(lightrays_all) == "number" and lightrays_all > 0.5)
     end
+
+    local changed = (math.abs(new_lightrays - prev_lightrays) > EPS)
+        or (math.abs(new_cloud - prev_cloud) > EPS)
+        or (math.abs(new_canopy - prev_canopy) > EPS)
+        or (math.abs(new_edge - prev_edge) > EPS)
+        or (math.abs(new_ground - prev_ground) > EPS)
+        or (new_all ~= prev_all)
+
+    cfg.lightrays    = new_lightrays
+    cfg.cloud_shade  = new_cloud
+    cfg.canopy_shade = new_canopy
+    cfg.edge_fog     = new_edge
+    cfg.ground_fog   = new_ground
+    if prev_all and not new_all then
+        ClearNonForestRays()
+    end
+    cfg.lightrays_all = new_all
 
     local any_on = (cfg.lightrays > 0.005 or cfg.cloud_shade > 0.005 or cfg.canopy_shade > 0.005
         or cfg.edge_fog > 0.005 or cfg.ground_fog > 0.005)
     if not any_on then
-        ClearAllRays()
-        ClearShadeHandles(cloud_handles, cloud_shade_type)
-        ClearShadeHandles(canopy_handles, canopy_shade_type)
-        DestroyFogHost()
-        stats.active_clouds = 0
-        stats.active_canopy = 0
-        cur_ray_alpha = 0.0
-        cur_cloud_str = 0.0
-        cur_canopy_str = 0.0
-        stats.ray_alpha = 0.0
-        stats.cloud_str = 0.0
-        stats.canopy_str = 0.0
-        local SR = rawget(G, "ShadeRenderer")
-        DisarmShadeType(SR, cloud_shade_type, true)
-        DisarmShadeType(SR, canopy_shade_type, false)
+        if prev_any_on or not disarmed_idle then
+            ClearAllRays()
+            ClearShadeHandles(cloud_handles, cloud_shade_type)
+            ClearShadeHandles(canopy_handles, canopy_shade_type)
+            DestroyFogHost()
+            stats.active_clouds = 0
+            stats.active_canopy = 0
+            cur_ray_alpha = 0.0
+            cur_cloud_str = 0.0
+            cur_canopy_str = 0.0
+            stats.ray_alpha = 0.0
+            stats.cloud_str = 0.0
+            stats.canopy_str = 0.0
+            local SR = rawget(G, "ShadeRenderer")
+            DisarmShadeType(SR, cloud_shade_type, true)
+            DisarmShadeType(SR, canopy_shade_type, false)
+            disarmed_idle = true
+        end
         return
     end
+    disarmed_idle = false
 
-    if cfg.cloud_shade <= 0.005 then
+    if cfg.cloud_shade <= 0.005 and (prev_cloud > 0.005 or stats.active_clouds > 0) then
         ClearShadeHandles(cloud_handles, cloud_shade_type)
         stats.active_clouds = 0
         cur_cloud_str = 0.0
         stats.cloud_str = 0.0
         DisarmShadeType(rawget(G, "ShadeRenderer"), cloud_shade_type, true)
     end
-    if cfg.canopy_shade <= 0.005 then
+    if cfg.canopy_shade <= 0.005 and (prev_canopy > 0.005 or stats.active_canopy > 0) then
         ClearShadeHandles(canopy_handles, canopy_shade_type)
         stats.active_canopy = 0
         cur_canopy_str = 0.0
@@ -1008,7 +1033,7 @@ function HS_VOLLIGHT.ApplyConfig(lightrays, cloud_shade, canopy_shade, edge_fog,
         DisarmShadeType(rawget(G, "ShadeRenderer"), canopy_shade_type, false)
     end
 
-    if cfg.edge_fog <= 0.005 and cfg.ground_fog <= 0.005 then
+    if cfg.edge_fog <= 0.005 and cfg.ground_fog <= 0.005 and (prev_edge > 0.005 or prev_ground > 0.005 or IsValidEnt(fog_ent)) then
         DestroyFogHost()
     end
 
@@ -1021,8 +1046,11 @@ function HS_VOLLIGHT.ApplyConfig(lightrays, cloud_shade, canopy_shade, edge_fog,
                 shade_globally_nudged = true
             end
         end
+        local ctrl_was_valid = IsValidEnt(ctrl_ent)
         EnsureController()
-        stream_timer = 99.0 -- immediate refresh on slider change
+        if changed or (not prev_any_on) or (not ctrl_was_valid) then
+            stream_timer = 99.0 -- immediate refresh only when config changes or newly enabled
+        end
     end
 end
 
@@ -1227,6 +1255,7 @@ function HS_VOLLIGHT.Shutdown()
     last_stream_x = nil
     last_stream_z = nil
     stream_timer = 99.0
+    disarmed_idle = false
     if IsValidEnt(ctrl_ent) and type(ctrl_ent.Remove) == "function" then
         pcall(ctrl_ent.Remove, ctrl_ent)
     end

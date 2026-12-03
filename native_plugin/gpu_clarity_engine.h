@@ -6,12 +6,12 @@
 //     - Grade 0 (Vanilla):   0.00ms, zero allocations.
 //     - Grade 1 (清晰/HD):    Native 16xAF + MipBias + 1.0x LM + Unchoked BCAS.
 //     - Grade 2 (超清/UltraHD): 2-Pass RGBA16F Compute @ 1x Native Screen
-//         -> Pass 1: Edge-Directed 2D AA + Anime4K Gradient-Guided Ink Push
-//         -> Pass 2: Shared-Memory FidelityFX CAS + Dual-Scale Edge-Preserving Local Clarity
+//         -> Pass 1: Edge-Directed 2D Tangent AA (zero morphological ink binarization)
+//         -> Pass 2: Single Anti-Ringing Shared-Memory FidelityFX CAS (gain <= 1.8, noise_floor = 0.03) + TPDF Dither
 //     - Grade 3 (蓝光/BluRay):  3-Pass Virtual-4K RGBA16F Compute
-//         -> Pass A: 2x Virtual-4K Anisotropic EASU + Sub-Pixel Ink Tightening
-//         -> Pass B: 4x4 Lanczos-2 Super-Sampled Downsample -> RGBA16F
-//         -> Pass C: Shared-Memory Dual-Band Clarity + Crystal Vibrance + TPDF Dither
+//         -> Pass A: 2x Virtual-4K Anisotropic EASU Reconstruction (strict anti-ringing)
+//         -> Pass B: 4x4 Lanczos-2 Super-Sampled Resolve -> RGBA16F (zero stacked sharpening)
+//         -> Pass C: Single Anti-Ringing Shared-Memory FidelityFX CAS (gain <= 1.8, noise_floor = 0.03) + TPDF Dither
 //   Strict Guarantees:
 //     - ZERO UI/HUD/Font/cursor corruption (runs strictly pre-UI on live screen backbuffer).
 //     - Zero barrier deadlock on odd resolutions (e.g. 2560x1377) via unconditional barrier().
@@ -194,8 +194,7 @@ struct KnownGlState {
 // -----------------------------------------------------------------------------
 // Shader 1 (Grade 2 · Pass 1): uSrc (RGBA8) -> uWork (RGBA16F @ WxH)
 //   - Shared-Memory 18x18 Tile Cooperative Load (7.1x fewer texture fetches!)
-//   - Local Structure-Tensor Edge-Directed 2D Tangent AA
-//   - Anime4K-Style Gradient-Guided Ink Thinning / Morphological Shock Push
+//   - Local Structure-Tensor Edge-Directed 2D Tangent AA (no morphological ink binarization)
 // -----------------------------------------------------------------------------
 inline constexpr const char* kCsUltraPre1xBody = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -204,7 +203,7 @@ layout(binding = 0) uniform sampler2D uSrc;
 layout(DST_WORK_FMT, binding = 0) writeonly uniform image2D uWork;
 
 uniform vec4 uParams; // (w, h, invW, invH)
-uniform vec4 uTune;   // (strength, aaWeight, inkThin, unused)
+uniform vec4 uTune;   // (strength, aaWeight, unused, unused)
 
 shared vec4 sTile[18][18];
 
@@ -266,7 +265,7 @@ void main() {
     float strength = clamp(uTune.x, 0.0, 1.5);
     vec3 rgb = cC.rgb;
 
-    // 1. Edge-Directed 2D Tangent AA (smooths oblique stairsteps without cross-edge blur)
+    // Edge-Directed 2D Tangent AA (smooths oblique stairsteps without cross-edge blur or particle binarization)
     if (coh > 0.32 && grad > 0.035 && uTune.y > 0.001) {
         float nLen = sqrt(max(gx * gx + gy * gy, 1e-12));
         vec2 tangent = vec2(-gy, gx) / nLen;
@@ -285,33 +284,6 @@ void main() {
         }
     }
 
-    // 2. Anime4K-Style Gradient-Guided Ink Push (tightens 2-3px blurry charcoal strokes into 1px crisp vector ink)
-    float inkStr = clamp(uTune.z, 0.0, 1.5) * strength;
-    if (inkStr > 0.001) {
-        vec3 darkCol = cC.rgb; float lMin = mc;
-        vec3 brightCol = cC.rgb; float lMax = mc;
-        #define TRACK_PX(c, l) \
-            if ((l) < lMin) { lMin = (l); darkCol = (c); } \
-            if ((l) > lMax) { lMax = (l); brightCol = (c); }
-        TRACK_PX(rgbTL, tl); TRACK_PX(rgbN,  tc); TRACK_PX(rgbTR, tr);
-        TRACK_PX(rgbW,  ml);                      TRACK_PX(rgbE,  mr);
-        TRACK_PX(rgbBL, bl); TRACK_PX(rgbS,  bc); TRACK_PX(rgbBR, br);
-        #undef TRACK_PX
-
-        float span = lMax - lMin;
-        if (span > 0.075) {
-            float lMid = 0.5 * (lMin + lMax);
-            float edgeGate = smoothstep(0.075, 0.24, span) * smoothstep(0.18, 0.55, coh);
-            if (mc <= lMid && lMin < 0.42) {
-                float wDark = clamp(0.42 * inkStr * edgeGate * (1.0 - smoothstep(0.0, 0.42, mc)), 0.0, 0.55);
-                rgb = mix(rgb, darkCol, wDark);
-            } else if (mc > lMid && lMin < 0.36) {
-                float wBright = clamp(0.28 * inkStr * edgeGate * smoothstep(0.04, 0.25, lMax - mc), 0.0, 0.36);
-                rgb = mix(rgb, brightCol, wBright);
-            }
-        }
-    }
-
     imageStore(uWork, gid, vec4(clamp(rgb, 0.0, 1.0), cC.a));
 }
 )GLSL";
@@ -319,8 +291,7 @@ void main() {
 // -----------------------------------------------------------------------------
 // Shader 2 (Grade 3 · Pass A): uSrc (RGBA8) -> uHi (RGB10_A2 @ 2W x 2H)
 //   - Shared-Memory 12x12 Tile Cooperative Load (21.3x fewer texture fetches + 12x fewer Luma!)
-//   - 12-Tap Anisotropic EASU Virtual-4K Reconstruction (division-free inner taps)
-//   - Sub-Pixel Ink Stroke Tightening in 2x Space
+//   - 12-Tap Anisotropic EASU Virtual-4K Reconstruction (strict min4/max4 anti-ringing, no ink binarization)
 // -----------------------------------------------------------------------------
 inline constexpr const char* kCsBluRayUpscale2xBody = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -470,7 +441,7 @@ void main() {
     float sAlong    = 1.0 + 1.35 * len * aniso;
     float clpMax    = mix(4.0, 2.75, len);
     float invClpMax = 1.0 / max(clpMax, 1e-4);
-    float negBoost  = mix(0.85, 1.45, len) * clamp(strength, 0.35, 1.4);
+    float negBoost  = mix(0.75, 1.00, len) * clamp(strength, 0.35, 1.0);
     vec2  dVec      = nDir * sAcross;
     vec2  tVec      = nTan / sAlong;
 
@@ -490,26 +461,8 @@ void main() {
 
     vec3 rgb = (abs(wSum) > 1e-5) ? (acc / wSum) : mix(mix(f, g, fp.x), mix(j, k, fp.x), fp.y);
 
-    // Relaxed clamp keeps EASU negative-lobe acutance intact while eliminating hard ringing
-    rgb = clamp(rgb, clamp(min4 - 0.025, 0.0, 1.0), max4);
-
-    // Sub-pixel Virtual-4K ink stroke tightening (dark-side sharpen + bright-side bleed cleanup)
-    float y4    = Luma(rgb);
-    float maxY  = Luma(max4);
-    float minY  = Luma(min4);
-    float span4 = maxY - minY;
-    if (uTune.z > 0.001 && span4 > 0.07) {
-        float mid4 = 0.5 * (minY + maxY);
-        if (y4 <= mid4 && minY < 0.44) {
-            float inkPush = smoothstep(0.07, 0.26, span4) * (1.0 - smoothstep(0.0, 0.44, y4));
-            float wDark = clamp(inkPush * 0.40 * uTune.z * strength, 0.0, 0.52);
-            rgb = mix(rgb, min4, wDark);
-        } else if (y4 > mid4 && minY < 0.38) {
-            float cleanPush = smoothstep(0.07, 0.26, span4) * smoothstep(0.03, 0.24, maxY - y4);
-            float wBright = clamp(cleanPush * 0.26 * uTune.z * strength, 0.0, 0.32);
-            rgb = mix(rgb, max4, wBright);
-        }
-    }
+    // Strict min4/max4 anti-ringing clamp (zero undershoot/halo & zero ink binarization on small embers)
+    rgb = clamp(rgb, min4, max4);
 
     float a = mix(mix(f4.a, g4.a, fp.x), mix(j4.a, k4.a, fp.x), fp.y);
     imageStore(uHi, gid, vec4(clamp(rgb, 0.0, 1.0), clamp(a, 0.0, 1.0)));
@@ -519,7 +472,7 @@ void main() {
 // -----------------------------------------------------------------------------
 // Shader 3 (Grade 3 · Pass B): uHi (RGB10_A2 @ 2W x 2H) -> uWork (RGBA16F @ W x H)
 //   - Shared-Memory 34x34 Tile Cooperative Load (3.54x fewer texture fetches!)
-//   - Precomputed Constant 4x4 Lanczos-2 Super-Sampled Resolve (0 sin/div/loop!)
+//   - Precomputed Constant 4x4 Lanczos-2 Super-Sampled Resolve (zero stacked sharpening)
 // -----------------------------------------------------------------------------
 inline constexpr const char* kCsBluRayResolve1xBody = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -528,7 +481,7 @@ layout(binding = 0) uniform sampler2D uHi;
 layout(DST_WORK_FMT, binding = 0) writeonly uniform image2D uWork;
 
 uniform vec4 uOutSize; // (w, h, invW, invH)
-uniform vec4 uTune;    // (strength, microDetail, unused, unused)
+uniform vec4 uTune;    // (strength, unused, unused, unused)
 
 shared vec4 sHi[34][35];
 
@@ -577,11 +530,8 @@ void main() {
     vec3 max2x2 = max(max(s00.rgb, s10.rgb), max(s01.rgb, s11.rgb));
     float aSum  = s00.a + s10.a + s01.a + s11.a;
 
-    float strength = clamp(uTune.x, 0.0, 1.5);
-    vec3 ringAvg   = (eSum + kSum) * (1.0 / 12.0);
-    vec3 detail    = down - ringAvg;
-    vec3 crisp     = down + detail * clamp(0.22 * uTune.y * strength, 0.0, 0.32);
-    vec3 rgb       = clamp(crisp, clamp(min2x2 - 0.035, 0.0, 1.0), clamp(max2x2 + 0.012, 0.0, 1.0));
+    // Pure anti-aliased Lanczos-2 resolve clamped strictly within 2x2 neighborhood (single CAS runs in Pass C)
+    vec3 rgb = clamp(down, min2x2, max2x2);
 
     imageStore(uWork, gid, vec4(rgb, clamp(aSum * 0.25, 0.0, 1.0)));
 }
@@ -590,9 +540,8 @@ void main() {
 // -----------------------------------------------------------------------------
 // Shader 4 (Shared Final Stage · Grade 2 & Grade 3):
 //   uWork (RGBA16F @ WxH) -> uOut (RGBA8 @ WxH)
-//   - Band 1: Shared-Memory 18x18 vec4 Tile FidelityFX-Style Luma CAS + 9-Tap Micro-Detail
-//   - Band 2: Edge-Preserving Dual-Radius (r=2.5px + r=6.5px) Local Clarity
-//   - Perceptual Color Scaling + Crystal Vibrance + 8-bit TPDF Anti-Banding Dither
+//   - Single Anti-Ringing Shared-Memory FidelityFX CAS Clarity Layer (gain <= 1.8, noise_floor = 0.03)
+//   - Single-Layer 8-bit TPDF IGN Anti-Banding Dither (PS_VISUAL_FINAL leaves dither=0 when GpuClarity active)
 // -----------------------------------------------------------------------------
 inline constexpr const char* kCsClarityFinish1xBody = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -601,7 +550,7 @@ layout(binding = 0) uniform sampler2D uWork;
 layout(rgba8, binding = 0) writeonly uniform image2D uOut;
 
 uniform vec4 uOutSize; // (w, h, invW, invH)
-uniform vec4 uTune;    // (fineCasStr, localClarityStr, vibranceBoost, ditherStr)
+uniform vec4 uTune;    // (fineCasStr, unused, unused, ditherStr)
 
 shared vec4 sTile[18][19];
 
@@ -630,8 +579,8 @@ void main() {
     int lx = int(gl_LocalInvocationID.x) + 1;
     int ly = int(gl_LocalInvocationID.y) + 1;
 
-    vec4 c4    = sTile[ly][lx];
-    vec3 c     = c4.rgb;
+    vec4 c4     = sTile[ly][lx];
+    vec3 c      = c4.rgb;
     float yOrig = Luma(c);
 
     float yNW = Luma(sTile[ly - 1][lx - 1].rgb);
@@ -643,58 +592,22 @@ void main() {
     float yS  = Luma(sTile[ly + 1][lx    ].rgb);
     float ySE = Luma(sTile[ly + 1][lx + 1].rgb);
 
-    // Band 1: Shared-memory FidelityFX-style luma CAS + 9-tap high-pass
+    // Single Anti-Ringing FidelityFX CAS Clarity Layer (noise_floor = 0.03, gain <= 1.80)
     float yMin = min(yOrig, min(min(yN, yS), min(yE, yW)));
     float yMax = max(yOrig, max(max(yN, yS), max(yE, yW)));
+    float span = yMax - yMin;
     float amp  = sqrt(clamp(min(yMin, 1.0 - yMax) / max(yMax, 0.08), 0.0, 1.0));
     float hp   = yOrig - (0.15 * (yN + yS + yE + yW) + 0.10 * (yNW + yNE + ySW + ySE));
-    float nGate = smoothstep(0.010, 0.038, yMax - yMin);
-    float posCap = mix(0.068, 0.032, smoothstep(0.22, 0.60, yMax - yMin));
-    float fineDelta = clamp(hp * (1.25 + 1.15 * amp) * uTune.x * nGate, -0.15, posCap);
-    float yFine = clamp(yOrig + fineDelta, 0.0, 1.0);
+    float nGate = smoothstep(0.03, 0.075, span);
+    float casGain = min((0.90 + 0.65 * amp) * clamp(uTune.x, 0.0, 1.25), 1.80);
+    float fineDelta = hp * casGain * nGate;
+    float loLim = max(0.0, yMin - min(span * 0.18, 0.035));
+    float hiLim = min(1.0, yMax + min(span * 0.12, 0.025));
+    float yFine = clamp(yOrig + fineDelta, loLim, hiLim);
 
-    // Band 2: Edge-preserving dual-radius (r=2.5px + r=6.5px) local clarity via HW bilinear taps
-    float clarityDelta = 0.0;
-    if (uTune.y > 0.001) {
-        vec2 uv = (vec2(gid) + 0.5) * uOutSize.zw;
-        vec2 px = uOutSize.zw;
-        const float kInv2Sig2Log2e = 1.44269504 / (2.0 * 0.16 * 0.16);
-        float wAcc = 0.25;
-        float yAcc = yOrig * 0.25;
-
-        #define ADD_CLARITY_TAP(ox, oy, spW) { \
-            float ty = Luma(texture(uWork, uv + vec2((ox), (oy)) * px).rgb); \
-            float dy = ty - yOrig; \
-            float rw = exp2(-(dy * dy) * kInv2Sig2Log2e) * (spW); \
-            yAcc += ty * rw; \
-            wAcc += rw; \
-        }
-        // r = 2.5px diagonal ring (4 taps) + r = 6.0px cardinal outer ring (4 taps) -> 33% fewer VRAM fetches!
-        ADD_CLARITY_TAP(-2.5, -2.5, 1.15); ADD_CLARITY_TAP( 2.5, -2.5, 1.15);
-        ADD_CLARITY_TAP(-2.5,  2.5, 1.15); ADD_CLARITY_TAP( 2.5,  2.5, 1.15);
-        ADD_CLARITY_TAP(-6.0,  0.0, 0.85); ADD_CLARITY_TAP( 6.0,  0.0, 0.85);
-        ADD_CLARITY_TAP( 0.0, -6.0, 0.85); ADD_CLARITY_TAP( 0.0,  6.0, 0.85);
-        #undef ADD_CLARITY_TAP
-
-        float localMean = yAcc / max(wAcc, 1e-4);
-        float localDiff = yFine - localMean;
-        clarityDelta = clamp(uTune.y * (localDiff / (1.0 + abs(localDiff) * 3.5)), -0.11, 0.11);
-    }
-
-    float yTarget = clamp(yFine + clarityDelta, 0.0, 1.0);
-    float rawRatio = clamp(yTarget / max(yOrig, 1e-4), 0.62, 1.42);
-    float ratio = mix(1.0, rawRatio, smoothstep(0.008, 0.035, yOrig));
-    vec3 rgb = clamp(c * ratio, 0.0, 1.0);
-
-    // Subtle crystal vibrance (lifts DST grey wash on low/mid chroma without blowing out brights)
-    if (uTune.z > 0.001) {
-        float maxC = max(rgb.r, max(rgb.g, rgb.b));
-        float minC = min(rgb.r, min(rgb.g, rgb.b));
-        float sat = (maxC > 1e-4) ? ((maxC - minC) / maxC) : 0.0;
-        float satBoost = uTune.z * (1.0 - sat) * smoothstep(0.04, 0.22, yTarget) * (1.0 - smoothstep(0.85, 0.99, yTarget));
-        float avgY = Luma(rgb);
-        rgb = clamp(mix(vec3(avgY), rgb, 1.0 + satBoost), 0.0, 1.0);
-    }
+    float rawRatio = clamp(yFine / max(yOrig, 1e-4), 0.72, 1.32);
+    float ratio = mix(1.0, rawRatio, smoothstep(0.015, 0.050, yOrig));
+    vec3 rgb = (nGate > 0.001) ? clamp(c * ratio, 0.0, 1.0) : c;
 
     // 8-bit TPDF anti-banding dither via zero-sin Interleaved Gradient Noise (IGN)
     float dStr = clamp(uTune.w, 0.0, 1.5);
@@ -1044,27 +957,26 @@ private:
 
         if (runGrade <= 1) {
             // Adaptive Grade 1 (Fast-CAS 1x): single-pass shared-memory FidelityFX CAS directly texSrc_ -> texOut_
-            // Skips UltraPre1x AND all 12 scattered bilinear local-clarity taps (~75% cheaper than Grade 2!)
-            DispatchClarityFinish(vpW, vpH, texSrc_, 0.58f * str, 0.0f, 0.04f * str, 0.50f);
+            DispatchClarityFinish(vpW, vpH, texSrc_, 0.65f * str, 0.0f, 0.0f, 0.50f);
         } else if (runGrade == 2) {
-            // Grade 2 (UltraHD / 超清): Pass 1 (2D AA + Anime4K Ink Push) -> texWork_
+            // Grade 2 (UltraHD / 超清): Pass 1 (Edge-Directed 2D Tangent AA only, zero ink push) -> texWork_
             ops_.glUseProgram(progUltraPre_);
             if (locUltraParams_ >= 0) {
                 ops_.glUniform4f(locUltraParams_, static_cast<float>(vpW), static_cast<float>(vpH), invW, invH);
             }
             if (locUltraTune_ >= 0) {
-                ops_.glUniform4f(locUltraTune_, str, 1.0f, 0.85f, 0.0f);
+                ops_.glUniform4f(locUltraTune_, str, 1.0f, 0.0f, 0.0f);
             }
             ops_.glBindTexture(kGlTexture2D, texSrc_);
             ops_.glBindImageTexture(0u, texWork_, 0, 0, 0, kGlWriteOnly, workFmt_);
             ops_.glDispatchCompute(gx1, gy1, 1u);
             ops_.glMemoryBarrier(kGlTextureFetchBarrier);
 
-            // Pass 2 (Shared-Memory CAS + Dual-Scale Edge-Preserving Local Clarity) -> texOut_
-            DispatchClarityFinish(vpW, vpH, texWork_, 0.72f * str, 0.34f * str, 0.05f * str, 0.70f);
+            // Pass 2 (Single anti-ringing FidelityFX CAS + TPDF dither; zero stacked local-clarity) -> texOut_
+            DispatchClarityFinish(vpW, vpH, texWork_, 0.85f * str, 0.0f, 0.0f, 0.70f);
         } else {
             // Grade 3 (BluRay / 蓝光):
-            // Pass A: 2x Virtual-4K Anisotropic EASU + Sub-Pixel Ink Tightening -> texHi_ (RGB10_A2)
+            // Pass A: 2x Virtual-4K Anisotropic EASU (strict anti-ringing, zero ink push) -> texHi_ (RGB10_A2)
             const int32_t hiW = vpW * 2;
             const int32_t hiH = vpH * 2;
             const uint32_t gx2 = static_cast<uint32_t>((hiW + 15) / 16);
@@ -1079,28 +991,28 @@ private:
                                  1.0f / static_cast<float>(hiW), 1.0f / static_cast<float>(hiH));
             }
             if (locUp2xTune_ >= 0) {
-                ops_.glUniform4f(locUp2xTune_, str, 1.0f, 1.15f, 0.0f);
+                ops_.glUniform4f(locUp2xTune_, str, 1.0f, 0.0f, 0.0f);
             }
             ops_.glBindTexture(kGlTexture2D, texSrc_);
             ops_.glBindImageTexture(0u, texHi_, 0, 0, 0, kGlWriteOnly, hiFmt_);
             ops_.glDispatchCompute(gx2, gy2, 1u);
             ops_.glMemoryBarrier(kGlTextureFetchBarrier);
 
-            // Pass B: 4x4 Lanczos-2 Super-Sampled Downsample + Micro-Detail -> texWork_ (RGBA16F)
+            // Pass B: 4x4 Lanczos-2 Super-Sampled Resolve (zero extra sharpening) -> texWork_ (RGBA16F)
             ops_.glUseProgram(progRes1x_);
             if (locRes1xOut_ >= 0) {
                 ops_.glUniform4f(locRes1xOut_, static_cast<float>(vpW), static_cast<float>(vpH), invW, invH);
             }
             if (locRes1xTune_ >= 0) {
-                ops_.glUniform4f(locRes1xTune_, str, 1.0f, 0.0f, 0.0f);
+                ops_.glUniform4f(locRes1xTune_, str, 0.0f, 0.0f, 0.0f);
             }
             ops_.glBindTexture(kGlTexture2D, texHi_);
             ops_.glBindImageTexture(0u, texWork_, 0, 0, 0, kGlWriteOnly, workFmt_);
             ops_.glDispatchCompute(gx1, gy1, 1u);
             ops_.glMemoryBarrier(kGlTextureFetchBarrier);
 
-            // Pass C: Shared-Memory CAS + Dual-Scale Local Clarity + Crystal Vibrance + Dither -> texOut_
-            DispatchClarityFinish(vpW, vpH, texWork_, 0.98f * str, 0.56f * str, 0.14f * str, 0.85f);
+            // Pass C: Single anti-ringing FidelityFX CAS + TPDF dither -> texOut_
+            DispatchClarityFinish(vpW, vpH, texWork_, 1.00f * str, 0.0f, 0.0f, 0.85f);
         }
 
         // 2. Write enhanced result back into srcFbo STRICTLY BEFORE UI draws!

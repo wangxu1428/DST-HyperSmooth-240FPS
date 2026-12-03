@@ -1047,9 +1047,9 @@ local function CreateLiveCustomizerPanel(hud)
     S("tint", 0.05, "%+.2f", 1, "tone", "色调（绿↔品红）", "Tint (green/magenta)", "微调画面偏绿或偏紫红。", "Nudges the picture toward green or magenta.")
     S("lightness", 0.02, "%+.2f", 1, "tone", "整体明度", "Lightness Offset", "整体加亮或压暗，不改变对比。", "Brightens or darkens everything without changing contrast.")
     S("gamma", 0.04, "%.2f", 1, "tone", "中间调亮度", "Midtone Gamma", "调整中间调亮度，最暗和最亮基本不变。", "Adjusts midtones; deepest shadows and highlights stay similar.")
-    S("filmic", 0.10, "%.0f%%", 100, "tone", "电影高光曲线", "Filmic Highlights", "高光更柔和不过曝，像电影胶片（ACES）。", "Softer, non-clipping highlights like film (ACES).")
+    S("filmic", 0.10, "%.0f%%", 100, "tone", "高光色调映射", "Filmic Tonemap", "高光更柔和不过曝（PBR Neutral / Mild AgX）。", "Softer, non-clipping highlights (PBR Neutral / Mild AgX).")
     S("hl_desat", 0.10, "%.0f%%", 100, "tone", "高光去饱和", "Highlight Desat.", "最亮处略微发白，防止颜色溢出。", "Very bright areas turn slightly white to avoid color blowout.")
-    S("sun_fill", 0.10, "%.0f%%", 100, "tone", "天光补光", "Sun Fill Light", "左上方天光对画面的补光，增加空间感。", "Directional fill from the upper-left sky for more depth.")
+    T("tonemap_mode", "AgX 绘本曲线 (关=PBR中性)", "Mild AgX Mode (Off=PBR Neutral)", "关闭时使用 Khronos PBR Neutral 精准保真高光；开启时使用 Mild AgX 电影绘本曲线。", "Off = Khronos PBR Neutral (true-color highlight guard); On = Mild AgX storybook curve.")
     S("original_mix", 0.10, "%.0f%%", 100, "tone", "回退原画比例", "Original Mix", "与原版画面混合的比例，100% 等于没调色。", "Blend with the original picture; 100% = no grading.")
     S("slope_r", 0.04, "%.2f", 1, "tone", "亮部 · 红", "Highlights · Red", "专业调色(Slope)：亮部红色倍率。", "Pro grading (Slope): red gain in highlights.")
     S("slope_g", 0.04, "%.2f", 1, "tone", "亮部 · 绿", "Highlights · Green", "专业调色(Slope)：亮部绿色倍率。", "Pro grading (Slope): green gain in highlights.")
@@ -2301,7 +2301,7 @@ local function CreateLiveCustomizerPanel(hud)
             { id = "sat" }, { id = "vibrance" } } },
         { zh = "高级调色", en = "Advanced Grading", rows = {
             { id = "tint" }, { id = "lightness" }, { id = "gamma" }, { id = "filmic" },
-            { id = "hl_desat" }, { id = "sun_fill" }, { id = "original_mix" } } },
+            { id = "tonemap_mode" }, { id = "hl_desat" }, { id = "original_mix" } } },
         { zh = "专业 CDL 三段调色 + 胶片", en = "Pro CDL Grading + Film", rows = {
             { id = "slope_r" }, { id = "slope_g" }, { id = "slope_b" },
             { id = "offset_r" }, { id = "offset_g" }, { id = "offset_b" },
