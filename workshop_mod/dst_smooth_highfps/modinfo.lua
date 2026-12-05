@@ -8,24 +8,45 @@ end
 
 name = L("HyperSmooth · 饥荒超帧丝滑纯净引擎", "DST HyperSmooth — Pure FPS & Motion Engine")
 description = L([[
-《饥荒联机版》纯客户端零玩法分歧 · 纯净超帧与流畅度引擎（Pure Performance Edition · 零画质修改 / 零着色器接管）。
-QQ 交流与反馈群：978808336
+让《饥荒联机版》真正顺滑起来的纯客户端高帧加速模组（标准纯净版 · 100% 不改原版画面）。
 
-■ 为什么选择纯净版？
-彻底剥离一切 OpenGL/Shader/合批/后处理修改，100% 保持游戏原版原生渲染管线，从根源上杜绝任何贴图消失、黑灰块、色块或屏闪，全心全意专注“极致流畅与顺滑”：
-1. 全场景高刷补帧：突破官方 60 帧上限，默认智能匹配显示器刷新率（60/75Hz 屏自动对齐 2× 120/150 FPS，120/144/165/240Hz 屏精确 1:1 锁定），骨骼/位移/影子/动态光源/粒子/镜头同步插值。
-2. 低延迟与防卡顿：1 帧硬件低延迟 + 240Hz 急甩点击防漏 + WASD 即时响应 + libdeflate 极速加载 + 树冠/制作栏/输入采样零冗余减负 + 上下洞穴免重加载。
-3. 重要提示：完整体验超帧与补帧加速需将最新版纯净版 `bin64/dinput8.dll` 放入游戏根目录 `bin64` 文件夹内。
+【v2.9.8-pure 手感与稳帧大更新】
+1. 关掉「行为预测」走路不再一顿一顿的：打 Boss 关预测走位更跟手，撞墙不穿模回弹，人物、影子、光源和镜头完全同步不劈叉。
+2. 走路和转镜头的「丝滑阻尼感」回来了：起步/急停/转向、镜头跟随、按 Q/E 旋转和滚轮缩放都更柔和顺手，不会生硬也不会晃过头（模组配置可自由选档，或局内按 ~ 用 c_hsopt('walkdamp', 1) / c_hsopt('camdamp', 1) 实时微调）。
+3. 帧率更稳、农田作物不再错位：减少跑图时的突发掉帧，同时修好了胡萝卜/番茄等农田作物叶子错开的小毛病。
+4. 自己开单人无洞穴档默认真 60Hz 更跟手：进联机公共服或带洞穴房间完全保持原版 30Hz 不乱改，单人无洞穴档随时可用 c_hs60() 切换对比。
+
+【为什么很多人喜欢标准纯净版？】
+• 不碰任何光影、滤镜和着色器，100% 保持游戏原版画面，核显/老笔记本也能放心用，不花屏不闪屏。
+• 突破 60 帧上限并自动匹配显示器刷新率，进档加载、上下洞穴更省时间，还自带中文输入法防抢键（打怪不再按不出 WASD）和掉帧模组排查（c_hsprof()）。
+• 提醒：请顺手把 bin64/dinput8.dll 更新到配套 v2.9.8-pure（支持 DNH 伴侣一键更新，或在 GitHub / 群文件下载）。
+
+━━━━━━━━━━━━━━━━━━━━━━
+★ 想要 8 套手绘画风、真实软阴影、水面反光、石墙挡火光？
+欢迎体验我们的全新「光影专业版（HyperShade v3.0.0）」！默认进图仍是原版画面，点右上角随时秒切 8 套原创手绘画风。
+▶ QQ 交流 / 反馈 / 专业版群测免费领包群：978808336
+▶ 开源仓库与新版下载：github.com/wangxu1428/DST-HyperSmooth-240FPS
 ]], [[
-Pure client-side, 100% gameplay-safe FPS & Smooth Motion Engine for Don't Starve Together (Pure Performance Edition — zero shader/visual overrides).
-QQ Community & Support: 978808336
+Pure client-side high-FPS & smooth-motion engine for Don't Starve Together (Standard Pure Edition — 100% stock visuals, zero shader or lighting overrides).
 
-1. Full-Scene High-Refresh Interpolation: Unlocks the 60 FPS cap and auto-matches your display refresh rate (2x on 60/75Hz, 1:1 on 120/144/165/240Hz), co-interpolating 2D skeletons, world positions, shadows, dynamic lights, particles, and camera.
-2. Zero Visual / Shader Hooks: Keeps 100% stock DST rendering with zero texture, shader, or batching overrides for maximum compatibility on all GPUs and laptops.
-3. Low-Latency & Anti-Hitch: 1-frame reflex, 240Hz click rescue, instant WASD movement, fast libdeflate loading, and zero-churn Lua optimizations. Place the latest Pure `dinput8.dll` into `bin64/` for full native acceleration.
+[What's New in v2.9.8-pure]
+1. Smooth Walking Even With Lag Compensation OFF: No more choppy stutter or sticky starts during boss kiting; wall-safe responsiveness keeps character, shadow, light, and camera perfectly aligned.
+2. Silky Character & Camera Damping: Naturally damped walk start/stop/turn, smooth camera follow, Q/E rotation, and mouse-wheel zoom with zero overshoot (configurable in Mod Config or live via c_hsopt('walkdamp', 1) / c_hsopt('camdamp', 1)).
+3. Steadier Framerates & Crop Fix: Trimmed random exploration frame spikes and fixed multi-leaf farm crop alignment.
+4. Snappier Solo No-Caves Local Worlds (True 60Hz): Runs local solo No-Caves worlds at 60Hz by default (toggle anytime with c_hs60()); public servers & worlds with caves always stay 100% stock 30Hz.
+
+[Why Standard Pure Edition?]
+- Zero shader or graphics hooks: 100% vanilla DST rendering for rock-solid stability on all GPUs and laptops.
+- Unlocks past 60 FPS, matches your monitor refresh rate, speeds up loading & cave hops, prevents CJK IME stealing WASD, and includes c_hsprof() to spot laggy mods.
+- Tip: Sync bin64/dinput8.dll to v2.9.8-pure (via DNH auto-update or GitHub Releases) for full effect.
+
+---
+Want 8 optional hand-painted visual presets, real soft shadows, water reflections, and wall-blocked firelight (still 100% vanilla by default)?
+Check out our brand-new HyperShade v3.0.0 Studio Edition on GitHub (studio-edition branch) or join QQ Group 978808336!
+GitHub: github.com/wangxu1428/DST-HyperSmooth-240FPS
 ]])
 author = "Hakimi Tech Lab"
-version = "2.9.7-pure2"
+version = "2.9.8-pure"
 dnh_github = "wangxu1428/DST-HyperSmooth-240FPS"
 dnh_github_asset = "dinput8.dll"
 
@@ -131,6 +152,32 @@ configuration_options = {
             { description = L("禁用 (原版)", "Disabled (Vanilla)"), data = false },
         },
         default = true,
+    },
+    {
+        name = "walk_damping",
+        label = L("[手感] 关预测防卡顿 & 走路阻尼", "[Feel] Lag-Comp-OFF Smooth & Walk Damping"),
+        hover = L("需新版 dinput8.dll：关掉行为预测走路不再一卡一卡，起步/急停/转向更有丝滑阻尼感且不穿墙（局内也可用 c_hsopt('walkdamp', 0~1.5) 实时微调）",
+                  "Requires updated dinput8.dll: Eliminates Lag-Comp-OFF walk stutter and adds silky start/stop/turn damping without wall clipping (live tune via c_hsopt('walkdamp', 0..1.5))"),
+        options = {
+            { description = L("关闭 (纯原版无阻尼)", "Off (Raw Vanilla)"), data = 0 },
+            { description = L("轻盈灵敏 (0.75×)", "Crisp Snappy (0.75x)"), data = 0.75 },
+            { description = L("丝滑阻尼 (1.0× 推荐)", "Silky Damping (1.0x Recommended)"), data = 1.0 },
+            { description = L("柔和厚重 (1.35×)", "Soft Weight (1.35x)"), data = 1.35 },
+        },
+        default = 1.0,
+    },
+    {
+        name = "camera_damping",
+        label = L("[手感] 镜头柔和云台阻尼 (跟随/Q·E/缩放)", "[Feel] Smooth Camera Gimbal Damping"),
+        hover = L("让镜头跟随、按 Q/E 旋转视角和鼠标滚轮缩放都更有柔和顺滑的阻尼手感，不会晃过头（局内也可用 c_hsopt('camdamp', 0~1.5) 实时微调）",
+                  "Smoothly damps camera follow, Q/E rotation, and mouse-wheel zoom with zero overshoot (live tune via c_hsopt('camdamp', 0..1.5))"),
+        options = {
+            { description = L("关闭 (原版跟随)", "Off (Vanilla Follow)"), data = 0 },
+            { description = L("灵敏云台 (0.75×)", "Snappy Gimbal (0.75x)"), data = 0.75 },
+            { description = L("丝滑云台阻尼 (1.0× 推荐)", "Silky Gimbal (1.0x Recommended)"), data = 1.0 },
+            { description = L("柔和电影云台 (1.35×)", "Soft Cinema Gimbal (1.35x)"), data = 1.35 },
+        },
+        default = 1.0,
     },
     {
         name = "smooth_ui_240hz",
@@ -257,6 +304,18 @@ configuration_options = {
             { description = L("始终锁定 30Hz 原版", "Force 30Hz Vanilla"), data = false },
         },
         default = true,
+    },
+    {
+        name = "local_host_60hz",
+        label = L("[真60Hz] 单人无洞穴本地档自动 60Hz", "[True 60Hz] Local No-Caves Host 60Hz"),
+        hover = L("只对自己开的单人无洞穴本地档生效（去联机公共服或带洞穴房间 100% 保持原版 30Hz 不受影响），操作走位更跟手；局内可用 c_hs60() 随时切换对比",
+                  "Applies strictly to local in-process No-Caves hosts (public servers & caves worlds stay 100% stock 30Hz). Toggle live anytime with c_hs60()"),
+        options = {
+            { description = L("关闭 (保持原版 30Hz)", "Off (Stay 30Hz Vanilla)"), data = "off" },
+            { description = L("单人无洞穴档自动 60Hz (推荐)", "Solo Local Host Auto 60Hz (Recommended)"), data = "solo" },
+            { description = L("本地无洞穴房主全员 60Hz (含广播)", "Local Host + Broadcast 60Hz to Group"), data = "host" },
+        },
+        default = "solo",
     },
     {
         name = "hotkey_cycle",

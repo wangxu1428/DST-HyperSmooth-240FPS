@@ -2845,22 +2845,47 @@ static bool BuildFramePairMatches(const AnimFrame& f0, const AnimFrame& f1, bool
         if (cnt0LS <= kMaxDupBucket && cnt1LS <= kMaxDupBucket && m0 > 0 && m1 > 0) {
             float x0[kMaxDupBucket], y0[kMaxDupBucket], d0[kMaxDupBucket];
             float x1[kMaxDupBucket], y1[kMaxDupBucket], d1[kMaxDupBucket];
+            float m0a[kMaxDupBucket], m0b[kMaxDupBucket], m0c[kMaxDupBucket], m0d[kMaxDupBucket];
+            float m1a[kMaxDupBucket], m1b[kMaxDupBucket], m1c[kMaxDupBucket], m1d[kMaxDupBucket];
             uint32_t fn0[kMaxDupBucket], fn1[kMaxDupBucket];
             int16_t locMatch[kMaxDupBucket];
             uint8_t locUsed1[kMaxDupBucket];
 
+            float cx0 = 0.0f, cy0 = 0.0f;
             for (uint32_t a = 0; a < m0; ++a) {
                 const AnimElement& ea = f0.elements[b0[a]];
-                x0[a] = HalfToFloat(ea.m[4]); y0[a] = HalfToFloat(ea.m[5]);
-                d0[a] = elemDet(ea.m); fn0[a] = ea.frame_num;
+                m0a[a] = HalfToFloat(ea.m[0]); m0b[a] = HalfToFloat(ea.m[1]);
+                m0c[a] = HalfToFloat(ea.m[2]); m0d[a] = HalfToFloat(ea.m[3]);
+                x0[a] = HalfToFloat(ea.m[4]);  y0[a] = HalfToFloat(ea.m[5]);
+                d0[a] = m0a[a] * m0d[a] - m0b[a] * m0c[a];
+                fn0[a] = ea.frame_num;
+                cx0 += x0[a]; cy0 += y0[a];
                 locMatch[a] = -1;
             }
+            float cx1 = 0.0f, cy1 = 0.0f;
             for (uint32_t b = 0; b < m1; ++b) {
                 const AnimElement& eb = f1.elements[b1[b]];
-                x1[b] = HalfToFloat(eb.m[4]); y1[b] = HalfToFloat(eb.m[5]);
-                d1[b] = elemDet(eb.m); fn1[b] = eb.frame_num;
+                m1a[b] = HalfToFloat(eb.m[0]); m1b[b] = HalfToFloat(eb.m[1]);
+                m1c[b] = HalfToFloat(eb.m[2]); m1d[b] = HalfToFloat(eb.m[3]);
+                x1[b] = HalfToFloat(eb.m[4]);  y1[b] = HalfToFloat(eb.m[5]);
+                d1[b] = m1a[b] * m1d[b] - m1b[b] * m1c[b];
+                fn1[b] = eb.frame_num;
+                cx1 += x1[b]; cy1 += y1[b];
                 locUsed1[b] = 0;
             }
+            cx0 /= static_cast<float>(m0); cy0 /= static_cast<float>(m0);
+            cx1 /= static_cast<float>(m1); cy1 /= static_cast<float>(m1);
+            const float shiftX = cx1 - cx0;
+            const float shiftY = cy1 - cy0;
+            const bool useRelShift = (shiftX * shiftX + shiftY * shiftY) <= (32.0f * 32.0f);
+
+            auto matFrobSq = [&](uint32_t a, uint32_t b) noexcept -> float {
+                const float da = m1a[b] - m0a[a];
+                const float db = m1b[b] - m0b[a];
+                const float dc = m1c[b] - m0c[a];
+                const float dd = m1d[b] - m0d[a];
+                return da * da + db * db + dc * dc + dd * dd;
+            };
 
             // Detect zero-mutation rigid multi-part buckets (e.g. Deadly Brightshade head_parts/vine_parts,
             // Poison Birchnut, Deerclops, Evergreen tiers) vs flipbook/cycling particle swarms (e.g. fireflies):
@@ -2903,12 +2928,37 @@ static bool BuildFramePairMatches(const AnimFrame& f0, const AnimFrame& f1, bool
                 }
             }
 
+            // Step B0: Coherent rigid Z-order / index-order lock for rigged multi-part plants & crops
+            // (e.g. farm_plant_carrot / tomato / asparagus / garlic where 3..10 leaves share one pivot
+            // and keep exact element index ordering across frames without crossing!)
+            if (m0 == m1) {
+                uint32_t exactFnCnt = 0;
+                bool allOrderCoherent = true;
+                for (uint32_t a = 0; a < m0; ++a) {
+                    if (fn0[a] == fn1[a]) ++exactFnCnt;
+                    if (d0[a] * d1[a] < 0.0f) { allOrderCoherent = false; break; }
+                    const float dx = x1[a] - x0[a], dy = y1[a] - y0[a];
+                    if ((dx * dx + dy * dy) > kDupMaxDistSq || matFrobSq(a, a) > 0.65f) {
+                        allOrderCoherent = false;
+                        break;
+                    }
+                }
+                if (allOrderCoherent && (exactFnCnt == m0 || (m0 >= 4u && exactFnCnt * 10u >= m0 * 7u))) {
+                    for (uint32_t a = 0; a < m0; ++a) {
+                        locMatch[a] = static_cast<int16_t>(a);
+                        locUsed1[a] = 1;
+                    }
+                }
+            }
+
             // Step B1: Safe exact-(layer,sym,fn) lock:
             //   - Rigid multi-part buckets (Deadly Brightshade / Birchnut / Deerclops / Evergreen):
             //     allow up to 280px/frame without proximity veto (prevents 30fps freezing & cross-part spinning!).
-            //   - Particle/flipbook buckets (fireflies / sparks / leaves): keep strict <=48px & minD2+16px^2 guard!
+            //   - Particle/flipbook buckets (fireflies / sparks / leaves): affine-aware <=48px & minSc+36 guard!
             constexpr float kRigidPartMaxDistSq = 280.0f * 280.0f;
+            constexpr float kAffineMatWeight = 400.0f;
             for (uint32_t a = 0; a < m0; ++a) {
+                if (locMatch[a] >= 0) continue;
                 uint32_t c0Ex = 0, c1Ex = 0;
                 int32_t exB = -1;
                 const uint32_t fa = fn0[a];
@@ -2930,39 +2980,65 @@ static bool BuildFramePairMatches(const AnimFrame& f0, const AnimFrame& f1, bool
                     continue;
                 }
                 if (d2Ex > kDupMaxDistSq) continue;
-                float minD2 = 1e30f;
+                const float scEx = d2Ex + kAffineMatWeight * matFrobSq(a, static_cast<uint32_t>(exB));
+                float minSc = 1e30f;
                 for (uint32_t b = 0; b < m1; ++b) {
                     if (locUsed1[b] || d0[a] * d1[b] < 0.0f) continue;
                     const float dx = x1[b] - x0[a], dy = y1[b] - y0[a];
-                    const float dd = dx * dx + dy * dy;
-                    if (dd < minD2) minD2 = dd;
+                    const float sc = dx * dx + dy * dy + kAffineMatWeight * matFrobSq(a, b);
+                    if (sc < minSc) minSc = sc;
                 }
-                if (d2Ex <= minD2 + 16.0f) {
+                if (scEx <= minSc + 36.0f) {
                     locMatch[a] = static_cast<int16_t>(exB);
                     locUsed1[exB] = 1;
                 }
             }
 
-            // Step B2: Global closest-pair greedy (det-consistent, 0 penalty for fn+1 flipbooks!)
+            // Unified affine + centroid-relative + fn-consistent pair cost for Step B2 & Step B3
+            auto evalPairCost = [&](uint32_t a, uint32_t b, float& outDd) noexcept -> float {
+                const float dx = x1[b] - x0[a], dy = y1[b] - y0[a];
+                const float dd = dx * dx + dy * dy;
+                outDd = dd;
+                float ddEff = dd;
+                if (useRelShift) {
+                    const float rdx = dx - shiftX, rdy = dy - shiftY;
+                    ddEff = 0.5f * dd + 0.5f * (rdx * rdx + rdy * rdy);
+                }
+                const float mf = matFrobSq(a, b);
+                // Prevent force-pairing a vanishing leaf onto an unrelated newly spawned leaf with opposite angle
+                if (fn1[b] != fn0[a] && fn1[b] != fn0[a] + 1u && mf > 0.65f) {
+                    return 1e30f;
+                }
+                float fnPen = 0.0f;
+                if (fn1[b] == fn0[a]) {
+                    fnPen = 0.0f;
+                } else if (!isRigidPartBucket && fn1[b] == fn0[a] + 1u) {
+                    fnPen = (mf <= 0.35f) ? 1.0f : 64.0f;
+                } else {
+                    fnPen = isRigidPartBucket ? 400.0f : 120.0f;
+                }
+                const float ordBias = (m0 == m1)
+                    ? (0.15f * static_cast<float>((a >= b) ? (a - b) : (b - a)))
+                    : 0.0f;
+                return ddEff + kAffineMatWeight * mf + fnPen + ordBias;
+            };
+
+            // Step B2: Global closest-pair greedy (det-consistent, affine & fn aware!)
             uint8_t b2List[kMaxDupBucket];
             uint32_t b2Cnt = 0;
             for (;;) {
-                float bestSc = 1e30f;
+                float bestSc = 1e29f;
                 int32_t bestA = -1, bestB = -1;
                 for (uint32_t a = 0; a < m0; ++a) {
                     if (locMatch[a] >= 0) continue;
                     for (uint32_t b = 0; b < m1; ++b) {
                         if (locUsed1[b] || d0[a] * d1[b] < 0.0f) continue;
-                        const float dx = x1[b] - x0[a], dy = y1[b] - y0[a];
-                        const float dd = dx * dx + dy * dy;
-                        if (dd <= kDupMaxDistSq) {
-                            const float tie = (fn1[b] == fn0[a] || fn1[b] == fn0[a] + 1u) ? 0.0f : 0.25f;
-                            const float sc = dd + tie;
-                            if (sc < bestSc) {
-                                bestSc = sc;
-                                bestA = static_cast<int32_t>(a);
-                                bestB = static_cast<int32_t>(b);
-                            }
+                        float dd = 0.0f;
+                        const float sc = evalPairCost(a, b, dd);
+                        if (dd <= kDupMaxDistSq && sc < bestSc) {
+                            bestSc = sc;
+                            bestA = static_cast<int32_t>(a);
+                            bestB = static_cast<int32_t>(b);
                         }
                     }
                 }
@@ -2972,8 +3048,8 @@ static bool BuildFramePairMatches(const AnimFrame& f0, const AnimFrame& f1, bool
                 b2List[b2Cnt++] = static_cast<uint8_t>(bestA);
             }
 
-            // Step B3: 2-opt minimum-squared-distance uncrossing (fixes crossing firefly/leaf swaps!)
-            for (int sweep = 0; sweep < 2 && b2Cnt >= 2; ++sweep) {
+            // Step B3: 2-opt uncrossing using exact same affine-aware metric (fixes crossing firefly/leaf swaps!)
+            for (int sweep = 0; sweep < 3 && b2Cnt >= 2; ++sweep) {
                 bool improved = false;
                 for (uint32_t p = 0; p < b2Cnt; ++p) {
                     const uint32_t a1 = b2List[p];
@@ -2982,14 +3058,14 @@ static bool BuildFramePairMatches(const AnimFrame& f0, const AnimFrame& f1, bool
                         const uint32_t a2 = b2List[q];
                         const int16_t b2i = locMatch[a2];
                         if (d0[a1] * d1[b2i] < 0.0f || d0[a2] * d1[b1i] < 0.0f) continue;
-                        const float dx11 = x1[b1i] - x0[a1], dy11 = y1[b1i] - y0[a1];
-                        const float dx22 = x1[b2i] - x0[a2], dy22 = y1[b2i] - y0[a2];
-                        const float dx12 = x1[b2i] - x0[a1], dy12 = y1[b2i] - y0[a1];
-                        const float dx21 = x1[b1i] - x0[a2], dy21 = y1[b1i] - y0[a2];
-                        const float d12 = dx12 * dx12 + dy12 * dy12;
-                        const float d21 = dx21 * dx21 + dy21 * dy21;
+                        float d11 = 0.0f, d22 = 0.0f, d12 = 0.0f, d21 = 0.0f;
+                        const float c11 = evalPairCost(a1, static_cast<uint32_t>(b1i), d11);
+                        const float c22 = evalPairCost(a2, static_cast<uint32_t>(b2i), d22);
+                        const float c12 = evalPairCost(a1, static_cast<uint32_t>(b2i), d12);
+                        const float c21 = evalPairCost(a2, static_cast<uint32_t>(b1i), d21);
                         if (d12 <= kDupMaxDistSq && d21 <= kDupMaxDistSq &&
-                            (d12 + d21 + 1e-3f) < (dx11 * dx11 + dy11 * dy11 + dx22 * dx22 + dy22 * dy22)) {
+                            c12 < 1e29f && c21 < 1e29f &&
+                            (c12 + c21 + 1e-3f) < (c11 + c22)) {
                             locMatch[a1] = b2i;
                             locMatch[a2] = b1i;
                             b1i = b2i;
@@ -17654,6 +17730,20 @@ int LuaHyperSmoothGetSimTickRate(void* L) {
     return 1;
 }
 
+// Returns true strictly when this client binary is running as an in-process No-Caves Local Host
+// (netMgr[0x308] == 0, i.e., NOT connected as a remote client to a separate dedicated server process).
+int LuaHyperSmoothIsInProcessLocalHost(void* L) {
+    if (!g_luaPushBoolean) return 0;
+    bool isLocalHost = false;
+    if (g_clientNetMgrGlobalPtr && *g_clientNetMgrGlobalPtr) {
+        const auto* netMgr = static_cast<const uint8_t*>(*g_clientNetMgrGlobalPtr);
+        const uint8_t isClient = netMgr[0x308];
+        isLocalHost = (isClient == 0u);
+    }
+    g_luaPushBoolean(L, isLocalHost ? 1 : 0);
+    return 1;
+}
+
 // =============================================================================
 // [v2.6.0] Solo / Non-Caves Local Host Smoothness Engine:
 //   1. SIMD libdeflate v1.23 zlib::compress2 (morning auto-save / minimap)
@@ -18226,7 +18316,11 @@ int LuaHyperSmoothGetSpriteBatchStats(void* L) {
 
 int LuaHyperSmoothVersion(void* L) {
     if (!g_luaPushString) return 0;
-    g_luaPushString(L, "DST-HyperSmooth/2.9.7-beta3");
+#ifdef HS_PURE_EDITION
+    g_luaPushString(L, "DST-HyperSmooth/2.9.8-pure");
+#else
+    g_luaPushString(L, "DST-HyperSmooth/2.9.8");
+#endif
     return 1;
 }
 
@@ -18567,6 +18661,70 @@ static int __cdecl LuaHyperSmoothReportLuaCrash(void* L) {
     return 0;
 }
 
+// Explicit Local-Player Movement State Bridge (eliminates heuristic Lag-Comp-OFF guessing!):
+// HyperSmooth_SetPlayerMoveState(lagCompOff, isMovingInput, wantDirX, wantDirZ,
+//                                rawX, rawY, rawZ, walkDampStrength, predLeadScale, resetFlag) -> ok
+static int __cdecl LuaHyperSmoothSetPlayerMoveState(void* L) {
+    if (!g_luaToNumber) return 0;
+    ThreadLocalAnimState& tls = GetTlsAnimState();
+    const bool resetFlag = g_luaToBoolean
+        ? (g_luaToBoolean(L, 10) != 0)
+        : (g_luaToNumber(L, 10) != 0.0);
+    if (resetFlag ||
+        g_worldPosInterpEnabled.load(std::memory_order_relaxed) == 0 ||
+        g_skeletalTweenEnabled.load(std::memory_order_relaxed) == 0) {
+        tls.posTimeline.ResetPlayerMotion();
+        if (g_luaPushBoolean) {
+            g_luaPushBoolean(L, 1);
+            return 1;
+        }
+        return 0;
+    }
+
+    const bool lagCompOff    = g_luaToBoolean ? (g_luaToBoolean(L, 1) != 0) : (g_luaToNumber(L, 1) != 0.0);
+    const bool isMovingInput = g_luaToBoolean ? (g_luaToBoolean(L, 2) != 0) : (g_luaToNumber(L, 2) != 0.0);
+    const float wantDirX     = static_cast<float>(g_luaToNumber(L, 3));
+    const float wantDirZ     = static_cast<float>(g_luaToNumber(L, 4));
+    const float rawX         = static_cast<float>(g_luaToNumber(L, 5));
+    const float rawY         = static_cast<float>(g_luaToNumber(L, 6));
+    const float rawZ         = static_cast<float>(g_luaToNumber(L, 7));
+    const float walkDamp     = static_cast<float>(g_luaToNumber(L, 8));
+    const float predLead     = static_cast<float>(g_luaToNumber(L, 9));
+
+    if (!std::isfinite(rawX) || !std::isfinite(rawY) || !std::isfinite(rawZ)) {
+        tls.posTimeline.ResetPlayerMotion();
+        if (g_luaPushBoolean) {
+            g_luaPushBoolean(L, 0);
+            return 1;
+        }
+        return 0;
+    }
+
+    uint64_t frameSeq = 0;
+    double nowSec = 0.0, dtSec = 0.005;
+    tls.GetPosClock(frameSeq, nowSec, dtSec, false);
+
+    hs_world_pos::PlayerMoveHint hint{};
+    hint.frameSeq         = frameSeq;
+    hint.rawX             = rawX;
+    hint.rawY             = rawY;
+    hint.rawZ             = rawZ;
+    hint.wantDirX         = std::isfinite(wantDirX) ? wantDirX : 0.0f;
+    hint.wantDirZ         = std::isfinite(wantDirZ) ? wantDirZ : 0.0f;
+    hint.walkDampStrength = std::isfinite(walkDamp) ? std::clamp(walkDamp, 0.0f, 1.80f) : 1.0f;
+    hint.predLeadScale    = std::isfinite(predLead) ? std::clamp(predLead, 0.0f, 1.50f) : 1.0f;
+    hint.lagCompOff       = lagCompOff;
+    hint.isMovingInput    = isMovingInput;
+    hint.active           = true;
+    tls.posTimeline.SetPlayerMoveHint(hint);
+
+    if (g_luaPushBoolean) {
+        g_luaPushBoolean(L, 1);
+        return 1;
+    }
+    return 0;
+}
+
 // Unified Main-Thread PLL Snapshot-Timeline Camera Target Smoother:
 // HyperSmooth_SmoothCameraTarget(rx, ry, rz, resetFlag) -> sx, sy, sz, active
 // Evaluates on the EXACT same Main-Thread frame clock (g_frameSeq) and SmoothTimelineTable as
@@ -18599,6 +18757,7 @@ static int __cdecl LuaHyperSmoothSmoothCameraTarget(void* L) {
     tls.GetPosClock(frameSeq, nowSec, dtSec, false);
 
     float sx = rx, sy = ry, sz = rz;
+    hs_world_pos::SmoothStats camSt{};
     const bool active = tls.posTimeline.Evaluate(
         kCamTargetKey, rx, ry, rz,
         frameSeq, nowSec, dtSec,
@@ -18606,7 +18765,7 @@ static int __cdecl LuaHyperSmoothSmoothCameraTarget(void* L) {
         g_clientSimTickGen.load(std::memory_order_relaxed),
         nullptr,
         g_optAdaptiveDeJitter.load(std::memory_order_relaxed),
-        sx, sy, sz, nullptr);
+        sx, sy, sz, &camSt);
 
     g_luaPushNumber(L, static_cast<double>(sx));
     g_luaPushNumber(L, static_cast<double>(sy));
@@ -18790,6 +18949,7 @@ void RegisterHyperSmoothLuaApi(void* L) {
     reg("HyperSmooth_SetWorldInterp", &LuaHyperSmoothSetWorldInterp);
     reg("HyperSmooth_SetAnimFluid", &LuaHyperSmoothSetAnimFluid);
     reg("HyperSmooth_SmoothCameraTarget", &LuaHyperSmoothSmoothCameraTarget);
+    reg("HyperSmooth_SetPlayerMoveState", &LuaHyperSmoothSetPlayerMoveState);
     reg("HyperSmooth_SetVfxSmooth", &LuaHyperSmoothSetVfxSmooth);
     reg("HyperSmooth_SetLowLatency", &LuaHyperSmoothSetLowLatency);
     reg("HyperSmooth_GetStatus", &LuaHyperSmoothGetStatus);
@@ -18798,6 +18958,7 @@ void RegisterHyperSmoothLuaApi(void* L) {
     reg("HyperSmooth_GetRenderOptStats", &LuaHyperSmoothGetRenderOptStats);
     reg("HyperSmooth_SetSimTickRate", &LuaHyperSmoothSetSimTickRate);
     reg("HyperSmooth_GetSimTickRate", &LuaHyperSmoothGetSimTickRate);
+    reg("HyperSmooth_IsInProcessLocalHost", &LuaHyperSmoothIsInProcessLocalHost);
     reg("HyperSmooth_SetVisual", &LuaHyperSmoothSetVisual);
     reg("HyperSmooth_GetVisualStats", &LuaHyperSmoothGetVisualStats);
     reg("HyperSmooth_SetHd2d", &LuaHyperSmoothSetHd2d);

@@ -49,6 +49,8 @@
 | :--- | :--- |
 | `c_hshud("simple" \| "detail" \| "off")` | Switch top-right FPS/latency bar (`simple` / `detail` / `off`) |
 | `c_hshud("en" \| "zh")` | Switch UI language live without restarting |
+| `c_hsopt("walkdamp" \| "camdamp" \| "predlead", 0..1.5)` | Live-tune walk damping, camera damping, or Lag-Comp-OFF lead (`1` default, `0` off) |
+| `c_hs60()` | Toggle 60Hz / 30Hz in solo No-Caves local worlds (disabled on public servers) |
 | `c_hsclip()` | Toggle dual-monitor cursor lock |
 | `c_hsprof()` | Check which mod is causing FPS drops |
 | `c_hslatency()` | Print input latency & network diagnostics |

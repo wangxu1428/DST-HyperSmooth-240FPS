@@ -70,6 +70,11 @@ public:
         : stageRing_(std::make_unique<MtAnimJob[]>(kStageRingCap)) {
         InitializeSRWLock(&wakeLock_);
         InitializeConditionVariable(&wakeCv_);
+        for (uint32_t w = 0u; w < kMaxWorkers; ++w) {
+            InitializeSRWLock(&workerLock_[w]);
+            InitializeConditionVariable(&workerCv_[w]);
+            workerTargetGen_[w].val.store(0u, std::memory_order_relaxed);
+        }
         LARGE_INTEGER freq{};
         if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
             qpcToUs_ = 1000000.0 / static_cast<double>(freq.QuadPart);
@@ -157,7 +162,11 @@ public:
         if (!allThreadsOk) {
             stop_.store(true, std::memory_order_release);
             ReleaseSRWLockExclusive(&wakeLock_);
-            WakeAllConditionVariable(&wakeCv_);
+            for (uint32_t w = 1u; w < numShards_; ++w) {
+                AcquireSRWLockExclusive(&workerLock_[w]);
+                ReleaseSRWLockExclusive(&workerLock_[w]);
+                WakeConditionVariable(&workerCv_[w]);
+            }
             for (uint32_t w = 1u; w < numShards_; ++w) {
                 if (workerThreads_[w]) {
                     WaitForSingleObject(workerThreads_[w], 2000);
@@ -187,7 +196,11 @@ public:
         AcquireSRWLockExclusive(&wakeLock_);
         stop_.store(true, std::memory_order_release);
         ReleaseSRWLockExclusive(&wakeLock_);
-        WakeAllConditionVariable(&wakeCv_);
+        for (uint32_t w = 1u; w < numShards_; ++w) {
+            AcquireSRWLockExclusive(&workerLock_[w]);
+            ReleaseSRWLockExclusive(&workerLock_[w]);
+            WakeConditionVariable(&workerCv_[w]);
+        }
         if (!processExiting) {
             for (uint32_t w = 1u; w < numShards_; ++w) {
                 if (workerThreads_[w]) {
@@ -391,17 +404,29 @@ public:
             activeWorkersWanted_.store(wantWorkers, std::memory_order_release);
             pendingWorkers_.val.store(wantWorkers - 1u, std::memory_order_release);
 
-            AcquireSRWLockExclusive(&wakeLock_);
-            batchGen_.val.fetch_add(1u, std::memory_order_release);
-            ReleaseSRWLockExclusive(&wakeLock_);
-            WakeAllConditionVariable(&wakeCv_);
+            // Selective per-worker wakeup (w = 1..wantWorkers-1): zero thundering herd on idle workers!
+            const uint32_t nextGen = batchGen_.val.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            for (uint32_t w = 1u; w < wantWorkers; ++w) {
+                AcquireSRWLockExclusive(&workerLock_[w]);
+                workerTargetGen_[w].val.store(nextGen, std::memory_order_release);
+                ReleaseSRWLockExclusive(&workerLock_[w]);
+                WakeConditionVariable(&workerCv_[w]);
+            }
 
             tExec0 = NowQpcLocal();
             RunWorkStealing();
 
             tWait0 = NowQpcLocal();
+            uint32_t spinIter = 0u;
             while (pendingWorkers_.val.load(std::memory_order_acquire) != 0u) {
-                _mm_pause();
+                if (spinIter < 1024u) {
+                    _mm_pause();
+                    ++spinIter;
+                } else {
+                    // Yield CPU slice if a worker was OS-preempted (prevents 15-30ms spin-starvation stalls!)
+                    SwitchToThread();
+                    spinIter = 768u;
+                }
             }
             tMerge0 = NowQpcLocal();
         }
@@ -761,34 +786,35 @@ private:
         const uint32_t wIdx  = wp->workerIdx;
         uint32_t seenGen     = 0u;
         for (;;) {
-            uint32_t curGen = self->batchGen_.val.load(std::memory_order_acquire);
+            uint32_t curGen = self->workerTargetGen_[wIdx].val.load(std::memory_order_acquire);
             if (curGen == seenGen && !self->stop_.load(std::memory_order_acquire)) {
                 for (int sp = 0; sp < 400; ++sp) {
                     _mm_pause();
-                    curGen = self->batchGen_.val.load(std::memory_order_acquire);
+                    curGen = self->workerTargetGen_[wIdx].val.load(std::memory_order_acquire);
                     if (curGen != seenGen || self->stop_.load(std::memory_order_acquire)) break;
                 }
             }
             if (curGen == seenGen) {
-                AcquireSRWLockExclusive(&self->wakeLock_);
+                AcquireSRWLockExclusive(&self->workerLock_[wIdx]);
                 while (!self->stop_.load(std::memory_order_acquire) &&
-                       (curGen = self->batchGen_.val.load(std::memory_order_acquire)) == seenGen) {
-                    SleepConditionVariableSRW(&self->wakeCv_, &self->wakeLock_, INFINITE, 0);
+                       (curGen = self->workerTargetGen_[wIdx].val.load(std::memory_order_acquire)) == seenGen) {
+                    SleepConditionVariableSRW(&self->workerCv_[wIdx], &self->workerLock_[wIdx], INFINITE, 0);
                 }
-                ReleaseSRWLockExclusive(&self->wakeLock_);
+                ReleaseSRWLockExclusive(&self->workerLock_[wIdx]);
             }
             if (self->stop_.load(std::memory_order_acquire)) break;
             seenGen = curGen;
-            if (wIdx < self->activeWorkersWanted_.load(std::memory_order_acquire)) {
-                self->RunWorkStealing();
-                self->pendingWorkers_.val.fetch_sub(1u, std::memory_order_release);
-            }
+            self->RunWorkStealing();
+            self->pendingWorkers_.val.fetch_sub(1u, std::memory_order_release);
         }
         return 0;
     }
 
     SRWLOCK                 wakeLock_{};
     CONDITION_VARIABLE      wakeCv_{};
+    SRWLOCK                 workerLock_[kMaxWorkers]{};
+    CONDITION_VARIABLE      workerCv_[kMaxWorkers]{};
+    CacheLineAtomicU32      workerTargetGen_[kMaxWorkers]{};
     std::atomic<bool>       started_{false};
     std::atomic<bool>       stop_{false};
     std::atomic<uint32_t>   activeWorkersWanted_{0u};

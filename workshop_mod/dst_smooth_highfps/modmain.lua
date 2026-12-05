@@ -48,6 +48,11 @@ HS_CFG.LOW_LATENCY_INPUT = GetModConfigData("low_latency_input")
 if HS_CFG.LOW_LATENCY_INPUT == nil then HS_CFG.LOW_LATENCY_INPUT = true end
 HS_CFG.SMOOTH_CAMERA = GetModConfigData("smooth_camera")
 if HS_CFG.SMOOTH_CAMERA == nil then HS_CFG.SMOOTH_CAMERA = true end
+HS_CFG.WALK_DAMPING = GetModConfigData("walk_damping")
+if type(HS_CFG.WALK_DAMPING) ~= "number" then HS_CFG.WALK_DAMPING = 1.0 end
+HS_CFG.CAMERA_DAMPING = GetModConfigData("camera_damping")
+if type(HS_CFG.CAMERA_DAMPING) ~= "number" then HS_CFG.CAMERA_DAMPING = 1.0 end
+HS_CFG.PRED_LEAD_SCALE = 1.0
 HS_CFG.SMOOTH_UI_240HZ = GetModConfigData("smooth_ui_240hz")
 if HS_CFG.SMOOTH_UI_240HZ == nil then HS_CFG.SMOOTH_UI_240HZ = true end
 HS_CFG.REDUCE_240HZ_CHURN = GetModConfigData("reduce_240hz_churn")
@@ -71,6 +76,10 @@ if HS_CFG.PANEL_SCALE < 0.75 then HS_CFG.PANEL_SCALE = 0.75 end
 if HS_CFG.PANEL_SCALE > 1.50 then HS_CFG.PANEL_SCALE = 1.50 end
 HS_CFG.AUTO_60HZ_SIM = GetModConfigData("auto_60hz_sim")
 if HS_CFG.AUTO_60HZ_SIM == nil then HS_CFG.AUTO_60HZ_SIM = true end
+HS_CFG.LOCAL_HOST_60HZ = GetModConfigData("local_host_60hz")
+if HS_CFG.LOCAL_HOST_60HZ ~= "off" and HS_CFG.LOCAL_HOST_60HZ ~= "solo" and HS_CFG.LOCAL_HOST_60HZ ~= "host" then
+    HS_CFG.LOCAL_HOST_60HZ = "solo"
+end
 HS_CFG.clip_cursor = false
 HS_CFG.hardware_tier = 1 -- 0=low, 1=balanced, 2=unleashed
 HS_CFG.clarity_grade = 0 -- 0=vanilla, 1=clarity(1080p), 2=ultra_hd(1x compute), 3=blu_ray(2x virtual-4K compute)
@@ -4340,6 +4349,42 @@ rawset(GLOBAL, "c_hscrashreport", function()
     end
 end)
 
+-- Live Pure feel tuning helper: c_hsopt('walkdamp'|'camdamp'|'predlead', 0..1.5)
+rawset(GLOBAL, "c_hsopt", function(key, val)
+    local ui_zh = ResolveUiIsZh()
+    if type(key) ~= "string" then
+        GLOBAL.print(ui_zh
+            and string.format("[HyperSmooth] 手感微调: c_hsopt('walkdamp'|'camdamp'|'predlead', 0~1.5) | 当前: walkdamp=%.2f camdamp=%.2f predlead=%.2f",
+                HS_CFG.WALK_DAMPING or 1.0, HS_CFG.CAMERA_DAMPING or 1.0, HS_CFG.PRED_LEAD_SCALE or 1.0)
+            or string.format("[HyperSmooth] Feel tuning: c_hsopt('walkdamp'|'camdamp'|'predlead', 0..1.5) | Current: walkdamp=%.2f camdamp=%.2f predlead=%.2f",
+                HS_CFG.WALK_DAMPING or 1.0, HS_CFG.CAMERA_DAMPING or 1.0, HS_CFG.PRED_LEAD_SCALE or 1.0))
+        return
+    end
+    local k = key:lower()
+    if k == "walkdamp" or k == "walk_damp" or k == "walk_damping" then
+        local nv = tonumber(val)
+        if nv == nil then nv = (HS_CFG.WALK_DAMPING > 0.01) and 0.0 or 1.0 end
+        HS_CFG.WALK_DAMPING = math.max(0.0, math.min(1.5, nv))
+        GLOBAL.print(string.format("[HyperSmooth] walk_damping = %.2f", HS_CFG.WALK_DAMPING))
+        return
+    elseif k == "camdamp" or k == "cam_damp" or k == "camera_damping" then
+        local nv = tonumber(val)
+        if nv == nil then nv = (HS_CFG.CAMERA_DAMPING > 0.01) and 0.0 or 1.0 end
+        HS_CFG.CAMERA_DAMPING = math.max(0.0, math.min(1.5, nv))
+        GLOBAL.print(string.format("[HyperSmooth] camera_damping = %.2f", HS_CFG.CAMERA_DAMPING))
+        return
+    elseif k == "predlead" or k == "pred_lead" then
+        local nv = tonumber(val)
+        if nv == nil then nv = (HS_CFG.PRED_LEAD_SCALE > 0.01) and 0.0 or 1.0 end
+        HS_CFG.PRED_LEAD_SCALE = math.max(0.0, math.min(1.5, nv))
+        GLOBAL.print(string.format("[HyperSmooth] pred_lead_scale = %.2f", HS_CFG.PRED_LEAD_SCALE))
+        return
+    end
+    GLOBAL.print(ui_zh
+        and ("[HyperSmooth] 未知选项 '" .. tostring(key) .. "'。可选: walkdamp, camdamp, predlead")
+        or ("[HyperSmooth] Unknown option '" .. tostring(key) .. "'. Valid: walkdamp, camdamp, predlead"))
+end)
+
 --------------------------------------------------------------------------------
 -- 1. Fast Mod Scan: cache parsed modinfo for disabled mods so switching menus
 --    doesn't re-read & re-compile 70+ unused modinfo.lua files from disk.
@@ -4821,11 +4866,51 @@ do
         return alpha_dt / dt
     end
 
-    AddClassPostConstruct("cameras/followcamera", function(self)
+    -- Exact analytical 2nd-order critically-damped springs (C1 velvety inertia, 0 overshoot, 100% Hz-invariant!)
+    local function StepCriticalSpring(x, v, target, half_life, dt)
+        if dt <= 0.0 then
+            return x, v
+        end
+        local hl = (half_life > 0.004) and half_life or 0.004
+        local y = 1.38629436111989 / hl
+        local ex = x - target
+        local j1 = v + ex * y
+        local eydt = math.exp(-y * dt)
+        local nx = target + eydt * (ex + j1 * dt)
+        local nv = eydt * (v - j1 * y * dt)
+        if math.abs(nx - target) < 1e-4 and math.abs(nv) < 1e-3 then
+            return target, 0.0
+        end
+        return nx, nv
+    end
+
+    local function NormalizeAngle360(a)
+        a = a % 360.0
+        if a < 0.0 then a = a + 360.0 end
+        return a
+    end
+
+    local function ShortestAngleDiff(from_deg, to_deg)
+        local d = (to_deg - from_deg) % 360.0
+        if d > 180.0 then d = d - 360.0 end
+        return d
+    end
+
+    local function StepCriticalAngleSpring(cur_deg, vel_deg, target_deg, half_life, dt)
+        local rel_x = -ShortestAngleDiff(cur_deg, target_deg)
+        local nx, nv = StepCriticalSpring(rel_x, vel_deg, 0.0, half_life, dt)
+        return NormalizeAngle360(target_deg + nx), nv
+    end
+
+    local function HookFollowCamera(self)
+        if type(self) ~= "table" or self._hs_cam240_hooked then
+            return
+        end
         local old_Update = self.Update
         if not old_Update then
             return
         end
+        self._hs_cam240_hooked = true
 
         local ct_target = nil
         local ct_need_reset = true
@@ -4841,6 +4926,24 @@ do
         local ct_prev_x, ct_prev_y, ct_prev_z = 0.0, 0.0, 0.0
         local ct_raw_x, ct_raw_y, ct_raw_z = 0.0, 0.0, 0.0
 
+        -- 2nd-order camera gimbal spring state (Pan 3D + Heading angular + Zoom distance)
+        local sp_pos_init = false
+        local sp_cx, sp_cy, sp_cz = 0.0, 0.0, 0.0
+        local sp_vx, sp_vy, sp_vz = 0.0, 0.0, 0.0
+        local sp_head_init = false
+        local sp_head, sp_head_v = 0.0, 0.0
+        local sp_dist_init = false
+        local sp_dist, sp_dist_v = 0.0, 0.0
+
+        local function ResetCameraSprings()
+            sp_pos_init = false
+            sp_vx, sp_vy, sp_vz = 0.0, 0.0, 0.0
+            sp_head_init = false
+            sp_head_v = 0.0
+            sp_dist_init = false
+            sp_dist_v = 0.0
+        end
+
         local old_Snap = self.Snap
         if type(old_Snap) == "function" then
             self.Snap = function(cam, ...)
@@ -4850,9 +4953,22 @@ do
                 ct_fast_streak = 0
                 ct_discrete_streak = 0
                 ct_continuous_bypass = false
+                ResetCameraSprings()
+                local fnSetMove = rawget(GLOBAL, "HyperSmooth_SetPlayerMoveState")
+                if type(fnSetMove) == "function" then
+                    fnSetMove(false, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, true)
+                end
+                if HS_HITFEEL ~= nil then
+                    HS_HITFEEL.punch_t = 99.0
+                end
                 return old_Snap(cam, ...)
             end
         end
+
+        local MOVE_UP    = rawget(GLOBAL, "CONTROL_MOVE_UP")
+        local MOVE_DOWN  = rawget(GLOBAL, "CONTROL_MOVE_DOWN")
+        local MOVE_LEFT  = rawget(GLOBAL, "CONTROL_MOVE_LEFT")
+        local MOVE_RIGHT = rawget(GLOBAL, "CONTROL_MOVE_RIGHT")
 
         self.Update = function(cam, dt, dontupdatepos)
             if dt == nil or dt <= 0 or dt > 0.25 or cam.paused then
@@ -4862,6 +4978,7 @@ do
                 ct_fast_streak = 0
                 ct_discrete_streak = 0
                 ct_continuous_bypass = false
+                ResetCameraSprings()
                 return old_Update(cam, dt, dontupdatepos)
             end
 
@@ -4869,28 +4986,100 @@ do
             ct_frame_idx = ct_frame_idx + 1
             local dx, dy, dz = 0.0, 0.0, 0.0
             local fnCamSmooth = rawget(GLOBAL, "HyperSmooth_SmoothCameraTarget")
+            local fnSetMove   = rawget(GLOBAL, "HyperSmooth_SetPlayerMoveState")
             local has_native_cam_smooth = (type(fnCamSmooth) == "function")
+            local has_native_move_state = (type(fnSetMove) == "function")
+            local player = rawget(GLOBAL, "ThePlayer")
+            local focal = rawget(GLOBAL, "TheFocalPoint")
+            local target_is_player = false
+            if player ~= nil and cam.target ~= nil then
+                if cam.target == player then
+                    target_is_player = true
+                elseif focal ~= nil and cam.target == focal
+                    and cam.target.entity ~= nil
+                    and type(cam.target.entity.GetParent) == "function"
+                    and cam.target.entity:GetParent() == player then
+                    target_is_player = true
+                end
+            end
             local cam240_active = current_skeletal_tween
                 and not dontupdatepos
                 and not cam.cutscene
-                and cam.target ~= nil
-                and cam.target == GLOBAL.ThePlayer
+                and target_is_player
+                and player.Transform ~= nil
                 and cam.target.Transform ~= nil
-                and (has_native_cam_smooth or (cam.target.components ~= nil and cam.target.components.locomotor == nil))
+                and (has_native_cam_smooth or (player.components ~= nil and player.components.locomotor == nil))
 
             if cam240_active then
-                local rx, ry, rz = cam.target.Transform:GetWorldPosition()
+                local rx, ry, rz = player.Transform:GetWorldPosition()
                 if rx == nil then
                     ct_target = nil
                     ct_need_reset = true
                     cam240_active = false
                 elseif has_native_cam_smooth then
-                    -- Unified Main-Thread C++ PLL Snapshot-Timeline Lockstep (0.00px phase error vs Character Sprite!)
-                    local need_reset = ct_need_reset or ct_target ~= cam.target or (ct_clock - ct_last_t) > 0.16
+                    local need_reset = ct_need_reset or ct_target ~= player or (ct_clock - ct_last_t) > 0.16
+                    if has_native_move_state then
+                        if MOVE_UP == nil then
+                            MOVE_UP    = rawget(GLOBAL, "CONTROL_MOVE_UP")
+                            MOVE_DOWN  = rawget(GLOBAL, "CONTROL_MOVE_DOWN")
+                            MOVE_LEFT  = rawget(GLOBAL, "CONTROL_MOVE_LEFT")
+                            MOVE_RIGHT = rawget(GLOBAL, "CONTROL_MOVE_RIGHT")
+                        end
+                        local w_inst = rawget(GLOBAL, "TheWorld")
+                        local is_master = (w_inst ~= nil and w_inst.ismastersim == true)
+                        local lag_comp_off = (not is_master) and (player.components == nil or player.components.locomotor == nil)
+                        local is_moving_input = false
+                        local want_dx, want_dz = 0.0, 0.0
+                        local pc = player.components and player.components.playercontroller or nil
+                        if pc ~= nil and not (GLOBAL.IsPaused and GLOBAL.IsPaused()) and pc.handler ~= nil then
+                            local is_en, is_hud = true, false
+                            if type(pc.IsEnabled) == "function" then
+                                is_en, is_hud = pc:IsEnabled()
+                            end
+                            local busy = (type(pc.IsBusy) == "function") and pc:IsBusy() or false
+                            local hopping = (type(pc.IsLocalOrRemoteHopping) == "function") and pc:IsLocalOrRemoteHopping() or false
+                            local bcu = player.components and player.components.boatcannonuser or nil
+                            local boat_locked = (bcu ~= nil and bcu.GetCannon and bcu:GetCannon() ~= nil)
+                                or (player.HasTag and (player:HasTag("steeringboat") or player:HasTag("rotatingboat")))
+                            local atk_locked = (player.sg ~= nil and type(player.sg.HasStateTag) == "function"
+                                and (player.sg:HasStateTag("attack") or player.sg:HasStateTag("busy")))
+                            if (is_en or is_hud) and not busy and not hopping and not boat_locked and not atk_locked then
+                                local vR = (MOVE_RIGHT and TheInput and TheInput.GetAnalogControlValue and TheInput:GetAnalogControlValue(MOVE_RIGHT)) or 0
+                                local vL = (MOVE_LEFT  and TheInput and TheInput.GetAnalogControlValue and TheInput:GetAnalogControlValue(MOVE_LEFT))  or 0
+                                local vU = (MOVE_UP    and TheInput and TheInput.GetAnalogControlValue and TheInput:GetAnalogControlValue(MOVE_UP))    or 0
+                                local vD = (MOVE_DOWN  and TheInput and TheInput.GetAnalogControlValue and TheInput:GetAnalogControlValue(MOVE_DOWN))  or 0
+                                local xdir = vR - vL
+                                local ydir = vU - vD
+                                local dz_rad = (GLOBAL.TUNING and GLOBAL.TUNING.CONTROLLER_DEADZONE_RADIUS) or 0.3
+                                if math.abs(xdir) >= dz_rad or math.abs(ydir) >= dz_rad then
+                                    if type(cam.GetRightVec) == "function" and type(cam.GetDownVec) == "function" then
+                                        local rv = cam:GetRightVec()
+                                        local dv = cam:GetDownVec()
+                                        if rv ~= nil and dv ~= nil then
+                                            local wx = rv.x * xdir - dv.x * ydir
+                                            local wz = rv.z * xdir - dv.z * ydir
+                                            local wl = math.sqrt(wx * wx + wz * wz)
+                                            if wl > 1e-4 then
+                                                want_dx = wx / wl
+                                                want_dz = wz / wl
+                                                is_moving_input = true
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                        local walk_damp = (type(HS_CFG.WALK_DAMPING) == "number") and HS_CFG.WALK_DAMPING or 1.0
+                        local pred_lead = (walk_damp > 0.01 and current_low_latency) and (HS_CFG.PRED_LEAD_SCALE or 1.0) or 0.0
+                        if need_reset then
+                            fnSetMove(lag_comp_off, false, 0.0, 0.0, rx, ry, rz, walk_damp, pred_lead, true)
+                        end
+                        fnSetMove(lag_comp_off, is_moving_input, want_dx, want_dz, rx, ry, rz, walk_damp, pred_lead, false)
+                    end
                     if need_reset then
                         fnCamSmooth(rx, ry, rz, 1)
                         fnCamSmooth(rx, ry, rz, 0)
-                        ct_target = cam.target
+                        ct_target = player
                         ct_need_reset = false
                         ct_last_t = ct_clock
                     else
@@ -4902,8 +5091,8 @@ do
                         end
                         ct_last_t = ct_clock
                     end
-                elseif ct_target ~= cam.target or (ct_clock - ct_last_t) > 0.16 then
-                    ct_target = cam.target
+                elseif ct_target ~= player or (ct_clock - ct_last_t) > 0.16 then
+                    ct_target = player
                     ct_need_reset = false
                     ct_prev_x, ct_prev_y, ct_prev_z = rx, ry, rz
                     ct_raw_x, ct_raw_y, ct_raw_z = rx, ry, rz
@@ -4920,7 +5109,6 @@ do
                     local mz = rz - ct_raw_z
                     local move_sq = mx * mx + my * my + mz * mz
                     if move_sq > 25.0 then
-                        -- Teleport / wormhole / cave jump (>5 units): hard snap
                         ct_prev_x, ct_prev_y, ct_prev_z = rx, ry, rz
                         ct_raw_x, ct_raw_y, ct_raw_z = rx, ry, rz
                         ct_snap_t = ct_clock
@@ -4988,6 +5176,16 @@ do
             local orig_cdist = cam.continuousdistancegain
             local eff_pan = orig_pan
 
+            local cam_damp = (HS_CFG.SMOOTH_CAMERA and type(HS_CFG.CAMERA_DAMPING) == "number") and HS_CFG.CAMERA_DAMPING or 0.0
+            local use_gimbal = (cam_damp > 0.01) and (not cam.cutscene) and (not dontupdatepos) and (cam.currentpos ~= nil)
+            local pre_cx, pre_cy, pre_cz = 0.0, 0.0, 0.0
+            local pre_head = cam.heading
+            local pre_dist = cam.distance
+            local had_shake = (cam.shake ~= nil)
+            if use_gimbal then
+                pre_cx, pre_cy, pre_cz = cam.currentpos.x, cam.currentpos.y, cam.currentpos.z
+            end
+
             if HS_CFG.SMOOTH_CAMERA then
                 eff_pan = EffectiveGain(orig_pan, dt)
                 cam.pangain = eff_pan
@@ -4996,35 +5194,127 @@ do
                 cam.continuousdistancegain = EffectiveGain(orig_cdist, dt)
             end
 
-            old_Update(cam, dt, dontupdatepos)
+            -- Suppress redundant intermediate Apply() during old_Update when we immediately apply our damped state
+            local orig_Apply = cam.Apply
+            local defer_apply = (type(orig_Apply) == "function") and (use_gimbal or (cam240_active and (dx ~= 0.0 or dy ~= 0.0 or dz ~= 0.0)))
+            if defer_apply then
+                cam.Apply = function() end
+            end
 
+            local ok_upd, upd_err = pcall(old_Update, cam, dt, dontupdatepos)
+
+            if defer_apply then
+                cam.Apply = orig_Apply
+            end
             if HS_CFG.SMOOTH_CAMERA then
                 cam.pangain = orig_pan
                 cam.headinggain = orig_heading
                 cam.distancegain = orig_dist
                 cam.continuousdistancegain = orig_cdist
             end
+            if not ok_upd then
+                error(upd_err)
+            end
 
-            -- Algebraically identical to lerp(orig_c, smooth + offset, alpha_p) + shake!
-            if cam240_active and (dx ~= 0.0 or dy ~= 0.0 or dz ~= 0.0) and cam.currentpos ~= nil then
-                local alpha_p = (type(eff_pan) == "number" and eff_pan > 0) and math.min(1.0, dt * eff_pan) or 0.0
-                if alpha_p > 0.0 then
-                    cam.currentpos.x = cam.currentpos.x + dx * alpha_p
-                    cam.currentpos.y = cam.currentpos.y + dy * alpha_p
-                    cam.currentpos.z = cam.currentpos.z + dz * alpha_p
-                    if cam.targetpos ~= nil then
-                        cam.targetpos.x = cam.targetpos.x + dx
-                        cam.targetpos.y = cam.targetpos.y + dy
-                        cam.targetpos.z = cam.targetpos.z + dz
-                    end
+            if use_gimbal and cam.targetpos ~= nil then
+                local shk_x, shk_y, shk_z = 0.0, 0.0, 0.0
+                if had_shake or cam.shake ~= nil then
+                    local alpha_old = (type(eff_pan) == "number" and eff_pan > 0) and math.min(1.0, dt * eff_pan) or 0.0
+                    local exp_cx = pre_cx + (cam.targetpos.x - pre_cx) * alpha_old
+                    local exp_cy = pre_cy + (cam.targetpos.y - pre_cy) * alpha_old
+                    local exp_cz = pre_cz + (cam.targetpos.z - pre_cz) * alpha_old
+                    shk_x = cam.currentpos.x - exp_cx
+                    shk_y = cam.currentpos.y - exp_cy
+                    shk_z = cam.currentpos.z - exp_cz
+                end
+
+                if cam240_active and (dx ~= 0.0 or dy ~= 0.0 or dz ~= 0.0) then
+                    cam.targetpos.x = cam.targetpos.x + dx
+                    cam.targetpos.y = cam.targetpos.y + dy
+                    cam.targetpos.z = cam.targetpos.z + dz
                     latency_stats.cam240_frames = latency_stats.cam240_frames + 1
-                    if type(cam.Apply) == "function" then
-                        cam:Apply()
+                end
+
+                -- 1) 2nd-order critically-damped Pan Gimbal Spring (silky start/stop inertia, 0 overshoot!)
+                local ext_jump_sq = (pre_cx - sp_cx) * (pre_cx - sp_cx) + (pre_cz - sp_cz) * (pre_cz - sp_cz)
+                local tgt_jump_sq = (cam.targetpos.x - sp_cx) * (cam.targetpos.x - sp_cx) + (cam.targetpos.z - sp_cz) * (cam.targetpos.z - sp_cz)
+                if not sp_pos_init or ext_jump_sq > 4.0 or tgt_jump_sq > 64.0 then
+                    sp_cx, sp_cy, sp_cz = pre_cx, pre_cy, pre_cz
+                    sp_vx, sp_vy, sp_vz = 0.0, 0.0, 0.0
+                    sp_pos_init = true
+                end
+                local g_pan = (type(orig_pan) == "number" and orig_pan > 0.1) and orig_pan or 4.0
+                local hl_pan = math.max(0.035, math.min(0.45, (0.75 / g_pan) * cam_damp))
+                sp_cx, sp_vx = StepCriticalSpring(sp_cx, sp_vx, cam.targetpos.x, hl_pan, dt)
+                sp_cy, sp_vy = StepCriticalSpring(sp_cy, sp_vy, cam.targetpos.y, hl_pan, dt)
+                sp_cz, sp_vz = StepCriticalSpring(sp_cz, sp_vz, cam.targetpos.z, hl_pan, dt)
+                cam.currentpos.x = sp_cx + shk_x
+                cam.currentpos.y = sp_cy + shk_y
+                cam.currentpos.z = sp_cz + shk_z
+
+                -- 2) 2nd-order critically-damped Q/E Heading Angular Spring (shortest-arc wraparound-safe!)
+                if cam.headingdelta == nil and cam.lastheadingdelta == nil
+                    and type(cam.heading) == "number" and type(cam.headingtarget) == "number" then
+                    if not sp_head_init or (type(pre_head) == "number" and math.abs(ShortestAngleDiff(sp_head, pre_head)) > 15.0) then
+                        sp_head = (type(pre_head) == "number") and pre_head or cam.heading
+                        sp_head_v = 0.0
+                        sp_head_init = true
                     end
+                    local g_head = (type(orig_heading) == "number" and orig_heading > 0.5) and orig_heading or 20.0
+                    local hl_head = math.max(0.018, math.min(0.14, (0.90 / g_head) * cam_damp))
+                    sp_head, sp_head_v = StepCriticalAngleSpring(sp_head, sp_head_v, cam.headingtarget, hl_head, dt)
+                    cam.heading = sp_head
+                else
+                    sp_head = (type(cam.heading) == "number") and cam.heading or sp_head
+                    sp_head_v = 0.0
+                    sp_head_init = (type(cam.heading) == "number")
+                end
+
+                -- 3) 2nd-order critically-damped Scroll Zoom Spring (velvety scroll wheel weight!)
+                if type(cam.distance) == "number" and type(cam.distancetarget) == "number" then
+                    if not sp_dist_init or (type(pre_dist) == "number" and math.abs(sp_dist - pre_dist) > 2.5) then
+                        sp_dist = (type(pre_dist) == "number") and pre_dist or cam.distance
+                        sp_dist_v = 0.0
+                        sp_dist_init = true
+                    end
+                    local g_dist = (cam.lastzoomdelta and orig_cdist or orig_dist)
+                    g_dist = (type(g_dist) == "number" and g_dist > 0.2) and g_dist or 1.0
+                    local hl_dist = math.max(0.035, math.min(0.32, (0.52 / math.max(g_dist, 1.0)) * cam_damp))
+                    sp_dist, sp_dist_v = StepCriticalSpring(sp_dist, sp_dist_v, cam.distancetarget, hl_dist, dt)
+                    cam.distance = sp_dist
+                end
+
+                if defer_apply and type(cam.Apply) == "function" then
+                    cam:Apply()
+                end
+            else
+                ResetCameraSprings()
+                if cam240_active and (dx ~= 0.0 or dy ~= 0.0 or dz ~= 0.0) and cam.currentpos ~= nil then
+                    local alpha_p = (type(eff_pan) == "number" and eff_pan > 0) and math.min(1.0, dt * eff_pan) or 0.0
+                    if alpha_p > 0.0 then
+                        cam.currentpos.x = cam.currentpos.x + dx * alpha_p
+                        cam.currentpos.y = cam.currentpos.y + dy * alpha_p
+                        cam.currentpos.z = cam.currentpos.z + dz * alpha_p
+                        if cam.targetpos ~= nil then
+                            cam.targetpos.x = cam.targetpos.x + dx
+                            cam.targetpos.y = cam.targetpos.y + dy
+                            cam.targetpos.z = cam.targetpos.z + dz
+                        end
+                        latency_stats.cam240_frames = latency_stats.cam240_frames + 1
+                    end
+                end
+                if defer_apply and type(cam.Apply) == "function" then
+                    cam:Apply()
                 end
             end
         end
-    end)
+    end
+
+    AddClassPostConstruct("cameras/followcamera", HookFollowCamera)
+    local existing_cam = rawget(GLOBAL, "TheCamera")
+    if existing_cam ~= nil then
+        HookFollowCamera(existing_cam)
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -7063,13 +7353,125 @@ for _, net_prefab in ipairs({ "forest_network", "cave_network", "lavaarena_netwo
     end)
 end
 
+local function BroadcastLocalHost60Hz(w, hz)
+    if w == nil or not w.ismastersim then return end
+    if hz == 60 then
+        if w.AddTag then w:AddTag("hypercore_sim60") end
+        if w.net ~= nil and w.net.AddTag then w.net:AddTag("hypercore_sim60") end
+    else
+        if w.RemoveTag then w:RemoveTag("hypercore_sim60") end
+        if w.net ~= nil and w.net.RemoveTag then w.net:RemoveTag("hypercore_sim60") end
+    end
+    local fnSend = rawget(GLOBAL, "SendModRPCToClient")
+    local fnGetRpc = rawget(GLOBAL, "GetClientModRPC")
+    local rpc_tbl = rawget(GLOBAL, "CLIENT_MOD_RPC")
+    local rpc_ns = type(rpc_tbl) == "table" and rpc_tbl["HyperCoreProto"] or nil
+    if type(fnSend) == "function" and type(fnGetRpc) == "function" and type(rpc_ns) == "table" and rpc_ns["SimTickRate"] ~= nil then
+        local rpc = fnGetRpc("HyperCoreProto", "SimTickRate")
+        local players = rawget(GLOBAL, "AllPlayers")
+        if type(players) == "table" then
+            for i = 1, #players do
+                local pl = players[i]
+                if pl ~= nil and pl.userid ~= nil then
+                    pcall(fnSend, rpc, pl.userid, hz)
+                end
+            end
+        end
+    end
+end
+
+local function IsInProcessLocalHostWorld()
+    local w = GLOBAL.TheWorld
+    if w == nil or w.ismastersim ~= true then
+        return false
+    end
+    local fnIsLocal = rawget(GLOBAL, "HyperSmooth_IsInProcessLocalHost")
+    if type(fnIsLocal) ~= "function" then
+        return false
+    end
+    local ok, is_local = pcall(fnIsLocal)
+    return ok and (is_local == true)
+end
+
+local function TryActivateLocalHost60Hz(mode_override)
+    local mode = mode_override or HS_CFG.LOCAL_HOST_60HZ
+    if mode == "off" or active_sim_tick_hz == 60 then
+        return false
+    end
+    if not IsInProcessLocalHostWorld() then
+        return false
+    end
+    local net = rawget(GLOBAL, "TheNet")
+    local max_players = 1
+    if net ~= nil and type(net.GetServerMaxPlayers) == "function" then
+        local ok_mp, mp = pcall(net.GetServerMaxPlayers, net)
+        if ok_mp and type(mp) == "number" and mp > 0 then
+            max_players = mp
+        end
+    end
+    if mode == "solo" and max_players > 1 then
+        return false
+    end
+    local prev_auto = HS_CFG.AUTO_60HZ_SIM
+    HS_CFG.AUTO_60HZ_SIM = true
+    TryActivate60HzSim("LocalHost60Hz:" .. tostring(mode))
+    HS_CFG.AUTO_60HZ_SIM = prev_auto
+    if active_sim_tick_hz == 60 then
+        local w = GLOBAL.TheWorld
+        if mode == "host" and w ~= nil then
+            BroadcastLocalHost60Hz(w, 60)
+            if not w._hs_local60_listener and type(w.ListenForEvent) == "function" then
+                w._hs_local60_listener = true
+                w:ListenForEvent("ms_playerjoined", function(_, pl)
+                    if active_sim_tick_hz == 60 and pl ~= nil and pl.userid ~= nil then
+                        local fnSend = rawget(GLOBAL, "SendModRPCToClient")
+                        local fnGetRpc = rawget(GLOBAL, "GetClientModRPC")
+                        local rpc_tbl = rawget(GLOBAL, "CLIENT_MOD_RPC")
+                        local rpc_ns = type(rpc_tbl) == "table" and rpc_tbl["HyperCoreProto"] or nil
+                        if type(fnSend) == "function" and type(fnGetRpc) == "function" and type(rpc_ns) == "table" and rpc_ns["SimTickRate"] ~= nil then
+                            pcall(fnSend, fnGetRpc("HyperCoreProto", "SimTickRate"), pl.userid, 60)
+                        end
+                    end
+                end)
+            end
+        end
+        return true
+    end
+    return false
+end
+
 AddSimPostInit(function()
-    if not HS_CFG.AUTO_60HZ_SIM then return end
     local w = GLOBAL.TheWorld
     if w ~= nil then
-        if (w.HasTag and w:HasTag("hypercore_sim60")) or (w.net and w.net.HasTag and w.net:HasTag("hypercore_sim60")) then
+        if HS_CFG.AUTO_60HZ_SIM and ((w.HasTag and w:HasTag("hypercore_sim60")) or (w.net and w.net.HasTag and w.net:HasTag("hypercore_sim60"))) then
             TryActivate60HzSim("SimPostInit")
+        elseif HS_CFG.LOCAL_HOST_60HZ == "solo" or HS_CFG.LOCAL_HOST_60HZ == "host" then
+            TryActivateLocalHost60Hz(HS_CFG.LOCAL_HOST_60HZ)
         end
+    end
+end)
+
+-- Live console toggle for in-process No-Caves Local Host true 60Hz <-> 30Hz testing
+rawset(GLOBAL, "c_hs60", function(enable_flag)
+    local ui_zh = ResolveUiIsZh()
+    if not IsInProcessLocalHostWorld() then
+        GLOBAL.print(ui_zh
+            and "[HyperSmooth] c_hs60() 仅限本机单进程无洞穴自建档使用；联机公共服/独立服由服务端自动安全协商（防与服务端不同步）。"
+            or "[HyperSmooth] c_hs60() only applies to in-process No-Caves local hosts; dedicated/public servers stay strictly server-negotiated.")
+        return false
+    end
+    local want60 = (enable_flag == nil) and (active_sim_tick_hz ~= 60) or (enable_flag == true or enable_flag == 60 or enable_flag == 1)
+    if want60 then
+        local ok = TryActivateLocalHost60Hz("host")
+        GLOBAL.print(string.format("[HyperSmooth] LocalHost SimTick -> %dHz (ok=%s)", active_sim_tick_hz, tostring(ok)))
+        return ok
+    else
+        local ok = TryRestore30HzSim("Console:c_hs60")
+        if ok and GLOBAL.TheWorld ~= nil then
+            BroadcastLocalHost60Hz(GLOBAL.TheWorld, 30)
+        end
+        GLOBAL.print(string.format("[HyperSmooth] LocalHost SimTick -> %dHz (ok=%s)", active_sim_tick_hz, tostring(ok)))
+        return ok
     end
 end)
 

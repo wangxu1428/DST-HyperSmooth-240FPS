@@ -38,12 +38,12 @@
 
 ## 怎么安装与使用？
 
-### 标准纯净版（`v2.9.7-pure2`）
+### 标准纯净版（`v2.9.8-pure`）
 1. **安装客户端模组**：在 Steam 创意工坊订阅并启用 **HyperSmooth · 饥荒超帧丝滑纯净引擎**（或将仓库内 `workshop_mod/dst_smooth_highfps` 复制到游戏 `mods/dst_smooth_highfps`）。
 2. **放入加速引擎 `dinput8.dll`**（创意工坊不会自动带 DLL 文件）：
    - 前往 [Releases 页面](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases) 下载对应纯净版压缩包（也支持用 DNH 伴侣自动拉取），完全关闭游戏后双击 `一键安装与更新.bat` 一键装好；
    - 或手动把 `dinput8.dll` 放进游戏目录 `<Don't Starve Together>/bin64/`（和 `dontstarve_steam_x64.exe` 在一起）。
-3. 进游戏后可在 **`ESC → 设置 → 画面 → 刷新率`** 里随时改目标帧率，或者直接在模组配置页按需勾选。
+3. 进游戏后可在 **`ESC → 设置 → 画面 → 刷新率`** 里随时改目标帧率；`v2.9.8-pure` 新增**关「行为预测」防卡顿、走路与镜头阻尼手感、农田作物防错位、以及单人无洞穴档默认真 60Hz**（依然 100% 不改原版画面），可在模组设置里直接选档或局内微调。
 
 > 💡 **想体验最新 v3.0.0（修好了关「行为预测」走路一卡一卡 + 走路/镜头阻尼感回归 + 单人无洞穴真 60Hz + 8 套手绘画风）？**  
 > 直接点这里去 [`studio-edition` 分支](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/tree/studio-edition)，打开 **`版本快照/`** 文件夹下载压缩包，解压双击一键安装即可！
@@ -56,6 +56,8 @@
 | :--- | :--- |
 | `c_hshud("simple" \| "detail" \| "off")` | 切换右上角帧率/延迟提示条显示（简洁 / 详细 / 隐藏） |
 | `c_hshud("zh" \| "en")` | 局内零重启切换中文 / 英文提示 |
+| `c_hsopt("walkdamp" \| "camdamp" \| "predlead", 0..1.5)` | 实时微调走路阻尼、镜头阻尼或关预测跟手提前量（`1` 默认，`0` 关闭） |
+| `c_hs60()` | 仅单人无洞穴本地档可用：手动切换真 60Hz / 30Hz（进公服自动禁用） |
 | `c_hsclip()` | 开关双屏防甩出鼠标锁 |
 | `c_hsprof()` | 扫描一下当前到底是哪个模组在让你掉帧 |
 | `c_hslatency()` | 查看当前操作延迟和网络状态 |
