@@ -83,6 +83,11 @@ HS_CFG.LOW_LATENCY_INPUT = GetModConfigData("low_latency_input")
 if HS_CFG.LOW_LATENCY_INPUT == nil then HS_CFG.LOW_LATENCY_INPUT = true end
 HS_CFG.SMOOTH_CAMERA = GetModConfigData("smooth_camera")
 if HS_CFG.SMOOTH_CAMERA == nil then HS_CFG.SMOOTH_CAMERA = true end
+HS_CFG.WALK_DAMPING = GetModConfigData("walk_damping")
+if type(HS_CFG.WALK_DAMPING) ~= "number" then HS_CFG.WALK_DAMPING = 1.0 end
+HS_CFG.CAMERA_DAMPING = GetModConfigData("camera_damping")
+if type(HS_CFG.CAMERA_DAMPING) ~= "number" then HS_CFG.CAMERA_DAMPING = 1.0 end
+HS_CFG.PRED_LEAD_SCALE = 1.0
 HS_CFG.SMOOTH_UI_240HZ = GetModConfigData("smooth_ui_240hz")
 if HS_CFG.SMOOTH_UI_240HZ == nil then HS_CFG.SMOOTH_UI_240HZ = true end
 HS_CFG.REDUCE_240HZ_CHURN = GetModConfigData("reduce_240hz_churn")
@@ -103,6 +108,10 @@ HS_CFG.SHOW_1PCT_LOW = GetModConfigData("show_1pct_low")
 if HS_CFG.SHOW_1PCT_LOW == nil then HS_CFG.SHOW_1PCT_LOW = true end
 HS_CFG.AUTO_60HZ_SIM = GetModConfigData("auto_60hz_sim")
 if HS_CFG.AUTO_60HZ_SIM == nil then HS_CFG.AUTO_60HZ_SIM = true end
+HS_CFG.LOCAL_HOST_60HZ = GetModConfigData("local_host_60hz")
+if HS_CFG.LOCAL_HOST_60HZ ~= "off" and HS_CFG.LOCAL_HOST_60HZ ~= "solo" and HS_CFG.LOCAL_HOST_60HZ ~= "host" then
+    HS_CFG.LOCAL_HOST_60HZ = "solo"
+end
 HS_CFG.clip_cursor = false
 HS_CFG.hardware_tier = 1 -- 0=low, 1=balanced, 2=unleashed
 HS_CFG.clarity_grade = 0 -- 0=vanilla, 1=clarity(1080p), 2=ultra_hd(1x compute), 3=blu_ray(2x virtual-4K compute)
@@ -114,7 +123,7 @@ HS_CFG.FOLIAGE_CANT_TAGS = {
     "monster", "animal", "bird", "insect", "epic", "boat",
 }
 HS_CFG.FOLIAGE_ONEOF_TAGS = {
-    "plant", "tree", "flower", "bush", "sapling", "reeds", "grass", "farm_plant", "lichen",
+    "plant", "tree", "flower", "bush", "sapling", "reeds", "grass", "lichen",
 }
 HS_CFG.canopy_cache = {
     accum = 999.0, last_cnt = 0, last_px = nil, last_pz = nil,
@@ -267,16 +276,16 @@ local TUNE_BOUNDS = {
     ar_l_over      = { min = 0.000, max = 0.080, default = 0.001, prec = 3 },
     ar_d_over      = { min = 0.000, max = 0.080, default = 0.001, prec = 3 },
     dither         = { min = 0.00,  max = 2.00,  default = 1.00 },
-    mip_bias       = { min = -1.20, max = 0.00,  default = -0.30 },
+    mip_bias       = { min = -1.20, max = 0.00,  default = 0.00 },
     -- Glow Pyramid & Atmospheric FX
-    bloom_str      = { min = 0.00,  max = 2.50,  default = 0.35 },
-    bloom_thresh   = { min = 0.00,  max = 0.95,  default = 0.65 },
+    bloom_str      = { min = 0.00,  max = 2.50,  default = 0.30 },
+    bloom_thresh   = { min = 0.00,  max = 0.95,  default = 0.72 },
     bloom_knee     = { min = 0.00,  max = 1.00,  default = 0.30 },
     bloom_chr      = { min = -0.50, max = 0.60,  default = 0.12 },
-    bloom_prot     = { min = 0.00,  max = 0.92,  default = 0.85 },
+    bloom_prot     = { min = 0.00,  max = 0.92,  default = 0.92 },
     bloom_warmth   = { min = -1.00, max = 1.00,  default = 0.25 },
     bloom_spread   = { min = 0.00,  max = 1.00,  default = 0.55 },
-    bloom_compress = { min = 0.00,  max = 0.80,  default = 0.10 },
+    bloom_compress = { min = 0.00,  max = 0.80,  default = 0.35 },
     glow_tail      = { min = 0.00,  max = 1.00,  default = 0.30 },
     light_wrap     = { min = 0.00,  max = 1.00,  default = 0.00 },
     glow_rim       = { min = 0.00,  max = 1.00,  default = 0.00 },
@@ -431,9 +440,9 @@ local PRESET_TUNE = {
     }),
     -- Preset 1: Eye-Care HD (clean native 2K anti-ringing CAS + 1.0x LM + physical linear bloom + Khronos PBR Neutral + GI Off)
     [1] = MakePresetTune({
-        sharp = 0.55, ink = 0.50, anti_ring = 0.92, dither = 1.00, mip_bias = -0.30, noise_floor = 0.030,
-        bloom_str = 0.28, bloom_thresh = 0.68, bloom_knee = 0.28, bloom_chr = 0.06, bloom_prot = 0.90,
-        bloom_warmth = 0.10, bloom_spread = 0.38, bloom_compress = 0.25, glow_tail = 0.12,
+        sharp = 0.55, ink = 0.35, anti_ring = 0.92, dither = 1.00, mip_bias = 0.00, noise_floor = 0.030,
+        bloom_str = 0.25, bloom_thresh = 0.72, bloom_knee = 0.28, bloom_chr = 0.06, bloom_prot = 0.92,
+        bloom_warmth = 0.10, bloom_spread = 0.38, bloom_compress = 0.35, glow_tail = 0.12,
         ao_str = 1.00, env_str = 0.00, dark_str = 0.00,
         surface_light = 0.00, shadow_density = 0.00, shadow_point_lights = 0, glint_str = 0.00,
         water_refl_str = 0.00, wind_sway_enabled = 0,
@@ -446,29 +455,32 @@ local PRESET_TUNE = {
         vignette = 0.00, grain = 0.00,
         vanilla_cc = 1.00, snow_cap = 1.00, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
     }),
-    -- Preset 2: Official Hand-Painted Remaster (Khronos PBR Neutral + L1 Warm Bounce GI + Sundial 4-ch Shadows + Canopy + Multi-Light + 4-Turf Rain BRDF + 1024 Premul Refl + Native 2K)
+    -- Preset 2: Official Hand-Painted Remaster Pro (Luminous Mild-AgX + Zero-Halo Charcoal Ink + Crisp 2K Strokes + Airy Sky Shadows + L1 GI)
     [2] = MakePresetTune({
-        sharp = 0.60, ink = 0.52, anti_ring = 0.92, dither = 1.00, mip_bias = -0.30, noise_floor = 0.030,
-        bloom_str = 0.36, bloom_thresh = 0.66, bloom_knee = 0.30, bloom_chr = 0.08, bloom_prot = 0.90,
-        bloom_warmth = 0.22, bloom_spread = 0.45, bloom_compress = 0.20, glow_tail = 0.20, god_rays = 0.15,
-        ao_str = 1.05, env_str = 1.00, dark_str = 0.00,
-        surface_light = 0.72, shade_warm = 0.56, shade_contrast = 0.50, shade_cool = 0.56, shade_dark = 0.44,
-        shadow_density = 0.45, shadow_length = 1.05, shadow_soft = 1.30, shadow_fade = 0.60, shadow_sway = 0.50, shadow_smooth = 0.65,
-        shadow_tint_r = 0.10, shadow_tint_g = 0.14, shadow_tint_b = 0.36, shadow_night = 1, shadow_hd = 1, shadow_skip_nightmare = 1,
-        shadow_point_lights = 1, shadow_point_strength = 0.85,
-        shadow_weather = 0.75, shadow_moon_blue = 0.45, shadow_dusk_point = 1.00, shadow_min_height = 0.00, shadow_flash_lights = 1,
+        sharp = 0.62, ink = 0.55, anti_ring = 0.92, dither = 1.00, mip_bias = -0.22, noise_floor = 0.030,
+        bloom_str = 0.28, bloom_thresh = 0.72, bloom_knee = 0.30, bloom_chr = 0.08, bloom_prot = 0.92,
+        bloom_warmth = 0.16, bloom_spread = 0.42, bloom_compress = 0.32, glow_tail = 0.18, god_rays = 0.16,
+        ao_str = 0.85, env_str = 1.00, dark_str = 0.00,
+        surface_light = 0.76, shade_warm = 0.62, shade_contrast = 0.48, shade_cool = 0.60, shade_dark = 0.28,
+        shadow_density = 0.52, shadow_length = 1.05, shadow_soft = 1.18, shadow_fade = 0.40, shadow_sway = 0.50, shadow_smooth = 0.65,
+        shadow_tint_r = 0.14, shadow_tint_g = 0.20, shadow_tint_b = 0.42, shadow_night = 1, shadow_hd = 1, shadow_skip_nightmare = 1,
+        shadow_point_lights = 1, shadow_point_strength = 0.85, shadow_oval_keep = 0.38,
+        shadow_weather = 0.75, shadow_moon_blue = 0.50, shadow_dusk_point = 1.00, shadow_min_height = 0.00, shadow_flash_lights = 1,
         water_refl_str = 0.78, water_refl_ripple = 0.55,
         wind_sway_enabled = 1, wind_sway_strength = 0.52, wind_wake_strength = 0.68,
-        anim_spline = 0.80, anim_crossfade = 55.00, sprite_detail = 0.35, ground_detail = 0.30,
+        anim_spline = 0.80, anim_crossfade = 55.00, sprite_detail = 0.46, ground_detail = 0.40,
         hitfeel_enabled = 1, hitfeel_hitstop = 1.00, hitfeel_recoil = 1.00, hitfeel_flash = 1.00, hitfeel_campunch = 0.95, hitfeel_vfx = 1.05,
-        vfx_fire_embers = 1.00, vfx_ambient_motes = 0.75, vfx_footsteps = 0.95,
-        vol_lightrays = 0.90, vol_cloud_shade = 0.90, vol_canopy_shade = 0.90,
-        ocean_pbr = 0.72, ocean_sky_refl = 0.48, ocean_sun_glow = 0.16, ocean_hide_waves = 0, vol_edge_fog = 0.75, vol_ground_fog = 0.45,
+        vfx_fire_embers = 0.95, vfx_ambient_motes = 0.75, vfx_footsteps = 0.95,
+        vol_lightrays = 0.80, vol_cloud_shade = 0.45, vol_canopy_shade = 0.68,
+        ocean_pbr = 0.75, ocean_sky_refl = 0.52, ocean_sun_glow = 0.16, ocean_hide_waves = 0, vol_edge_fog = 0.55, vol_ground_fog = 0.25,
         glint_str = 0.45, glint_density = 0.92, glint_grain = 0.85, glint_soft = 0.88,
-        exposure = 0.00, temp = 0.04, tint = 0.00, contrast = 0.02, lightness = 0.00, gamma = 1.00,
-        sat = 1.00, vibrance = 0.08, filmic = 0.45, hl_desat = 0.15, sun_fill = 0.00, tonemap_mode = 0, gi_mode = 1, gi_strength = 0.75, original_mix = 0.00,
-        vignette = 0.04, grain = 0.00,
-        vanilla_cc = 0.94, snow_cap = 0.95, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
+        exposure = 0.08, temp = 0.02, tint = 0.00, contrast = 0.01, lightness = 0.005, gamma = 1.05,
+        sat = 1.02, vibrance = 0.12, filmic = 0.32, hl_desat = 0.14, sun_fill = 0.00, tonemap_mode = 1, gi_mode = 1, gi_strength = 0.72, original_mix = 0.00,
+        slope_r = 1.01, slope_g = 1.02, slope_b = 1.03,
+        offset_r = 0.002, offset_g = 0.004, offset_b = 0.006,
+        power_r = 0.98, power_g = 0.98, power_b = 0.97,
+        vignette = 0.00, grain = 0.00,
+        vanilla_cc = 0.80, snow_cap = 0.95, sanity_color = 0, distort_free = 0, lunacy_filter = 0, sand_filter = 0,
     }),
 }
 
@@ -1433,8 +1445,8 @@ do
         local dt_num = (type(dt_step) == "number" and dt_step > 0.0 and dt_step < 0.5) and dt_step or 999.0
         cc.accum = (cc.accum or 999.0) + dt_num
         local moved = (cc.last_px == nil)
-            or (((px - cc.last_px) * (px - cc.last_px) + (pz - cc.last_pz) * (pz - cc.last_pz)) >= 4.0)
-        if cc.accum < 0.20 and not (moved and cc.accum >= 0.10) then
+            or (((px - cc.last_px) * (px - cc.last_px) + (pz - cc.last_pz) * (pz - cc.last_pz)) >= 9.0)
+        if cc.accum < 0.40 and not (moved and cc.accum >= 0.22) then
             return
         end
         cc.accum = 0.0
@@ -2897,8 +2909,8 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                 local fc = HS_CFG.foliage_cache
                 local dt_num = (type(dt_step) == "number" and dt_step > 0 and dt_step < 0.5) and dt_step or 999.0
                 fc.accum = (fc.accum or 999.0) + dt_num
-                if fc.accum >= 0.25 then
-                    fc.accum = 0.0
+                if fc.accum >= 0.40 then
+                    fc.accum = 0.08 -- Stagger phase off canopy & point-light scans so FindEntities never stack!
                     local sim = rawget(GLOBAL, "TheSim")
                     local args = fc.args_buf or {}
                     fc.args_buf = args
@@ -2909,17 +2921,20 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                             for i = 1, #ents do
                                 local e = ents[i]
                                 if e and e ~= player and e.Transform and e.HasTag and (not e.IsValid or e:IsValid()) then
-                                    -- Belt-and-suspenders rigid exclusion: structures/walls/players/chests/mobs NEVER sway!
+                                    -- Belt-and-suspenders rigid exclusion: structures/walls/players/chests/mobs/farm crops NEVER shear!
+                                    -- Farm plants bake a grounded soil01 mound (y=0..0.24m) into the same AnimState and already play
+                                    -- their own native looping breeze clip; vertex-shearing them detaches soil01 from the tilled tile.
                                     local rigid = e:HasTag("structure") or e:HasTag("wall") or e:HasTag("player")
                                         or e:HasTag("character") or e:HasTag("chest") or e:HasTag("heavy")
                                         or e:HasTag("locomotor") or e:HasTag("boat") or e:HasTag("INLIMBO") or e:HasTag("NOCLICK")
+                                        or e:HasTag("farm_plant") or e:HasTag("plantedsoil")
                                     if not rigid then
                                         local cls = 0
                                         if e:HasTag("tree") and not e:HasTag("stump") and not e:HasTag("burnt") then
                                             cls = 2
                                         elseif e:HasTag("plant") or e:HasTag("flower") or e:HasTag("bush")
                                             or e:HasTag("sapling") or e:HasTag("reeds") or e:HasTag("grass")
-                                            or e:HasTag("farm_plant") or e:HasTag("lichen") then
+                                            or e:HasTag("lichen") then
                                             cls = 1
                                         end
                                         if cls > 0 then
@@ -3056,7 +3071,7 @@ local function ApplyVisualPostProcess()
     local gpu_clarity_on = (not is_van) and IsGpuClarityActive()
     last_gpu_clarity_on = gpu_clarity_on
     local bcas_val      = (fl.cas and not gpu_clarity_on) and math.min(1.80, sharp_t) or 0.0
-    local deconv_val    = 0.0
+    local deconv_val    = fl.cas and ClampTuneValue("ink", tn.ink) or 0.0
     local dither_val    = (fl.cas and not gpu_clarity_on) and ClampTuneValue("dither", tn.dither) or 0.0
     local anti_ring     = ClampTuneValue("anti_ring", tn.anti_ring)
     local dark_prot     = ClampTuneValue("dark_prot", tn.dark_prot)
@@ -3160,6 +3175,9 @@ local function ApplyVisualPostProcess()
     end
     if ppe.HS_VisualFinal ~= nil then
         pcall(pp.EnablePostProcessEffect, pp, ppe.HS_VisualFinal, use_final)
+    end
+    if type(HS_ExtRuntime) == "table" and type(HS_ExtRuntime.SetVanillaSuspend) == "function" then
+        pcall(HS_ExtRuntime.SetVanillaSuspend, is_van)
     end
 end
 
@@ -3484,7 +3502,7 @@ SyncToNativePlugin = function(save_persist)
     if save_persist ~= false and TheSim and TheSim.SetPersistentString then
         local parts = {
             string.format(
-                "fps=%d;skeletal=%d;hud=%d;vp=%d;vm=%d;ll=%d;hm=%d;cc=%d;ht=%d;cg=%d;cs=%.2f;mf=%d;ms=%d;mh=%d;mvp=%d;mvm=%d;mll=%d;mhm=%d",
+                "fps=%d;skeletal=%d;hud=%d;vp=%d;vm=%d;ll=%d;hm=%d;cc=%d;ht=%d;cg=%d;cs=%.2f;mf=%d;ms=%d;mh=%d;mvp=%d;mvm=%d;mll=%d;mhm=%d;cfgv=2",
                 current_target_fps,
                 current_skeletal_tween and 1 or 0,
                 current_show_fps_hud and 1 or 0,
@@ -3590,6 +3608,19 @@ if TheSim and TheSim.GetPersistentString then
             end
             -- Full 74-key parameter persistence
             ParseTuneEntries(str, vis_tune)
+            -- Config schema v2 migration: clear legacy mip_bias=-0.30 & over-aggressive bloom defaults
+            local scfgv = tonumber(str:match(";cfgv=(%d+)")) or 1
+            if scfgv < 2 then
+                if vis_tune.mip_bias ~= nil and math.abs(vis_tune.mip_bias + 0.30) < 0.015 then
+                    vis_tune.mip_bias = 0.00
+                end
+                if vis_tune.bloom_thresh ~= nil and vis_tune.bloom_thresh <= 0.665 then
+                    vis_tune.bloom_thresh = 0.72
+                end
+                if vis_tune.bloom_compress ~= nil and vis_tune.bloom_compress <= 0.255 then
+                    vis_tune.bloom_compress = 0.35
+                end
+            end
         end
         SyncToNativePlugin(true)
     end)
@@ -3826,6 +3857,22 @@ do
                     return
                 end
                 inst._hs_hitfeel_hooked = true
+
+                -- Suppress Klei's vanilla yellowamulet full-character PushBloom ("giant white lightbulb" face blowout)
+                -- while keeping 100% of yellowamuletlight ground lighting & speed bonus intact!
+                if type(inst.DoPeriodicTask) == "function" then
+                    inst:DoPeriodicTask(0.20, function(player)
+                        if not (player and player.AnimState and player.replica and player.replica.inventory) then
+                            return
+                        end
+                        local slots = rawget(GLOBAL, "EQUIPSLOTS")
+                        local body_slot = (type(slots) == "table" and slots.BODY) or "body"
+                        local body_item = player.replica.inventory:GetEquippedItem(body_slot)
+                        if body_item ~= nil and body_item.prefab == "yellowamulet" then
+                            pcall(player.AnimState.ClearBloomEffectHandle, player.AnimState)
+                        end
+                    end)
+                end
 
                 -- 1) Host / Solo Exact Combat & Work Events
                 if type(inst.ListenForEvent) == "function" then
@@ -4441,7 +4488,7 @@ local FILTER_KEY_SET = {
     snow_cap = true, sanity_color = true, distort_free = true, lunacy_filter = true, sand_filter = true,
 }
 
-local function ApplyTuneValue(field, val)
+local function ApplyTuneValue(field, val, defer_sync)
     if type(field) ~= "string" or TUNE_BOUNDS[field] == nil then return false end
     SnapshotFlagsToCustom()
     local clamped = ClampTuneValue(field, val)
@@ -4466,7 +4513,9 @@ local function ApplyTuneValue(field, val)
     current_visual_preset = HasAnyCustomActive() and 3 or 0
     HS_CFG.active_builtin_id = nil
     visual_bench_timer = 12.0
-    SyncToNativePlugin(true)
+    if not defer_sync then
+        SyncToNativePlugin(true)
+    end
     hud_dirty_now = true
     return true
 end
@@ -4481,6 +4530,25 @@ rawset(GLOBAL, "c_hsopt", function(key, val)
         return
     end
     local k = key:lower()
+    if k == "walkdamp" or k == "walk_damp" or k == "walk_damping" then
+        local nv = (type(val) == "number") and math.max(0.0, math.min(1.8, val))
+            or ((val == false) and 0.0 or ((HS_CFG.WALK_DAMPING > 0.01) and 0.0 or 1.0))
+        HS_CFG.WALK_DAMPING = nv
+        GLOBAL.print(string.format("[HyperSmooth] walk_damping = %.2f", nv))
+        return
+    elseif k == "camdamp" or k == "cam_damp" or k == "camera_damping" then
+        local nv = (type(val) == "number") and math.max(0.0, math.min(1.8, val))
+            or ((val == false) and 0.0 or ((HS_CFG.CAMERA_DAMPING > 0.01) and 0.0 or 1.0))
+        HS_CFG.CAMERA_DAMPING = nv
+        GLOBAL.print(string.format("[HyperSmooth] camera_damping = %.2f", nv))
+        return
+    elseif k == "predlead" or k == "pred_lead" then
+        local nv = (type(val) == "number") and math.max(0.0, math.min(1.5, val))
+            or ((val == false) and 0.0 or ((HS_CFG.PRED_LEAD_SCALE > 0.01) and 0.0 or 1.0))
+        HS_CFG.PRED_LEAD_SCALE = nv
+        GLOBAL.print(string.format("[HyperSmooth] pred_lead_scale = %.2f", nv))
+        return
+    end
     if k == "off" or k == "vanilla" or k == "reset" then
         current_visual_preset = 0
         visual_bench_timer = 12.0
@@ -4492,8 +4560,8 @@ rawset(GLOBAL, "c_hsopt", function(key, val)
     local field = OPT_ALIASES[k]
     if not field then
         GLOBAL.print(ui_zh
-            and ("[HyperSmooth] 未知选项 '" .. tostring(key) .. "'。可选: af16, lightmap, mip, cas, ao, env, bloom, tone, dark, filter, off")
-            or ("[HyperSmooth] Unknown option '" .. tostring(key) .. "'. Valid: af16, lightmap, mip, cas, ao, env, bloom, tone, dark, filter, off"))
+            and ("[HyperSmooth] 未知选项 '" .. tostring(key) .. "'。可选: af16, lightmap, mip, cas, ao, env, bloom, tone, dark, filter, walkdamp, camdamp, predlead, off")
+            or ("[HyperSmooth] Unknown option '" .. tostring(key) .. "'. Valid: af16, lightmap, mip, cas, ao, env, bloom, tone, dark, filter, walkdamp, camdamp, predlead, off"))
         return
     end
     SnapshotFlagsToCustom()
@@ -5556,8 +5624,8 @@ do
             en        = "Vanilla Pure",
             tag_zh    = "0改动 · 原生泛光",
             tag_en    = "Stock · Pure Bloom",
-            desc_zh   = "100% 原始画质与原版魔光/火光泛光，不加任何特效，保留 240 帧与低延迟。",
-            desc_en   = "100% untouched stock visuals & vanilla bloom; keeps 240Hz & low-latency.",
+            desc_zh   = "100% 原版画面与原生火光泛光，保留 240 帧与极低延迟。",
+            desc_en   = "100% untouched stock visuals & bloom; keeps 240Hz.",
             accent    = { 0.68, 0.76, 0.86 },
             flags     = CopyFlags(0),
             tune      = BuildGalleryTune(0),
@@ -5569,8 +5637,8 @@ do
             en        = "Eye-Care HD",
             tag_zh    = "清晰锐利 · 原版配色",
             tag_en    = "Crisp · True Color",
-            desc_zh   = "BCAS 墨线清晰 + 16×AF + 1.0×高清光照 + 柔光，严格保留原版配色久玩护眼。",
-            desc_en   = "BCAS ink + 16x AF + 1.0x LightMap + gentle glow; true vanilla palette.",
+            desc_zh   = "墨线清晰 + 16×AF + 1.0×光照 + 柔光，原汁原味久玩护眼。",
+            desc_en   = "Crisp ink + 16x AF + 1.0x LightMap; true stock colors.",
             accent    = { 0.42, 0.88, 0.72 },
             flags     = CopyFlags(1),
             tune      = BuildGalleryTune(1),
@@ -5579,98 +5647,175 @@ do
             id        = "handpainted_remaster",
             preset_id = 2,
             zh        = "官方手绘重制",
-            en        = "Official Hand-Painted Remaster",
-            tag_zh    = "PBR中性 · L1全局光",
-            tag_en    = "PBR Neutral · L1 GI",
-            desc_zh   = "1:1 还原饥荒手绘本色与纯正黑位 + L1 暖光反弹全局光、真日晷4通道影、棚影柔化、物理雨地与 1024 倒影，2K 稳跑 200+ 帧。",
-            desc_en   = "True DST hand-painted palette (Khronos PBR Neutral) + L1 warm-bounce GI, sundial 4-ch shadows, canopy shade, wet BRDF & 1024 refl at 200+ FPS.",
-            accent    = { 0.96, 0.76, 0.36 },
+            en        = "Hand-Painted Pro",
+            tag_zh    = "明亮透彻 · 炭笔2K",
+            tag_en    = "Luminous · 2K Ink",
+            desc_zh   = "去暗提亮精修版！零白边炭笔墨线 + 2K 笔触 + 透亮长影与 L1 反弹。",
+            desc_en   = "De-darkened remaster: crisp charcoal ink, 2K strokes & airy shadows.",
+            accent    = { 0.98, 0.78, 0.36 },
             flags     = CopyFlags(2),
             tune      = BuildGalleryTune(2),
         },
         {
-            id        = "storybook",
+            id        = "morning_fresh",
             preset_id = 3,
-            zh        = "电影绘本",
-            en        = "Cinematic Storybook",
-            tag_zh    = "轻度AgX · 暖阳绘本",
-            tag_en    = "Mild AgX · Storybook",
-            desc_zh   = "轻度 AgX 电影胶片曲线 + 暖阳色温 + L1 暖光反弹全局光 + 全 3D 光影，浓墨重彩的绘本电影氛围。",
-            desc_en   = "Mild AgX storybook curve + warm golden balance + L1 warm-bounce GI & full 3D lighting.",
-            accent    = { 0.48, 0.84, 1.00 },
+            zh        = "清爽晨光",
+            en        = "Crisp Morning",
+            tag_zh    = "清冽晨露 · 天蓝影",
+            tag_en    = "Fresh Dawn · Airy",
+            desc_zh   = "7点清晨微风感！清冽冷暖光照 + 浅天蓝透明长影 + 柔亮晨曦光束。",
+            desc_en   = "Crisp 7AM daylight, dew-blue airy shadows & clean morning shafts.",
+            accent    = { 0.42, 0.90, 1.00 },
             flags     = CopyFlags(2, { dark_clarity = false, clean_filter = false }),
             tune      = BuildGalleryTune(2, {
-                sharp = 0.65, ink = 0.55, sprite_detail = 0.40, ground_detail = 0.35,
-                bloom_str = 0.42, bloom_thresh = 0.65, bloom_knee = 0.30, bloom_chr = 0.10, bloom_prot = 0.88,
-                bloom_warmth = 0.32, bloom_spread = 0.48, bloom_compress = 0.20, glow_tail = 0.22, god_rays = 0.20,
-                ao_str = 1.10, env_str = 1.00, surface_light = 0.75, shade_warm = 0.58, shade_contrast = 0.52, shade_cool = 0.58, shade_dark = 0.45,
-                shadow_density = 0.45, shadow_length = 1.05, shadow_soft = 1.30, shadow_point_lights = 1, shadow_point_strength = 0.85,
-                shadow_weather = 0.75, shadow_moon_blue = 0.45, shadow_flash_lights = 1,
-                vol_lightrays = 1.00, vol_lightrays_everywhere = 0, vol_cloud_shade = 1.00, vol_canopy_shade = 0.90,
-                vol_ground_fog = 0.70, vol_edge_fog = 0.85,
-                ocean_pbr = 0.72, ocean_sky_refl = 0.48, ocean_sun_glow = 0.18, ocean_hide_waves = 0, water_refl_str = 0.78,
-                wind_sway_enabled = 1, wind_sway_strength = 0.55, wind_wake_strength = 0.70, glint_str = 0.48,
-                vfx_fire_embers = 1.05, vfx_ambient_motes = 0.80, vfx_footsteps = 1.00, hitfeel_enabled = 1,
-                exposure = 0.00, temp = 0.14, tint = -0.01, contrast = 0.04, lightness = 0.00, gamma = 1.00,
-                sat = 1.02, vibrance = 0.14, filmic = 0.60, hl_desat = 0.25, sun_fill = 0.00, tonemap_mode = 1,
-                gi_mode = 1, gi_strength = 0.80,
-                vignette = 0.08, grain = 0.00, vanilla_cc = 0.88, snow_cap = 0.95,
+                sharp = 0.60, ink = 0.48, mip_bias = -0.25, sprite_detail = 0.45, ground_detail = 0.42, dark_str = 0.00,
+                bloom_str = 0.28, bloom_thresh = 0.72, bloom_knee = 0.28, bloom_chr = 0.06, bloom_prot = 0.92,
+                bloom_warmth = 0.04, bloom_spread = 0.42, bloom_compress = 0.30, glow_tail = 0.16, god_rays = 0.22,
+                ao_str = 0.75, env_str = 1.00, surface_light = 0.74, shade_warm = 0.56, shade_contrast = 0.44, shade_cool = 0.68, shade_dark = 0.22,
+                shadow_density = 0.46, shadow_length = 1.15, shadow_soft = 1.24, shadow_fade = 0.40, shadow_oval_keep = 0.36,
+                shadow_tint_r = 0.18, shadow_tint_g = 0.28, shadow_tint_b = 0.50,
+                shadow_point_lights = 1, shadow_point_strength = 0.78, shadow_weather = 0.75, shadow_moon_blue = 0.58, shadow_flash_lights = 1,
+                vol_lightrays = 0.90, vol_lightrays_everywhere = 1, vol_cloud_shade = 0.30, vol_canopy_shade = 0.55,
+                vol_ground_fog = 0.28, vol_edge_fog = 0.45,
+                ocean_pbr = 0.80, ocean_sky_refl = 0.62, ocean_sun_glow = 0.20, ocean_hide_waves = 0, water_refl_str = 0.82, water_refl_ripple = 0.55,
+                wind_sway_enabled = 1, wind_sway_strength = 0.60, wind_wake_strength = 0.75, glint_str = 0.55,
+                vfx_fire_embers = 0.85, vfx_ambient_motes = 0.85, vfx_footsteps = 0.90, hitfeel_enabled = 1,
+                exposure = 0.12, temp = -0.05, tint = 0.02, contrast = 0.01, lightness = 0.010, gamma = 1.07,
+                sat = 1.03, vibrance = 0.15, filmic = 0.28, hl_desat = 0.10, sun_fill = 0.00, tonemap_mode = 1,
+                slope_r = 1.00, slope_g = 1.03, slope_b = 1.07,
+                offset_r = 0.004, offset_g = 0.009, offset_b = 0.014,
+                power_r = 0.97, power_g = 0.96, power_b = 0.94,
+                gi_mode = 1, gi_strength = 0.62,
+                vignette = 0.00, grain = 0.00, vanilla_cc = 0.66, snow_cap = 0.92,
             }),
         },
         {
-            id        = "cozy_firelight",
+            id        = "bright_minimal",
             preset_id = 3,
-            zh        = "篝火暖夜",
-            en        = "Cozy Firelight",
-            tag_zh    = "L2全局光 · 石墙挡火",
-            tag_en    = "L2 Radiance · Campfire",
-            desc_zh   = "琥珀暖夜 + L2 2D Radiance Cascades 实时全局光（石墙真实挡火光、门洞漏光）+ 强 360° 篝火投影。",
-            desc_en   = "Warm amber nights + L2 2D Radiance Cascades GI (walls block firelight, doorways spill glow) & bold 360-deg fire shadows.",
-            accent    = { 1.00, 0.56, 0.30 },
+            zh        = "明快简雅",
+            en        = "Bright Minimal",
+            tag_zh    = "简易明亮 · 零雾零暗角",
+            tag_en    = "Clean · Zero Clutter",
+            desc_zh   = "极简清爽明亮手绘！去雾去暗角去云影，高通透色阶+利落墨线。",
+            desc_en   = "Ultra-clean bright hand-painted look: zero fog/vignette & crisp ink.",
+            accent    = { 0.96, 0.92, 0.52 },
+            flags     = CopyFlags(2, { dark_clarity = false, clean_filter = false }),
+            tune      = BuildGalleryTune(2, {
+                sharp = 0.62, ink = 0.55, mip_bias = -0.25, sprite_detail = 0.48, ground_detail = 0.42, dark_str = 0.00,
+                bloom_str = 0.20, bloom_thresh = 0.76, bloom_knee = 0.25, bloom_chr = 0.05, bloom_prot = 0.92,
+                bloom_warmth = 0.08, bloom_spread = 0.35, bloom_compress = 0.35, glow_tail = 0.10, god_rays = 0.00,
+                ao_str = 0.70, env_str = 0.85, surface_light = 0.55, shade_warm = 0.52, shade_contrast = 0.38, shade_cool = 0.54, shade_dark = 0.18,
+                shadow_density = 0.44, shadow_length = 0.95, shadow_soft = 1.15, shadow_fade = 0.38, shadow_oval_keep = 0.38,
+                shadow_tint_r = 0.18, shadow_tint_g = 0.24, shadow_tint_b = 0.42,
+                shadow_point_lights = 1, shadow_point_strength = 0.65, shadow_weather = 0.60, shadow_moon_blue = 0.45, shadow_flash_lights = 1,
+                vol_lightrays = 0.00, vol_lightrays_everywhere = 0, vol_cloud_shade = 0.00, vol_canopy_shade = 0.32,
+                vol_ground_fog = 0.00, vol_edge_fog = 0.15,
+                ocean_pbr = 0.68, ocean_sky_refl = 0.50, ocean_sun_glow = 0.12, ocean_hide_waves = 0, water_refl_str = 0.70, water_refl_ripple = 0.50,
+                wind_sway_enabled = 1, wind_sway_strength = 0.40, wind_wake_strength = 0.60, glint_str = 0.35,
+                vfx_fire_embers = 0.80, vfx_ambient_motes = 0.35, vfx_footsteps = 0.85, hitfeel_enabled = 1,
+                exposure = 0.14, temp = 0.01, tint = 0.01, contrast = 0.00, lightness = 0.015, gamma = 1.09,
+                sat = 1.04, vibrance = 0.16, filmic = 0.22, hl_desat = 0.08, sun_fill = 0.00, tonemap_mode = 1,
+                slope_r = 1.02, slope_g = 1.03, slope_b = 1.04,
+                offset_r = 0.006, offset_g = 0.008, offset_b = 0.010,
+                power_r = 0.95, power_g = 0.95, power_b = 0.95,
+                gi_mode = 1, gi_strength = 0.52,
+                vignette = 0.00, grain = 0.00, vanilla_cc = 0.60, snow_cap = 0.90,
+            }),
+        },
+        {
+            id        = "ghibli_watercolor",
+            preset_id = 3,
+            zh        = "吉卜力水彩",
+            en        = "Sunlit Watercolor",
+            tag_zh    = "晴日绘本 · 斑驳树影",
+            tag_en    = "Pastoral · Komorebi",
+            desc_zh   = "鲜活青绿草木 + 暖阳冷蓝水彩阴影 + 树冠斑驳光影与镜面水波。",
+            desc_en   = "Vibrant pastoral greens, sunlit watercolor shadows & mirror ocean.",
+            accent    = { 0.46, 0.92, 0.62 },
+            flags     = CopyFlags(2, { dark_clarity = false, clean_filter = false }),
+            tune      = BuildGalleryTune(2, {
+                sharp = 0.58, ink = 0.45, mip_bias = -0.20, sprite_detail = 0.42, ground_detail = 0.38, dark_str = 0.00,
+                bloom_str = 0.36, bloom_thresh = 0.68, bloom_knee = 0.30, bloom_warmth = 0.24, bloom_spread = 0.50, glow_tail = 0.24, light_wrap = 0.10, god_rays = 0.28,
+                ao_str = 0.90, env_str = 1.05, surface_light = 0.78, shade_warm = 0.64, shade_contrast = 0.48, shade_cool = 0.66, shade_dark = 0.30,
+                shadow_density = 0.52, shadow_length = 1.08, shadow_soft = 1.25, shadow_fade = 0.40, shadow_oval_keep = 0.36,
+                shadow_tint_r = 0.14, shadow_tint_g = 0.24, shadow_tint_b = 0.46,
+                shadow_point_lights = 1, shadow_point_strength = 0.85, shadow_weather = 0.85, shadow_moon_blue = 0.58, shadow_flash_lights = 1,
+                vol_lightrays = 1.05, vol_lightrays_everywhere = 1, vol_cloud_shade = 0.75, vol_canopy_shade = 0.95,
+                vol_ground_fog = 0.55, vol_edge_fog = 0.70,
+                ocean_pbr = 0.82, ocean_sky_refl = 0.60, ocean_sun_glow = 0.22, ocean_hide_waves = 0, water_refl_str = 0.85, water_refl_ripple = 0.60,
+                wind_sway_enabled = 1, wind_sway_strength = 0.68, wind_wake_strength = 0.80, glint_str = 0.58,
+                vfx_fire_embers = 0.95, vfx_ambient_motes = 0.95, vfx_footsteps = 0.95, hitfeel_enabled = 1,
+                exposure = 0.09, temp = 0.10, tint = 0.03, contrast = 0.02, lightness = 0.005, gamma = 1.05,
+                sat = 1.07, vibrance = 0.22, filmic = 0.40, hl_desat = 0.18, sun_fill = 0.00, tonemap_mode = 1,
+                slope_r = 1.03, slope_g = 1.04, slope_b = 1.01,
+                offset_r = 0.002, offset_g = 0.006, offset_b = 0.011,
+                power_r = 0.98, power_g = 0.96, power_b = 0.98,
+                gi_mode = 1, gi_strength = 0.75,
+                vignette = 0.03, grain = 0.00, vanilla_cc = 0.70, snow_cap = 0.95,
+            }),
+        },
+        {
+            id        = "gothic_etching",
+            preset_id = 3,
+            zh        = "哥特版画",
+            en        = "Gothic Woodcut",
+            tag_zh    = "暗黑童话 · 浓墨纸纹",
+            tag_en    = "Bold Ink · Print Grain",
+            desc_zh   = "饥荒本味哥特钢笔插画！深邃炭墨勾边 + 暖羊皮纸高光与微纸纹。",
+            desc_en   = "Tim Burton gothic ink: bold charcoal outlines & parchment grain.",
+            accent    = { 0.82, 0.68, 0.98 },
+            flags     = CopyFlags(2, { dark_clarity = false, clean_filter = false }),
+            tune      = BuildGalleryTune(2, {
+                sharp = 0.68, ink = 0.95, mip_bias = -0.25, sprite_detail = 0.55, ground_detail = 0.45, dark_str = 0.00,
+                bloom_str = 0.34, bloom_thresh = 0.66, bloom_knee = 0.30, bloom_warmth = 0.32, bloom_spread = 0.46, glow_tail = 0.26, god_rays = 0.18,
+                ao_str = 1.12, env_str = 1.00, surface_light = 0.84, shade_warm = 0.64, shade_contrast = 0.60, shade_cool = 0.64, shade_dark = 0.46,
+                shadow_density = 0.60, shadow_length = 1.18, shadow_soft = 1.10, shadow_fade = 0.36, shadow_oval_keep = 0.40,
+                shadow_tint_r = 0.08, shadow_tint_g = 0.12, shadow_tint_b = 0.26,
+                shadow_point_lights = 1, shadow_point_strength = 0.95, shadow_weather = 0.80, shadow_moon_blue = 0.60, shadow_flash_lights = 1,
+                vol_lightrays = 0.80, vol_lightrays_everywhere = 0, vol_cloud_shade = 0.75, vol_canopy_shade = 0.80,
+                vol_ground_fog = 0.55, vol_edge_fog = 0.80,
+                ocean_pbr = 0.70, ocean_sky_refl = 0.45, ocean_sun_glow = 0.14, ocean_hide_waves = 0, water_refl_str = 0.76,
+                wind_sway_enabled = 1, wind_sway_strength = 0.52, wind_wake_strength = 0.68, glint_str = 0.40,
+                vfx_fire_embers = 1.10, vfx_ambient_motes = 0.75, vfx_footsteps = 0.95, hitfeel_enabled = 1,
+                exposure = 0.02, temp = -0.04, tint = -0.02, contrast = 0.08, lightness = 0.00, gamma = 1.01,
+                sat = 0.92, vibrance = 0.08, filmic = 0.52, hl_desat = 0.24, sun_fill = 0.00, tonemap_mode = 1,
+                slope_r = 1.04, slope_g = 1.01, slope_b = 0.98,
+                offset_r = -0.004, offset_g = -0.001, offset_b = 0.006,
+                power_r = 1.02, power_g = 1.02, power_b = 1.00,
+                gi_mode = 1, gi_strength = 0.78,
+                vignette = 0.10, grain = 0.09, vanilla_cc = 0.86, snow_cap = 0.95,
+            }),
+        },
+        {
+            id        = "moonlit_fire",
+            preset_id = 3,
+            zh        = "幻月暖夜",
+            en        = "Moonlit Hearth",
+            tag_zh    = "L2挡火 · 洞穴夜战",
+            tag_en    = "L2 GI · Cave & Night",
+            desc_zh   = "L2 石墙真实挡火光 + 清冷银蓝月影 + 暖琥珀火堆 + 暗部通透护眼。",
+            desc_en   = "L2 wall-blocked firelight, silver moonlight & clear readable caves.",
+            accent    = { 1.00, 0.58, 0.30 },
             flags     = CopyFlags(2, { dark_clarity = true, clean_filter = false }),
             tune      = BuildGalleryTune(2, {
-                sharp = 0.60, ink = 0.55, sprite_detail = 0.40, ground_detail = 0.35, dark_str = 0.55,
-                bloom_str = 0.48, bloom_thresh = 0.62, bloom_knee = 0.30, bloom_warmth = 0.52, bloom_spread = 0.55, bloom_prot = 0.88, glow_tail = 0.35, light_wrap = 0.18, god_rays = 0.20,
-                ao_str = 1.15, env_str = 1.00, surface_light = 0.82, shade_warm = 0.64, shade_contrast = 0.58, shade_cool = 0.58, shade_dark = 0.50,
-                shadow_density = 0.52, shadow_length = 1.12, shadow_soft = 1.25, shadow_point_lights = 1, shadow_point_strength = 0.98,
-                shadow_dusk_point = 1.15, shadow_weather = 0.75, shadow_moon_blue = 0.65, shadow_flash_lights = 1,
-                vol_lightrays = 0.85, vol_lightrays_everywhere = 0, vol_cloud_shade = 0.85, vol_canopy_shade = 0.85,
-                vol_ground_fog = 0.65, vol_edge_fog = 0.80,
-                ocean_pbr = 0.65, ocean_sky_refl = 0.42, ocean_sun_glow = 0.12, ocean_hide_waves = 0, water_refl_str = 0.72,
-                wind_sway_enabled = 1, wind_sway_strength = 0.50, wind_wake_strength = 0.65, glint_str = 0.38,
-                vfx_fire_embers = 1.20, vfx_ambient_motes = 0.80, vfx_footsteps = 0.90, hitfeel_enabled = 1,
-                exposure = 0.02, temp = 0.28, tint = -0.02, contrast = 0.05, lightness = 0.00, gamma = 0.98,
-                sat = 1.02, vibrance = 0.18, filmic = 0.55, hl_desat = 0.30, sun_fill = 0.00, tonemap_mode = 1,
-                gi_mode = 2, gi_strength = 0.90,
-                vignette = 0.10, grain = 0.00, vanilla_cc = 0.78,
-            }),
-        },
-        {
-            id        = "misty_canopy",
-            preset_id = 3,
-            zh        = "林间晨雾",
-            en        = "Misty Canopy",
-            tag_zh    = "斑驳棚影 · L1全局光",
-            tag_en    = "Komorebi · L1 GI",
-            desc_zh   = "全域阳光柱 + 树冠斑驳棚影（木漏れ日）+ L1 暖光反弹全局光 + 受光薄雾与镜面海，自然风光首选。",
-            desc_en   = "All-turf sunbeams, dappled canopy Komorebi shade, L1 warm-bounce GI, lit mist & PBR mirror ocean.",
-            accent    = { 0.46, 0.90, 0.62 },
-            flags     = CopyFlags(2, { dark_clarity = false, clean_filter = false }),
-            tune      = BuildGalleryTune(2, {
-                sharp = 0.58, ink = 0.50, sprite_detail = 0.38, ground_detail = 0.35,
-                bloom_str = 0.44, bloom_thresh = 0.65, bloom_knee = 0.30, bloom_warmth = 0.28, bloom_spread = 0.52, glow_tail = 0.28, light_wrap = 0.14, god_rays = 0.35,
-                ao_str = 1.05, env_str = 1.08, surface_light = 0.76, shade_warm = 0.55, shade_contrast = 0.50, shade_cool = 0.62, shade_dark = 0.45,
-                shadow_density = 0.46, shadow_length = 1.10, shadow_soft = 1.38, shadow_point_lights = 1, shadow_point_strength = 0.85,
-                shadow_weather = 0.85, shadow_moon_blue = 0.60, shadow_flash_lights = 1,
-                vol_lightrays = 1.20, vol_lightrays_everywhere = 1, vol_cloud_shade = 1.15, vol_canopy_shade = 1.15,
-                vol_ground_fog = 0.95, vol_edge_fog = 1.00,
-                ocean_pbr = 0.82, ocean_sky_refl = 0.58, ocean_sun_glow = 0.22, ocean_hide_waves = 0, water_refl_str = 0.85, water_refl_ripple = 0.60,
-                wind_sway_enabled = 1, wind_sway_strength = 0.72, wind_wake_strength = 0.80, glint_str = 0.55,
-                vfx_fire_embers = 1.00, vfx_ambient_motes = 1.00, vfx_footsteps = 0.95, hitfeel_enabled = 1,
-                exposure = 0.02, temp = 0.12, tint = 0.02, contrast = 0.02, lightness = 0.01, gamma = 1.00,
-                sat = 1.02, vibrance = 0.16, filmic = 0.50, hl_desat = 0.28, sun_fill = 0.00, tonemap_mode = 1,
-                gi_mode = 1, gi_strength = 0.75,
-                vignette = 0.06, grain = 0.00, vanilla_cc = 0.84,
+                sharp = 0.62, ink = 0.65, mip_bias = -0.22, sprite_detail = 0.48, ground_detail = 0.40, dark_str = 0.40,
+                bloom_str = 0.44, bloom_thresh = 0.64, bloom_knee = 0.30, bloom_warmth = 0.42, bloom_spread = 0.52, bloom_prot = 0.88, glow_tail = 0.32, light_wrap = 0.16, god_rays = 0.20,
+                ao_str = 1.00, env_str = 1.00, surface_light = 0.84, shade_warm = 0.66, shade_contrast = 0.56, shade_cool = 0.64, shade_dark = 0.36,
+                shadow_density = 0.56, shadow_length = 1.12, shadow_soft = 1.18, shadow_fade = 0.40, shadow_oval_keep = 0.36,
+                shadow_tint_r = 0.10, shadow_tint_g = 0.16, shadow_tint_b = 0.36,
+                shadow_point_lights = 1, shadow_point_strength = 0.96, shadow_dusk_point = 1.15, shadow_weather = 0.75, shadow_moon_blue = 0.72, shadow_flash_lights = 1,
+                vol_lightrays = 0.85, vol_lightrays_everywhere = 0, vol_cloud_shade = 0.60, vol_canopy_shade = 0.70,
+                vol_ground_fog = 0.50, vol_edge_fog = 0.70,
+                ocean_pbr = 0.68, ocean_sky_refl = 0.46, ocean_sun_glow = 0.14, ocean_hide_waves = 0, water_refl_str = 0.75,
+                wind_sway_enabled = 1, wind_sway_strength = 0.50, wind_wake_strength = 0.65, glint_str = 0.42,
+                vfx_fire_embers = 1.20, vfx_ambient_motes = 0.85, vfx_footsteps = 0.90, hitfeel_enabled = 1,
+                exposure = 0.06, temp = 0.10, tint = -0.02, contrast = 0.05, lightness = 0.005, gamma = 1.04,
+                sat = 1.02, vibrance = 0.18, filmic = 0.46, hl_desat = 0.26, sun_fill = 0.00, tonemap_mode = 1,
+                slope_r = 1.04, slope_g = 1.01, slope_b = 1.02,
+                offset_r = 0.000, offset_g = 0.004, offset_b = 0.011,
+                power_r = 0.98, power_g = 0.99, power_b = 0.97,
+                gi_mode = 2, gi_strength = 0.88,
+                vignette = 0.06, grain = 0.00, vanilla_cc = 0.74, snow_cap = 0.95,
             }),
         },
     }
@@ -5683,6 +5828,12 @@ function HS_SHARE.GetActiveBuiltinId()
     return HS_CFG.active_builtin_id
 end
 
+local LEGACY_GALLERY_ALIAS = {
+    storybook      = "ghibli_watercolor",
+    cozy_firelight = "moonlit_fire",
+    misty_canopy   = "morning_fresh",
+}
+
 function HS_SHARE.FindBuiltinPreset(id_or_idx)
     local list = HS_SHARE.BUILTIN_GALLERY or {}
     if type(id_or_idx) == "number" then
@@ -5690,6 +5841,7 @@ function HS_SHARE.FindBuiltinPreset(id_or_idx)
     end
     if type(id_or_idx) == "string" then
         local key = id_or_idx:lower()
+        key = LEGACY_GALLERY_ALIAS[key] or key
         for i = 1, #list do
             if list[i].id == key then
                 return list[i]
@@ -5722,8 +5874,10 @@ function HS_SHARE.ApplyBuiltinPreset(id_or_idx)
         HS_CFG.active_builtin_id = entry.id
         if entry.preset_id == 0 then
             HS_CFG.clarity_grade = 0
-        elseif (HS_CFG.clarity_grade or 0) == 0 then
-            HS_CFG.clarity_grade = 1
+        elseif entry.preset_id == 1 then
+            if (HS_CFG.clarity_grade or 0) == 0 then HS_CFG.clarity_grade = 1 end
+        else
+            if (HS_CFG.clarity_grade or 0) < 2 then HS_CFG.clarity_grade = 2 end
         end
     else
         for i = 1, #HS_SHARE.FLAG_KEYS_ORDER do
@@ -5737,8 +5891,8 @@ function HS_SHARE.ApplyBuiltinPreset(id_or_idx)
         current_visual_preset = 3
         HS_SHARE.current_scheme_name = ui_zh and entry.zh or entry.en
         HS_CFG.active_builtin_id = entry.id
-        if (HS_CFG.clarity_grade or 0) == 0 then
-            HS_CFG.clarity_grade = 1
+        if (HS_CFG.clarity_grade or 0) < 2 then
+            HS_CFG.clarity_grade = 2
         end
     end
 
@@ -5764,8 +5918,8 @@ rawset(GLOBAL, "c_hspreset", function(arg1)
     if arg1 == nil or arg1 == "list" then
         local active = HS_SHARE.GetActiveBuiltinId()
         GLOBAL.print(ui_zh
-            and "[HyperShade 预设面板] 内置 6 套原创调试档位（输入 c_hspreset(编号或id) 一键切换）："
-            or "[HyperShade Presets] 6 built-in curated looks (run c_hspreset(index_or_id) to apply):")
+            and string.format("[HyperShade 预设面板] 内置 %d 套原创手绘美学档位（输入 c_hspreset(编号或id) 一键切换）：", #list)
+            or string.format("[HyperShade Presets] %d built-in curated looks (run c_hspreset(index_or_id) to apply):", #list))
         for i = 1, #list do
             local p = list[i]
             local mark = (active == p.id) and "*" or " "
@@ -6628,11 +6782,51 @@ do
         return alpha_dt / dt
     end
 
-    AddClassPostConstruct("cameras/followcamera", function(self)
+    -- Exact analytical 2nd-order critically-damped springs (C1 velvety inertia, 0 overshoot, 100% Hz-invariant!)
+    local function StepCriticalSpring(x, v, target, half_life, dt)
+        if dt <= 0.0 then
+            return x, v
+        end
+        local hl = (half_life > 0.004) and half_life or 0.004
+        local y = 1.38629436111989 / hl
+        local ex = x - target
+        local j1 = v + ex * y
+        local eydt = math.exp(-y * dt)
+        local nx = target + eydt * (ex + j1 * dt)
+        local nv = eydt * (v - j1 * y * dt)
+        if math.abs(nx - target) < 1e-4 and math.abs(nv) < 1e-3 then
+            return target, 0.0
+        end
+        return nx, nv
+    end
+
+    local function NormalizeAngle360(a)
+        a = a % 360.0
+        if a < 0.0 then a = a + 360.0 end
+        return a
+    end
+
+    local function ShortestAngleDiff(from_deg, to_deg)
+        local d = (to_deg - from_deg) % 360.0
+        if d > 180.0 then d = d - 360.0 end
+        return d
+    end
+
+    local function StepCriticalAngleSpring(cur_deg, vel_deg, target_deg, half_life, dt)
+        local rel_x = -ShortestAngleDiff(cur_deg, target_deg)
+        local nx, nv = StepCriticalSpring(rel_x, vel_deg, 0.0, half_life, dt)
+        return NormalizeAngle360(target_deg + nx), nv
+    end
+
+    local function HookFollowCamera(self)
+        if type(self) ~= "table" or self._hs_cam240_hooked then
+            return
+        end
         local old_Update = self.Update
         if not old_Update then
             return
         end
+        self._hs_cam240_hooked = true
 
         local ct_target = nil
         local ct_need_reset = true
@@ -6648,6 +6842,24 @@ do
         local ct_prev_x, ct_prev_y, ct_prev_z = 0.0, 0.0, 0.0
         local ct_raw_x, ct_raw_y, ct_raw_z = 0.0, 0.0, 0.0
 
+        -- 2nd-order camera gimbal spring state (Pan 3D + Heading angular + Zoom distance)
+        local sp_pos_init = false
+        local sp_cx, sp_cy, sp_cz = 0.0, 0.0, 0.0
+        local sp_vx, sp_vy, sp_vz = 0.0, 0.0, 0.0
+        local sp_head_init = false
+        local sp_head, sp_head_v = 0.0, 0.0
+        local sp_dist_init = false
+        local sp_dist, sp_dist_v = 0.0, 0.0
+
+        local function ResetCameraSprings()
+            sp_pos_init = false
+            sp_vx, sp_vy, sp_vz = 0.0, 0.0, 0.0
+            sp_head_init = false
+            sp_head_v = 0.0
+            sp_dist_init = false
+            sp_dist_v = 0.0
+        end
+
         local old_Snap = self.Snap
         if type(old_Snap) == "function" then
             self.Snap = function(cam, ...)
@@ -6657,12 +6869,22 @@ do
                 ct_fast_streak = 0
                 ct_discrete_streak = 0
                 ct_continuous_bypass = false
+                ResetCameraSprings()
+                local fnSetMove = rawget(GLOBAL, "HyperSmooth_SetPlayerMoveState")
+                if type(fnSetMove) == "function" then
+                    fnSetMove(false, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, true)
+                end
                 if HS_HITFEEL ~= nil then
                     HS_HITFEEL.punch_t = 99.0
                 end
                 return old_Snap(cam, ...)
             end
         end
+
+        local MOVE_UP    = rawget(GLOBAL, "CONTROL_MOVE_UP")
+        local MOVE_DOWN  = rawget(GLOBAL, "CONTROL_MOVE_DOWN")
+        local MOVE_LEFT  = rawget(GLOBAL, "CONTROL_MOVE_LEFT")
+        local MOVE_RIGHT = rawget(GLOBAL, "CONTROL_MOVE_RIGHT")
 
         self.Update = function(cam, dt, dontupdatepos)
             if dt == nil or dt <= 0 or dt > 0.25 or cam.paused then
@@ -6672,6 +6894,7 @@ do
                 ct_fast_streak = 0
                 ct_discrete_streak = 0
                 ct_continuous_bypass = false
+                ResetCameraSprings()
                 return old_Update(cam, dt, dontupdatepos)
             end
 
@@ -6679,28 +6902,103 @@ do
             ct_frame_idx = ct_frame_idx + 1
             local dx, dy, dz = 0.0, 0.0, 0.0
             local fnCamSmooth = rawget(GLOBAL, "HyperSmooth_SmoothCameraTarget")
+            local fnSetMove   = rawget(GLOBAL, "HyperSmooth_SetPlayerMoveState")
             local has_native_cam_smooth = (type(fnCamSmooth) == "function")
+            local has_native_move_state = (type(fnSetMove) == "function")
+            local player = rawget(GLOBAL, "ThePlayer")
+            local focal = rawget(GLOBAL, "TheFocalPoint")
+            local target_is_player = false
+            if player ~= nil and cam.target ~= nil then
+                if cam.target == player then
+                    target_is_player = true
+                elseif focal ~= nil and cam.target == focal
+                    and cam.target.entity ~= nil
+                    and type(cam.target.entity.GetParent) == "function"
+                    and cam.target.entity:GetParent() == player then
+                    target_is_player = true
+                end
+            end
             local cam240_active = current_skeletal_tween
                 and not dontupdatepos
                 and not cam.cutscene
-                and cam.target ~= nil
-                and cam.target == GLOBAL.ThePlayer
+                and target_is_player
+                and player.Transform ~= nil
                 and cam.target.Transform ~= nil
-                and (has_native_cam_smooth or (cam.target.components ~= nil and cam.target.components.locomotor == nil))
+                and (has_native_cam_smooth or (player.components ~= nil and player.components.locomotor == nil))
 
             if cam240_active then
-                local rx, ry, rz = cam.target.Transform:GetWorldPosition()
+                -- Always track ThePlayer's exact Transform position so Camera, Sprite, Shadow & Light share 0.00px lockstep
+                -- even when TheFocalPoint applies a temporary camera focal offset!
+                local rx, ry, rz = player.Transform:GetWorldPosition()
                 if rx == nil then
                     ct_target = nil
                     ct_need_reset = true
                     cam240_active = false
                 elseif has_native_cam_smooth then
-                    -- Unified Main-Thread C++ PLL Snapshot-Timeline Lockstep (0.00px phase error vs Character Sprite!)
-                    local need_reset = ct_need_reset or ct_target ~= cam.target or (ct_clock - ct_last_t) > 0.16
+                    local need_reset = ct_need_reset or ct_target ~= player or (ct_clock - ct_last_t) > 0.16
+                    if has_native_move_state then
+                        if MOVE_UP == nil then
+                            MOVE_UP    = rawget(GLOBAL, "CONTROL_MOVE_UP")
+                            MOVE_DOWN  = rawget(GLOBAL, "CONTROL_MOVE_DOWN")
+                            MOVE_LEFT  = rawget(GLOBAL, "CONTROL_MOVE_LEFT")
+                            MOVE_RIGHT = rawget(GLOBAL, "CONTROL_MOVE_RIGHT")
+                        end
+                        local w_inst = rawget(GLOBAL, "TheWorld")
+                        local is_master = (w_inst ~= nil and w_inst.ismastersim == true)
+                        local lag_comp_off = (not is_master) and (player.components == nil or player.components.locomotor == nil)
+                        local is_moving_input = false
+                        local want_dx, want_dz = 0.0, 0.0
+                        local pc = player.components and player.components.playercontroller or nil
+                        if pc ~= nil and not (GLOBAL.IsPaused and GLOBAL.IsPaused()) and pc.handler ~= nil then
+                            local is_en, is_hud = true, false
+                            if type(pc.IsEnabled) == "function" then
+                                is_en, is_hud = pc:IsEnabled()
+                            end
+                            local busy = (type(pc.IsBusy) == "function") and pc:IsBusy() or false
+                            local hopping = (type(pc.IsLocalOrRemoteHopping) == "function") and pc:IsLocalOrRemoteHopping() or false
+                            local bcu = player.components and player.components.boatcannonuser or nil
+                            local boat_locked = (bcu ~= nil and bcu.GetCannon and bcu:GetCannon() ~= nil)
+                                or (player.HasTag and (player:HasTag("steeringboat") or player:HasTag("rotatingboat")))
+                            local atk_locked = (player.sg ~= nil and type(player.sg.HasStateTag) == "function"
+                                and (player.sg:HasStateTag("attack") or player.sg:HasStateTag("busy")))
+                            if (is_en or is_hud) and not busy and not hopping and not boat_locked and not atk_locked then
+                                local vR = (MOVE_RIGHT and TheInput and TheInput.GetAnalogControlValue and TheInput:GetAnalogControlValue(MOVE_RIGHT)) or 0
+                                local vL = (MOVE_LEFT  and TheInput and TheInput.GetAnalogControlValue and TheInput:GetAnalogControlValue(MOVE_LEFT))  or 0
+                                local vU = (MOVE_UP    and TheInput and TheInput.GetAnalogControlValue and TheInput:GetAnalogControlValue(MOVE_UP))    or 0
+                                local vD = (MOVE_DOWN  and TheInput and TheInput.GetAnalogControlValue and TheInput:GetAnalogControlValue(MOVE_DOWN))  or 0
+                                local xdir = vR - vL
+                                local ydir = vU - vD
+                                local dz_rad = (GLOBAL.TUNING and GLOBAL.TUNING.CONTROLLER_DEADZONE_RADIUS) or 0.3
+                                if math.abs(xdir) >= dz_rad or math.abs(ydir) >= dz_rad then
+                                    if type(cam.GetRightVec) == "function" and type(cam.GetDownVec) == "function" then
+                                        local rv = cam:GetRightVec()
+                                        local dv = cam:GetDownVec()
+                                        if rv ~= nil and dv ~= nil then
+                                            local wx = rv.x * xdir - dv.x * ydir
+                                            local wz = rv.z * xdir - dv.z * ydir
+                                            local wl = math.sqrt(wx * wx + wz * wz)
+                                            if wl > 1e-4 then
+                                                want_dx = wx / wl
+                                                want_dz = wz / wl
+                                                is_moving_input = true
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                        local walk_damp = (type(HS_CFG.WALK_DAMPING) == "number") and HS_CFG.WALK_DAMPING or 1.0
+                        local pred_lead = (walk_damp > 0.01 and current_low_latency) and (HS_CFG.PRED_LEAD_SCALE or 1.0) or 0.0
+                        if need_reset then
+                            fnSetMove(lag_comp_off, false, 0.0, 0.0, rx, ry, rz, walk_damp, pred_lead, true)
+                        end
+                        fnSetMove(lag_comp_off, is_moving_input, want_dx, want_dz, rx, ry, rz, walk_damp, pred_lead, false)
+                    end
+                    -- Unified Main-Thread C++ Explicit Player Motion + 0.00px Lockstep (Camera == Sprite == Shadow == Light!)
                     if need_reset then
                         fnCamSmooth(rx, ry, rz, 1)
                         fnCamSmooth(rx, ry, rz, 0)
-                        ct_target = cam.target
+                        ct_target = player
                         ct_need_reset = false
                         ct_last_t = ct_clock
                     else
@@ -6712,8 +7010,8 @@ do
                         end
                         ct_last_t = ct_clock
                     end
-                elseif ct_target ~= cam.target or (ct_clock - ct_last_t) > 0.16 then
-                    ct_target = cam.target
+                elseif ct_target ~= player or (ct_clock - ct_last_t) > 0.16 then
+                    ct_target = player
                     ct_need_reset = false
                     ct_prev_x, ct_prev_y, ct_prev_z = rx, ry, rz
                     ct_raw_x, ct_raw_y, ct_raw_z = rx, ry, rz
@@ -6730,7 +7028,6 @@ do
                     local mz = rz - ct_raw_z
                     local move_sq = mx * mx + my * my + mz * mz
                     if move_sq > 25.0 then
-                        -- Teleport / wormhole / cave jump (>5 units): hard snap
                         ct_prev_x, ct_prev_y, ct_prev_z = rx, ry, rz
                         ct_raw_x, ct_raw_y, ct_raw_z = rx, ry, rz
                         ct_snap_t = ct_clock
@@ -6798,6 +7095,16 @@ do
             local orig_cdist = cam.continuousdistancegain
             local eff_pan = orig_pan
 
+            local cam_damp = (HS_CFG.SMOOTH_CAMERA and type(HS_CFG.CAMERA_DAMPING) == "number") and HS_CFG.CAMERA_DAMPING or 0.0
+            local use_gimbal = (cam_damp > 0.01) and (not cam.cutscene) and (not dontupdatepos) and (cam.currentpos ~= nil)
+            local pre_cx, pre_cy, pre_cz = 0.0, 0.0, 0.0
+            local pre_head = cam.heading
+            local pre_dist = cam.distance
+            local had_shake = (cam.shake ~= nil)
+            if use_gimbal then
+                pre_cx, pre_cy, pre_cz = cam.currentpos.x, cam.currentpos.y, cam.currentpos.z
+            end
+
             if HS_CFG.SMOOTH_CAMERA then
                 eff_pan = EffectiveGain(orig_pan, dt)
                 cam.pangain = eff_pan
@@ -6806,31 +7113,118 @@ do
                 cam.continuousdistancegain = EffectiveGain(orig_cdist, dt)
             end
 
-            old_Update(cam, dt, dontupdatepos)
+            -- Suppress redundant intermediate Apply() during old_Update when we immediately apply our damped state
+            local orig_Apply = cam.Apply
+            local defer_apply = (type(orig_Apply) == "function") and (use_gimbal or (cam240_active and (dx ~= 0.0 or dy ~= 0.0 or dz ~= 0.0)))
+            if defer_apply then
+                cam.Apply = function() end
+            end
 
+            local ok_upd, upd_err = pcall(old_Update, cam, dt, dontupdatepos)
+
+            if defer_apply then
+                cam.Apply = orig_Apply
+            end
             if HS_CFG.SMOOTH_CAMERA then
                 cam.pangain = orig_pan
                 cam.headinggain = orig_heading
                 cam.distancegain = orig_dist
                 cam.continuousdistancegain = orig_cdist
             end
+            if not ok_upd then
+                error(upd_err)
+            end
 
-            -- Algebraically identical to lerp(orig_c, smooth + offset, alpha_p) + shake!
-            if cam240_active and (dx ~= 0.0 or dy ~= 0.0 or dz ~= 0.0) and cam.currentpos ~= nil then
-                local alpha_p = (type(eff_pan) == "number" and eff_pan > 0) and math.min(1.0, dt * eff_pan) or 0.0
-                if alpha_p > 0.0 then
-                    cam.currentpos.x = cam.currentpos.x + dx * alpha_p
-                    cam.currentpos.y = cam.currentpos.y + dy * alpha_p
-                    cam.currentpos.z = cam.currentpos.z + dz * alpha_p
-                    if cam.targetpos ~= nil then
-                        cam.targetpos.x = cam.targetpos.x + dx
-                        cam.targetpos.y = cam.targetpos.y + dy
-                        cam.targetpos.z = cam.targetpos.z + dz
-                    end
+            if use_gimbal and cam.targetpos ~= nil then
+                -- Recover exact vanilla camera shake offset computed inside old_Update
+                local shk_x, shk_y, shk_z = 0.0, 0.0, 0.0
+                if had_shake or cam.shake ~= nil then
+                    local alpha_old = (type(eff_pan) == "number" and eff_pan > 0) and math.min(1.0, dt * eff_pan) or 0.0
+                    local exp_cx = pre_cx + (cam.targetpos.x - pre_cx) * alpha_old
+                    local exp_cy = pre_cy + (cam.targetpos.y - pre_cy) * alpha_old
+                    local exp_cz = pre_cz + (cam.targetpos.z - pre_cz) * alpha_old
+                    shk_x = cam.currentpos.x - exp_cx
+                    shk_y = cam.currentpos.y - exp_cy
+                    shk_z = cam.currentpos.z - exp_cz
+                end
+
+                if cam240_active and (dx ~= 0.0 or dy ~= 0.0 or dz ~= 0.0) then
+                    cam.targetpos.x = cam.targetpos.x + dx
+                    cam.targetpos.y = cam.targetpos.y + dy
+                    cam.targetpos.z = cam.targetpos.z + dz
                     latency_stats.cam240_frames = latency_stats.cam240_frames + 1
-                    if type(cam.Apply) == "function" then
-                        cam:Apply()
+                end
+
+                -- 1) 2nd-order critically-damped Pan Gimbal Spring (silky start/stop inertia, 0 overshoot!)
+                local ext_jump_sq = (pre_cx - sp_cx) * (pre_cx - sp_cx) + (pre_cz - sp_cz) * (pre_cz - sp_cz)
+                local tgt_jump_sq = (cam.targetpos.x - sp_cx) * (cam.targetpos.x - sp_cx) + (cam.targetpos.z - sp_cz) * (cam.targetpos.z - sp_cz)
+                if not sp_pos_init or ext_jump_sq > 4.0 or tgt_jump_sq > 64.0 then
+                    sp_cx, sp_cy, sp_cz = pre_cx, pre_cy, pre_cz
+                    sp_vx, sp_vy, sp_vz = 0.0, 0.0, 0.0
+                    sp_pos_init = true
+                end
+                local g_pan = (type(orig_pan) == "number" and orig_pan > 0.1) and orig_pan or 4.0
+                local hl_pan = math.max(0.035, math.min(0.45, (0.75 / g_pan) * cam_damp))
+                sp_cx, sp_vx = StepCriticalSpring(sp_cx, sp_vx, cam.targetpos.x, hl_pan, dt)
+                sp_cy, sp_vy = StepCriticalSpring(sp_cy, sp_vy, cam.targetpos.y, hl_pan, dt)
+                sp_cz, sp_vz = StepCriticalSpring(sp_cz, sp_vz, cam.targetpos.z, hl_pan, dt)
+                cam.currentpos.x = sp_cx + shk_x
+                cam.currentpos.y = sp_cy + shk_y
+                cam.currentpos.z = sp_cz + shk_z
+
+                -- 2) 2nd-order critically-damped Q/E Heading Angular Spring (shortest-arc wraparound-safe!)
+                if cam.headingdelta == nil and cam.lastheadingdelta == nil
+                    and type(cam.heading) == "number" and type(cam.headingtarget) == "number" then
+                    if not sp_head_init or (type(pre_head) == "number" and math.abs(ShortestAngleDiff(sp_head, pre_head)) > 15.0) then
+                        sp_head = (type(pre_head) == "number") and pre_head or cam.heading
+                        sp_head_v = 0.0
+                        sp_head_init = true
                     end
+                    local g_head = (type(orig_heading) == "number" and orig_heading > 0.5) and orig_heading or 20.0
+                    local hl_head = math.max(0.018, math.min(0.14, (0.90 / g_head) * cam_damp))
+                    sp_head, sp_head_v = StepCriticalAngleSpring(sp_head, sp_head_v, cam.headingtarget, hl_head, dt)
+                    cam.heading = sp_head
+                else
+                    sp_head = (type(cam.heading) == "number") and cam.heading or sp_head
+                    sp_head_v = 0.0
+                    sp_head_init = (type(cam.heading) == "number")
+                end
+
+                -- 3) 2nd-order critically-damped Scroll Zoom Spring (velvety scroll wheel weight!)
+                if type(cam.distance) == "number" and type(cam.distancetarget) == "number" then
+                    if not sp_dist_init or (type(pre_dist) == "number" and math.abs(sp_dist - pre_dist) > 2.5) then
+                        sp_dist = (type(pre_dist) == "number") and pre_dist or cam.distance
+                        sp_dist_v = 0.0
+                        sp_dist_init = true
+                    end
+                    local g_dist = (cam.lastzoomdelta and orig_cdist or orig_dist)
+                    g_dist = (type(g_dist) == "number" and g_dist > 0.2) and g_dist or 1.0
+                    local hl_dist = math.max(0.035, math.min(0.32, (0.52 / math.max(g_dist, 1.0)) * cam_damp))
+                    sp_dist, sp_dist_v = StepCriticalSpring(sp_dist, sp_dist_v, cam.distancetarget, hl_dist, dt)
+                    cam.distance = sp_dist
+                end
+
+                if defer_apply and type(cam.Apply) == "function" then
+                    cam:Apply()
+                end
+            else
+                ResetCameraSprings()
+                if cam240_active and (dx ~= 0.0 or dy ~= 0.0 or dz ~= 0.0) and cam.currentpos ~= nil then
+                    local alpha_p = (type(eff_pan) == "number" and eff_pan > 0) and math.min(1.0, dt * eff_pan) or 0.0
+                    if alpha_p > 0.0 then
+                        cam.currentpos.x = cam.currentpos.x + dx * alpha_p
+                        cam.currentpos.y = cam.currentpos.y + dy * alpha_p
+                        cam.currentpos.z = cam.currentpos.z + dz * alpha_p
+                        if cam.targetpos ~= nil then
+                            cam.targetpos.x = cam.targetpos.x + dx
+                            cam.targetpos.y = cam.targetpos.y + dy
+                            cam.targetpos.z = cam.targetpos.z + dz
+                        end
+                        latency_stats.cam240_frames = latency_stats.cam240_frames + 1
+                    end
+                end
+                if defer_apply and type(cam.Apply) == "function" then
+                    cam:Apply()
                 end
             end
 
@@ -6847,7 +7241,21 @@ do
                 end
             end
         end
-    end)
+    end
+
+    AddClassPostConstruct("cameras/followcamera", HookFollowCamera)
+    local existing_cam = rawget(GLOBAL, "TheCamera")
+    if existing_cam ~= nil then
+        HookFollowCamera(existing_cam)
+    end
+    if type(AddSimPostInit) == "function" then
+        AddSimPostInit(function()
+            local c = rawget(GLOBAL, "TheCamera")
+            if c ~= nil then
+                HookFollowCamera(c)
+            end
+        end)
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -8853,6 +9261,107 @@ end)
 --    with opt_sim_60hz enabled AND user has auto_60hz_sim = true.
 --------------------------------------------------------------------------------
 local active_sim_tick_hz = 30
+local monotonic_clock_installed = false
+local monotonic_last_dt = nil
+local monotonic_base_time = 0
+local monotonic_base_tick = 0
+local monotonic_static_base_time = 0
+local monotonic_static_base_tick = 0
+
+local function SyncMonotonicClock(new_dt)
+    if not (TheSim and TheSim.GetTick and TheSim.GetStaticTick) then
+        return
+    end
+    local cur_tick = TheSim:GetTick()
+    local cur_static_tick = TheSim:GetStaticTick()
+    local prev_dt = monotonic_last_dt or new_dt
+    if cur_tick >= monotonic_base_tick then
+        monotonic_base_time = monotonic_base_time + (cur_tick - monotonic_base_tick) * prev_dt
+    end
+    monotonic_base_tick = cur_tick
+    if cur_static_tick >= monotonic_static_base_tick then
+        monotonic_static_base_time = monotonic_static_base_time + (cur_static_tick - monotonic_static_base_tick) * prev_dt
+    end
+    monotonic_static_base_tick = cur_static_tick
+    monotonic_last_dt = new_dt
+end
+
+local function PrepareMonotonicClockForRateSwitch()
+    if not (TheSim and TheSim.GetTick and TheSim.GetStaticTick and TheSim.GetTickTime) then
+        return
+    end
+    local cur_dt = TheSim:GetTickTime()
+    if not monotonic_clock_installed then
+        local cur_tick = TheSim:GetTick()
+        local cur_static_tick = TheSim:GetStaticTick()
+        local orig_get_time = rawget(GLOBAL, "GetTime")
+        local orig_get_static_time = rawget(GLOBAL, "GetStaticTime")
+        local ok_t, cur_t = false, nil
+        if type(orig_get_time) == "function" then
+            ok_t, cur_t = pcall(orig_get_time)
+        end
+        local ok_st, cur_st = false, nil
+        if type(orig_get_static_time) == "function" then
+            ok_st, cur_st = pcall(orig_get_static_time)
+        end
+        monotonic_base_time = (ok_t and type(cur_t) == "number") and cur_t or (cur_tick * cur_dt)
+        monotonic_base_tick = cur_tick
+        monotonic_static_base_time = (ok_st and type(cur_st) == "number") and cur_st or (cur_static_tick * cur_dt)
+        monotonic_static_base_tick = cur_static_tick
+        monotonic_last_dt = cur_dt
+    else
+        SyncMonotonicClock(cur_dt)
+    end
+end
+
+local function MonotonicGetTime()
+    local dt = TheSim:GetTickTime()
+    if monotonic_last_dt == nil or math.abs(dt - monotonic_last_dt) > 1e-6 then
+        SyncMonotonicClock(dt)
+    end
+    local cur_tick = TheSim:GetTick()
+    if cur_tick < monotonic_base_tick then
+        monotonic_base_tick = cur_tick
+        return monotonic_base_time
+    end
+    return monotonic_base_time + (cur_tick - monotonic_base_tick) * dt
+end
+
+local function MonotonicGetStaticTime()
+    local dt = TheSim:GetTickTime()
+    if monotonic_last_dt == nil or math.abs(dt - monotonic_last_dt) > 1e-6 then
+        SyncMonotonicClock(dt)
+    end
+    local cur_static_tick = TheSim:GetStaticTick()
+    if cur_static_tick < monotonic_static_base_tick then
+        monotonic_static_base_tick = cur_static_tick
+        return monotonic_static_base_time
+    end
+    return monotonic_static_base_time + (cur_static_tick - monotonic_static_base_tick) * dt
+end
+
+local function InstallMonotonicClockAfterRateSwitch()
+    if not (TheSim and TheSim.GetTick and TheSim.GetStaticTick and TheSim.GetTickTime) then
+        return
+    end
+    SyncMonotonicClock(TheSim:GetTickTime())
+    if not monotonic_clock_installed then
+        monotonic_clock_installed = true
+        -- Override GetTime / GetStaticTime piecewise-monotonically so 30Hz <-> 60Hz switches never jump backward
+        rawset(GLOBAL, "GetTime", MonotonicGetTime)
+        rawset(GLOBAL, "GetStaticTime", MonotonicGetStaticTime)
+    end
+end
+
+local function ResetPlayerCameraTimers()
+    local player = rawget(GLOBAL, "ThePlayer")
+    local comps = player and player.components or nil
+    local pc = comps and comps.playercontroller or nil
+    if pc ~= nil then
+        pc.lastrottime = nil
+        pc.lastzoomtime = nil
+    end
+end
 
 local function TryActivate60HzSim(source_label)
     if not HS_CFG.AUTO_60HZ_SIM or active_sim_tick_hz == 60 then
@@ -8862,16 +9371,12 @@ local function TryActivate60HzSim(source_label)
     if type(fnSetSim) ~= "function" then
         return
     end
+    PrepareMonotonicClockForRateSwitch()
     local ok, applied = pcall(fnSetSim, 60)
     if ok and applied then
         active_sim_tick_hz = 60
-        -- Override GetTime / GetStaticTime dynamically so Lua never reads stale 1/30 upvalues
-        rawset(GLOBAL, "GetTime", function()
-            return TheSim:GetTick() * TheSim:GetTickTime()
-        end)
-        rawset(GLOBAL, "GetStaticTime", function()
-            return TheSim:GetStaticTick() * TheSim:GetTickTime()
-        end)
+        InstallMonotonicClockAfterRateSwitch()
+        ResetPlayerCameraTimers()
         toast_msg = ResolveUiIsZh() and "HyperCore 60Hz 逻辑刻已开启" or "HyperCore 60Hz SimTick ACTIVE"
         toast_timer = 4.0
         hud_dirty_now = true
@@ -8887,9 +9392,14 @@ local function TryRestore30HzSim(source_label)
     if type(fnSetSim) ~= "function" then
         return false
     end
+    PrepareMonotonicClockForRateSwitch()
     local ok, applied = pcall(fnSetSim, 30)
     if ok and applied then
         active_sim_tick_hz = 30
+        if monotonic_clock_installed then
+            SyncMonotonicClock(TheSim:GetTickTime())
+        end
+        ResetPlayerCameraTimers()
         toast_msg = ResolveUiIsZh() and "已恢复 30Hz 原版逻辑刻" or "HyperCore 30Hz Vanilla SimTick RESTORED"
         toast_timer = 3.0
         hud_dirty_now = true
@@ -8951,13 +9461,126 @@ for _, net_prefab in ipairs({ "forest_network", "cave_network", "lavaarena_netwo
     end)
 end
 
+local function BroadcastLocalHost60Hz(w, hz)
+    if w == nil or not w.ismastersim then return end
+    if hz == 60 then
+        if w.AddTag then w:AddTag("hypercore_sim60") end
+        if w.net ~= nil and w.net.AddTag then w.net:AddTag("hypercore_sim60") end
+    else
+        if w.RemoveTag then w:RemoveTag("hypercore_sim60") end
+        if w.net ~= nil and w.net.RemoveTag then w.net:RemoveTag("hypercore_sim60") end
+    end
+    local fnSend = rawget(GLOBAL, "SendModRPCToClient")
+    local fnGetRpc = rawget(GLOBAL, "GetClientModRPC")
+    local rpc_tbl = rawget(GLOBAL, "CLIENT_MOD_RPC")
+    local rpc_ns = type(rpc_tbl) == "table" and rpc_tbl["HyperCoreProto"] or nil
+    if type(fnSend) == "function" and type(fnGetRpc) == "function" and type(rpc_ns) == "table" and rpc_ns["SimTickRate"] ~= nil then
+        local rpc = fnGetRpc("HyperCoreProto", "SimTickRate")
+        local players = rawget(GLOBAL, "AllPlayers")
+        if type(players) == "table" then
+            for i = 1, #players do
+                local pl = players[i]
+                if pl ~= nil and pl.userid ~= nil then
+                    pcall(fnSend, rpc, pl.userid, hz)
+                end
+            end
+        end
+    end
+end
+
+local function IsInProcessLocalHostWorld()
+    local w = GLOBAL.TheWorld
+    if w == nil or w.ismastersim ~= true then
+        return false
+    end
+    local fnIsLocal = rawget(GLOBAL, "HyperSmooth_IsInProcessLocalHost")
+    if type(fnIsLocal) ~= "function" then
+        return false
+    end
+    local ok, is_local = pcall(fnIsLocal)
+    return ok and (is_local == true)
+end
+
+local function TryActivateLocalHost60Hz(mode_override)
+    local mode = mode_override or HS_CFG.LOCAL_HOST_60HZ
+    if mode == "off" or active_sim_tick_hz == 60 then
+        return false
+    end
+    if not IsInProcessLocalHostWorld() then
+        return false
+    end
+    local net = rawget(GLOBAL, "TheNet")
+    local max_players = 1
+    if net ~= nil and type(net.GetServerMaxPlayers) == "function" then
+        local ok_mp, mp = pcall(net.GetServerMaxPlayers, net)
+        if ok_mp and type(mp) == "number" and mp > 0 then
+            max_players = mp
+        end
+    end
+    if mode == "solo" and max_players > 1 then
+        -- Safety invariant: in 'solo' mode, never flip multi-player local hosts unless user picked 'host'
+        return false
+    end
+    local prev_auto = HS_CFG.AUTO_60HZ_SIM
+    HS_CFG.AUTO_60HZ_SIM = true
+    TryActivate60HzSim("LocalHost60Hz:" .. tostring(mode))
+    HS_CFG.AUTO_60HZ_SIM = prev_auto
+    if active_sim_tick_hz == 60 then
+        local w = GLOBAL.TheWorld
+        if mode == "host" and w ~= nil then
+            BroadcastLocalHost60Hz(w, 60)
+            if not w._hs_local60_listener and type(w.ListenForEvent) == "function" then
+                w._hs_local60_listener = true
+                w:ListenForEvent("ms_playerjoined", function(_, pl)
+                    if active_sim_tick_hz == 60 and pl ~= nil and pl.userid ~= nil then
+                        local fnSend = rawget(GLOBAL, "SendModRPCToClient")
+                        local fnGetRpc = rawget(GLOBAL, "GetClientModRPC")
+                        local rpc_tbl = rawget(GLOBAL, "CLIENT_MOD_RPC")
+                        local rpc_ns = type(rpc_tbl) == "table" and rpc_tbl["HyperCoreProto"] or nil
+                        if type(fnSend) == "function" and type(fnGetRpc) == "function" and type(rpc_ns) == "table" and rpc_ns["SimTickRate"] ~= nil then
+                            pcall(fnSend, fnGetRpc("HyperCoreProto", "SimTickRate"), pl.userid, 60)
+                        end
+                    end
+                end)
+            end
+        end
+        return true
+    end
+    return false
+end
+
 AddSimPostInit(function()
-    if not HS_CFG.AUTO_60HZ_SIM then return end
     local w = GLOBAL.TheWorld
     if w ~= nil then
-        if (w.HasTag and w:HasTag("hypercore_sim60")) or (w.net and w.net.HasTag and w.net:HasTag("hypercore_sim60")) then
+        if HS_CFG.AUTO_60HZ_SIM and ((w.HasTag and w:HasTag("hypercore_sim60")) or (w.net and w.net.HasTag and w.net:HasTag("hypercore_sim60"))) then
             TryActivate60HzSim("SimPostInit")
+        elseif HS_CFG.LOCAL_HOST_60HZ == "solo" or HS_CFG.LOCAL_HOST_60HZ == "host" then
+            TryActivateLocalHost60Hz(HS_CFG.LOCAL_HOST_60HZ)
         end
+    end
+end)
+
+-- Live console toggle for in-process No-Caves Local Host true 60Hz <-> 30Hz testing
+rawset(GLOBAL, "c_hs60", function(enable_flag)
+    local ui_zh = ResolveUiIsZh()
+    if not IsInProcessLocalHostWorld() then
+        GLOBAL.print(ui_zh
+            and "[HyperSmooth] c_hs60() 仅限本机单进程无洞穴自建档使用；联机公共服/独立服由服务端自动安全协商（防与服务端不同步）。"
+            or "[HyperSmooth] c_hs60() only applies to in-process No-Caves local hosts; dedicated/public servers stay strictly server-negotiated.")
+        return false
+    end
+    local want60 = (enable_flag == nil) and (active_sim_tick_hz ~= 60) or (enable_flag == true or enable_flag == 60 or enable_flag == 1)
+    if want60 then
+        local ok = TryActivateLocalHost60Hz("host")
+        GLOBAL.print(string.format("[HyperSmooth] LocalHost SimTick -> %dHz (ok=%s)", active_sim_tick_hz, tostring(ok)))
+        return ok
+    else
+        local ok = TryRestore30HzSim("Console:c_hs60")
+        if ok and GLOBAL.TheWorld ~= nil then
+            BroadcastLocalHost60Hz(GLOBAL.TheWorld, 30)
+        end
+        GLOBAL.print(string.format("[HyperSmooth] LocalHost SimTick -> %dHz (ok=%s)", active_sim_tick_hz, tostring(ok)))
+        return ok
     end
 end)
 
@@ -10185,6 +10808,25 @@ local HOTKEY_ACTIONS = {
     end,
 }
 
+local function SyncHyperTexInkTier(grade)
+    -- 100% decoupled optional linkage: only touches DST_HyperTex's HS_EXT_V1 plugin if installed
+    if type(HS_ExtRuntime) ~= "table" then return false end
+    if type(HS_ExtRuntime.SetPluginEnabled) ~= "function" or type(HS_ExtRuntime.SetPluginParam) ~= "function" then
+        return false
+    end
+    local pid = "hypertex.ink_subtle"
+    if grade <= 0 then
+        local ok = HS_ExtRuntime.SetPluginEnabled(pid, false)
+        if ok then HS_ExtRuntime.SetPluginParam(pid, "tier", 0.0) end
+        return ok == true
+    end
+    local ok = HS_ExtRuntime.SetPluginEnabled(pid, true)
+    if ok then
+        HS_ExtRuntime.SetPluginParam(pid, "tier", tonumber(grade) or 1.0)
+    end
+    return ok == true
+end
+
 local function ApplyClarityGrade(grade, save_persist)
     local g = tonumber(grade)
     if type(grade) == "string" then
@@ -10206,7 +10848,12 @@ local function ApplyClarityGrade(grade, save_persist)
             custom_vis_flags.af16 = false
             custom_vis_flags.full_lm = false
             custom_vis_flags.mip_sharp = false
+            custom_vis_flags.cas = false
             vis_tune.mip_bias = 0.00
+            vis_tune.sharp = 0.00
+            vis_tune.ink = 0.00
+            vis_tune.sprite_detail = 0.00
+            vis_tune.ground_detail = 0.00
             current_visual_preset = HasAnyCustomActive() and 3 or 0
         end
     else
@@ -10214,15 +10861,39 @@ local function ApplyClarityGrade(grade, save_persist)
             current_visual_preset = 1
             HS_CFG.active_builtin_id = "eyecare_hd"
             HS_SHARE.current_scheme_name = ""
-        elseif current_visual_preset == 3 then
-            custom_vis_flags.af16 = true
-            custom_vis_flags.full_lm = true
-            custom_vis_flags.mip_sharp = true
-            custom_vis_flags.cas = true
-            EnsureFlagTuneOnToggle("cas", true)
-            vis_tune.mip_bias = (g >= 3) and -0.55 or ((g == 2) and -0.45 or -0.35)
+        end
+        if current_visual_preset == 1 or current_visual_preset == 2 then
+            SnapshotFlagsToCustom()
+            current_visual_preset = 3
+        end
+        custom_vis_flags.af16 = true
+        custom_vis_flags.full_lm = true
+        custom_vis_flags.mip_sharp = true
+        custom_vis_flags.cas = true
+        EnsureFlagTuneOnToggle("cas", true)
+        if g == 1 then
+            vis_tune.mip_bias = -0.15
+            vis_tune.sharp = 0.48
+            vis_tune.ink = 0.42
+            vis_tune.sprite_detail = 0.30
+            vis_tune.ground_detail = 0.25
+        elseif g == 2 then
+            vis_tune.mip_bias = -0.25
+            vis_tune.sharp = 0.78
+            vis_tune.ink = 0.65
+            vis_tune.sprite_detail = 0.55
+            vis_tune.ground_detail = 0.50
+        else
+            vis_tune.mip_bias = -0.35
+            vis_tune.sharp = 1.05
+            vis_tune.ink = 0.88
+            vis_tune.sprite_detail = 0.80
+            vis_tune.ground_detail = 0.72
         end
     end
+    -- Keep hypertex.ink_subtle opt-in (Tab 8) to avoid stacking a redundant 3rd full-screen 2K FBO pass
+    -- on top of __core.visual_final (which already runs single-pass sharp + ink).
+    SyncHyperTexInkTier(0)
     visual_bench_timer = 12.0
     SyncToNativePlugin(save_persist ~= false)
     hud_dirty_now = true
@@ -10243,7 +10914,7 @@ HS_PanelApi = {
             HS_CFG.active_builtin_id = "eyecare_hd"
             HS_SHARE.current_scheme_name = ""
         elseif preset_id == 2 then
-            if (HS_CFG.clarity_grade or 0) == 0 then HS_CFG.clarity_grade = 1 end
+            if (HS_CFG.clarity_grade or 0) < 2 then HS_CFG.clarity_grade = 2 end
             HS_CFG.active_builtin_id = "handpainted_remaster"
             HS_SHARE.current_scheme_name = ""
         end
@@ -10276,9 +10947,16 @@ HS_PanelApi = {
         local ui_zh = ResolveUiIsZh()
         local labels_zh = { [0] = "原版", [1] = "清晰 (1080p精修)", [2] = "超清 (2K GPU重构)", [3] = "蓝光 (4K母带超采)" }
         local labels_en = { [0] = "Vanilla", [1] = "HD Clarity", [2] = "UltraHD Compute", [3] = "BluRay 4K" }
-        toast_msg = ui_zh
+        local ht_tag = ""
+        if type(HS_ExtRuntime) == "table" and type(HS_ExtRuntime.GetPlugin) == "function" then
+            local ok_p, p = pcall(HS_ExtRuntime.GetPlugin, "hypertex.ink_subtle")
+            if ok_p and p then
+                ht_tag = (g > 0) and (ui_zh and (" + 材质手绘T" .. tostring(g)) or (" + HyperTex T" .. tostring(g))) or ""
+            end
+        end
+        toast_msg = (ui_zh
             and ("画质清晰度 -> " .. (labels_zh[g] or tostring(g)))
-            or ("Clarity Grade -> " .. (labels_en[g] or tostring(g)))
+            or ("Clarity Grade -> " .. (labels_en[g] or tostring(g)))) .. ht_tag
         toast_timer = 2.8
         return true
     end,
@@ -11029,21 +11707,22 @@ function HS_PanelApi.ToggleBundle(id)
         end
     elseif id == "world3d" then
         local on = not b.world3d
-        ApplyTuneValue("surface_light", on and 0.75 or 0.0)
-        ApplyTuneValue("shadow_density", on and 0.45 or 0.0)
-        ApplyTuneValue("water_refl_str", on and 0.48 or 0.0)
-        ApplyTuneValue("wind_sway_enabled", on and 1 or 0)
-        ApplyTuneValue("vfx_fire_embers", on and 0.85 or 0.0)
-        ApplyTuneValue("vfx_ambient_motes", on and 0.75 or 0.0)
-        ApplyTuneValue("vol_lightrays", on and 0.85 or 0.0)
-        ApplyTuneValue("vol_cloud_shade", on and 0.85 or 0.0)
-        ApplyTuneValue("vol_canopy_shade", on and 0.75 or 0.0)
-        ApplyTuneValue("ocean_pbr", on and 0.80 or 0.0)
-        ApplyTuneValue("ocean_sky_refl", on and 0.70 or 0.0)
-        ApplyTuneValue("ocean_sun_glow", on and 0.75 or 0.0)
-        ApplyTuneValue("vol_edge_fog", on and 0.85 or 0.0)
-        ApplyTuneValue("vol_ground_fog", on and 0.70 or 0.0)
-        if on then ApplyTuneValue("shadow_point_lights", 1) end
+        ApplyTuneValue("surface_light", on and 0.75 or 0.0, true)
+        ApplyTuneValue("shadow_density", on and 0.45 or 0.0, true)
+        ApplyTuneValue("water_refl_str", on and 0.48 or 0.0, true)
+        ApplyTuneValue("wind_sway_enabled", on and 1 or 0, true)
+        ApplyTuneValue("vfx_fire_embers", on and 0.85 or 0.0, true)
+        ApplyTuneValue("vfx_ambient_motes", on and 0.75 or 0.0, true)
+        ApplyTuneValue("vol_lightrays", on and 0.85 or 0.0, true)
+        ApplyTuneValue("vol_cloud_shade", on and 0.85 or 0.0, true)
+        ApplyTuneValue("vol_canopy_shade", on and 0.75 or 0.0, true)
+        ApplyTuneValue("ocean_pbr", on and 0.80 or 0.0, true)
+        ApplyTuneValue("ocean_sky_refl", on and 0.70 or 0.0, true)
+        ApplyTuneValue("ocean_sun_glow", on and 0.75 or 0.0, true)
+        ApplyTuneValue("vol_edge_fog", on and 0.85 or 0.0, true)
+        ApplyTuneValue("vol_ground_fog", on and 0.70 or 0.0, true)
+        if on then ApplyTuneValue("shadow_point_lights", 1, true) end
+        SyncToNativePlugin(true)
     elseif id == "hitfeel" then
         local on = not b.hitfeel
         HS_PanelApi.ToggleTuneBool("hitfeel_enabled")

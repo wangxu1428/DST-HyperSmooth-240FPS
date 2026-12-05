@@ -238,9 +238,11 @@ public:
         }
 
         const double estSerialUs       = (static_cast<double>(totalJobs) * emaJobNs_) * 0.001;
-        const double inlineToCompactUs = std::max(28.0, emaDispOverUs_ * 1.35);
+        // Keep light/medium exploration scenes (<=~75 ents, ~0.07-0.12ms inline) on Render Thread
+        // with 0.0us OS wakeup jitter; promote to Compact/Full only when parallel speedup clearly wins!
+        const double inlineToCompactUs = std::max(185.0, emaDispOverUs_ * 3.2);
         const double compactToInlineUs = inlineToCompactUs * 0.65;
-        const double compactToFullUs   = std::max(140.0, emaDispOverUs_ * 5.0);
+        const double compactToFullUs   = std::max(340.0, emaDispOverUs_ * 6.0);
         const double fullToCompactUs   = compactToFullUs * 0.65;
 
         // Fast-path immediate promotion on sudden mega-base / boss arrival
@@ -284,7 +286,11 @@ public:
             const double effPar = std::max(1.0, static_cast<double>(bd.activeWorkers) * 0.65);
             sampleJobNs = ((bd.execUs + bd.waitUs) * effPar * 1000.0) / static_cast<double>(bd.jobCount);
         }
-        sampleJobNs = std::clamp(sampleJobNs, 5.0, 50000.0);
+        // Reject single-frame OS preemption outliers so one 18ms context switch never poisons emaJobNs_!
+        const double outlierCap = (samples_ >= kWarmupFrames)
+            ? std::min(50000.0, std::max(4500.0, emaJobNs_ * 4.0))
+            : 12000.0;
+        sampleJobNs = std::clamp(sampleJobNs, 5.0, outlierCap);
 
         const double alphaJ = (samples_ < kWarmupFrames) ? 0.35 : 0.12;
         if (samples_ == 0u) {

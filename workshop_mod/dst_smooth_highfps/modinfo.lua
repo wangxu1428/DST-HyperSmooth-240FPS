@@ -196,7 +196,7 @@ configuration_options = {
         options = {
             { description = L("原版纯净 (默认)", "Vanilla Pure (Default)"), data = 0 },
             { description = L("护眼高清 (关泛光全效)", "Eye-Care HD (Works w/ Bloom Off)"), data = 1 },
-            { description = L("官方手绘重制 (PBR Neutral · 推荐)", "Official Hand-Painted Remaster (Recommended)"), data = 2 },
+            { description = L("官方手绘重制 (明亮透彻 · 推荐)", "Official Hand-Painted Remaster Pro (Recommended)"), data = 2 },
             { description = L("自定义 (按下方独立开关)", "Custom (Use Toggles Below)"), data = 3 },
         },
         default = 0,
@@ -345,6 +345,32 @@ configuration_options = {
         default = true,
     },
     {
+        name = "walk_damping",
+        label = L("[手感] 关预测零卡顿微预测 & 角色走位阻尼", "[Feel] Lag-Comp-OFF Zero-Stutter & Walk Damping"),
+        hover = L("需 bin64/dinput8.dll：关闭行为预测时启用 0ms 撞墙安全微预测 + 二阶临界阻尼消除一卡一卡与输入粘滞；开启行为预测时提供丝滑起步/急停/转向阻尼且零过冲（局内可用 c_hsopt('walkdamp', 0~1.5) 实时微调）",
+                  "Requires bin64/dinput8.dll: Eliminates Lag-Comp-OFF walk stutter with 0ms wall-safe visual micro-lead + C1 critically-damped walk start/stop/turn feel (live tune via c_hsopt('walkdamp', 0..1.5))"),
+        options = {
+            { description = L("关闭 (纯原版无阻尼)", "Off (Raw Vanilla)"), data = 0 },
+            { description = L("轻盈竞技 (0.75× 灵敏)", "Crisp Competitive (0.75x)"), data = 0.75 },
+            { description = L("丝滑阻尼 (1.0× 推荐)", "Silky Damping (1.0x Recommended)"), data = 1.0 },
+            { description = L("电影质感 (1.35× 厚重)", "Cinematic Weight (1.35x)"), data = 1.35 },
+        },
+        default = 1.0,
+    },
+    {
+        name = "camera_damping",
+        label = L("[手感] 镜头二阶云台阻尼 (跟随/Q·E/缩放)", "[Feel] 2nd-Order Camera Gimbal Damping"),
+        hover = L("将原版一阶硬折线镜头升级为二阶临界阻尼云台弹簧，恢复平滑启停、Q/E 丝滑转向与滚轮阻尼惯性，严格零过冲（局内可用 c_hsopt('camdamp', 0~1.5) 实时微调）",
+                  "Upgrades 1st-order FollowCamera to exact 2nd-order critically-damped springs for velvety pan, Q/E rotation, and zoom inertia with zero overshoot (live tune via c_hsopt('camdamp', 0..1.5))"),
+        options = {
+            { description = L("原版一阶跟随", "Vanilla 1st-Order"), data = 0 },
+            { description = L("灵敏云台 (0.75×)", "Snappy Gimbal (0.75x)"), data = 0.75 },
+            { description = L("丝滑云台阻尼 (1.0× 推荐)", "Silky Gimbal (1.0x Recommended)"), data = 1.0 },
+            { description = L("柔和电影云台 (1.35×)", "Soft Cinema Gimbal (1.35x)"), data = 1.35 },
+        },
+        default = 1.0,
+    },
+    {
         name = "smooth_ui_240hz",
         label = L("高刷列表/地图/放置圈修复", "High-Refresh UI/Scroll/Placer Fix"),
         hover = L("修复高刷下制作栏/聊天滚轮 4 倍过快、小地图缩放 4 倍过快、以及灭火器/避雷针等放置圈闪烁 Bug",
@@ -453,6 +479,18 @@ configuration_options = {
             { description = L("始终锁定 30Hz 原版", "Force 30Hz Vanilla"), data = false },
         },
         default = true,
+    },
+    {
+        name = "local_host_60hz",
+        label = L("[真60Hz] 本地无洞穴自建档真 60Hz 逻辑刻", "[True 60Hz] Local No-Caves Host SimTick"),
+        hover = L("仅对本机单进程无洞穴自建档生效（公共服与带洞穴独立服 100% 不受影响）：将逻辑刻从 30Hz 翻倍至真 60Hz 并拉升快照至 60Hz，彻底消除 30Hz 根源延迟。局内也可用 c_hs60() 实时热切",
+                  "Applies strictly to in-process No-Caves local hosts (0 impact on public/dedicated/caves servers): doubles simulation & snapshot rate from 30Hz/15Hz to true 60Hz/60Hz. Toggle live via c_hs60()"),
+        options = {
+            { description = L("关闭 (保持原版 30Hz)", "Off (Stay 30Hz Vanilla)"), data = "off" },
+            { description = L("单人/离线本地档自动真 60Hz (推荐)", "Solo Local Host Auto 60Hz (Recommended)"), data = "solo" },
+            { description = L("本地无洞穴房主全员真 60Hz (含群测广播)", "Local Host + Broadcast 60Hz to Group"), data = "host" },
+        },
+        default = "solo",
     },
     {
         name = "hotkey_cycle",

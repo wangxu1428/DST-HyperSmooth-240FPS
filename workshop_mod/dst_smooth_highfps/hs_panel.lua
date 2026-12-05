@@ -196,6 +196,7 @@ local function CreateLiveCustomizerPanel(hud)
         end
         if onclick then
             btn:SetOnClick(function()
+                if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
                 if fx then fx.press = 1.0; FxKick(fx) end
                 onclick()
             end)
@@ -348,8 +349,8 @@ local function CreateLiveCustomizerPanel(hud)
     -- ------------------------------------------------------------------------
     local preset_labels_zh = { [0] = "原版纯净", [1] = "护眼高清", [2] = "手绘重制", [3] = "自定义" }
     local preset_labels_en = { [0] = "Vanilla",  [1] = "EyeHD",    [2] = "Remaster", [3] = "Custom" }
-    local preset_desc_zh = { [0] = "不改动画面", [1] = "清晰·不变色", [2] = "PBR中性·L1全局光", [3] = "我的参数" }
-    local preset_desc_en = { [0] = "No changes", [1] = "Crisp, true color", [2] = "PBR Neutral·L1 GI", [3] = "My own tuning" }
+    local preset_desc_zh = { [0] = "不改动画面", [1] = "清晰·不变色", [2] = "明亮透彻·2K手绘", [3] = "我的参数" }
+    local preset_desc_en = { [0] = "No changes", [1] = "Crisp, true color", [2] = "Bright · 2K Ink", [3] = "My own tuning" }
     local preset_btns = {}
     local pp_w, pp_gap = 98, 6
     local preset_y = 221
@@ -591,12 +592,14 @@ local function CreateLiveCustomizerPanel(hud)
         local function BindStep(btn, sign)
             if type(btn.SetOnDown) == "function" then
                 btn:SetOnDown(function()
+                    if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
                     PressFX(btn)
                     StepOnce(sign)
                     UI.hold = { fn = function() StepOnce(sign) end, t = 0.0, nxt = 0.40 }
                 end)
             else
                 btn:SetOnClick(function()
+                    if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
                     PressFX(btn)
                     StepOnce(sign)
                 end)
@@ -606,9 +609,13 @@ local function CreateLiveCustomizerPanel(hud)
         BindStep(plus_btn, 1)
 
         if type(hit.SetOnDown) == "function" then
-            hit:SetOnDown(function() DragBegin(entry) end)
+            hit:SetOnDown(function()
+                if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
+                DragBegin(entry)
+            end)
         end
         hit:SetOnClick(function()
+            if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
             if not UI.drag then
                 if not UI.bounds then
                     local sn = api.GetSnapshot()
@@ -1172,7 +1179,7 @@ local function CreateLiveCustomizerPanel(hud)
         end
         local pc = UI.preset_card
         pc.home_open_bg = NewImage(tab1, 158, 221, 92, 18, 0.24, 0.30, 0.36, 0.95)
-        pc.home_open_btn = NewButton(tab1, 158, 221, 92, 18, is_zh and "6套预设 >>" or "6 Presets >>", 12, function()
+        pc.home_open_btn = NewButton(tab1, 158, 221, 92, 18, is_zh and "8套预设 >>" or "8 Presets >>", 12, function()
             if UI.TogglePresetCard then UI.TogglePresetCard() end
         end)
         pc.home_open_btn:SetTextColour(1.0, 0.90, 0.62, 1.0)
@@ -1337,23 +1344,34 @@ local function CreateLiveCustomizerPanel(hud)
             return false
         end
     end
-    UI.ReleaseTextFocus = function()
-        local had_focus = false
+    UI.ReleaseTextFocus = function(clear_panel_focus)
+        local had_text_focus = false
         local fe = rawget(G, "TheFrontEnd")
         if type(UI.text_edits) == "table" then
             for i = 1, #UI.text_edits do
                 local ed = UI.text_edits[i]
                 if ed then
-                    if ed.editing or ed.focus or (fe and fe.textProcessorWidget == ed) then
-                        had_focus = true
+                    local is_ed_focused = ed.editing or ed.focus or (fe and fe.textProcessorWidget == ed)
+                    if is_ed_focused then
+                        had_text_focus = true
                     end
                     if ed.SetEditing then pcall(ed.SetEditing, ed, false) end
                     if fe and fe.textProcessorWidget == ed and fe.SetForceProcessTextInput then
                         pcall(fe.SetForceProcessTextInput, fe, false, ed)
                     end
+                    if is_ed_focused and ed.ClearFocus then
+                        pcall(ed.ClearFocus, ed)
+                    end
                 end
             end
         end
+        if clear_panel_focus == false then
+            if had_text_focus and fe and fe.ClearFocus then
+                pcall(fe.ClearFocus, fe)
+            end
+            return
+        end
+        local had_focus = had_text_focus
         if (root and root.focus) or (share_card and share_card.focus) or (panel and panel.focus) then
             had_focus = true
         end
@@ -1518,9 +1536,13 @@ local function CreateLiveCustomizerPanel(hud)
     sc_copy_btn:SetFont(FONT_BODY)
     sc_copy_btn:SetTextColour(0.70, 1.0, 0.80, 1.0)
     sc_copy_btn:SetOnClick(function()
-        if type(api.ExportShareCode) ~= "function" then return end
+        if type(api.ExportShareCode) ~= "function" then
+            if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
+            return
+        end
         local zh_now = IsChineseLocale()
         local title_in = ReadEditString(sc_name_ed, sc_name_is_ed)
+        if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
         local code, copied, diffs = api.ExportShareCode(title_in)
         sc_code_txt:SetString(code)
         if copied then
@@ -1551,6 +1573,7 @@ local function CreateLiveCustomizerPanel(hud)
     sc_json_btn:SetFont(FONT_BODY)
     sc_json_btn:SetTextColour(0.76, 0.92, 1.0, 1.0)
     sc_json_btn:SetOnClick(function()
+        if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
         if type(api.ExportJsonLibrary) == "function" then
             local zh_now = IsChineseLocale()
             local _, cnt = api.ExportJsonLibrary()
@@ -1604,9 +1627,13 @@ local function CreateLiveCustomizerPanel(hud)
     sc_chk_btn:SetFont(FONT_BODY)
     sc_chk_btn:SetTextColour(0.78, 0.92, 1.0, 1.0)
     sc_chk_btn:SetOnClick(function()
-        if type(api.ValidateShareCode) ~= "function" then return end
+        if type(api.ValidateShareCode) ~= "function" then
+            if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
+            return
+        end
         local zh_now = IsChineseLocale()
         local raw = GetImportCandidateText()
+        if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
         local ok, err, st = api.ValidateShareCode(raw)
         if ok and st then
             local nm = (#st.name > 0) and ("[" .. st.name .. "] ") or ""
@@ -1634,9 +1661,13 @@ local function CreateLiveCustomizerPanel(hud)
     sc_go_btn:SetFont(FONT_BODY)
     sc_go_btn:SetTextColour(1.0, 0.90, 0.60, 1.0)
     sc_go_btn:SetOnClick(function()
-        if type(api.ImportShareCode) ~= "function" then return end
+        if type(api.ImportShareCode) ~= "function" then
+            if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
+            return
+        end
         local zh_now = IsChineseLocale()
         local raw = GetImportCandidateText()
+        if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
         local ok, err, st = api.ImportShareCode(raw)
         if ok and st then
             local nm = (#st.name > 0) and ("[" .. st.name .. "] ") or ""
@@ -1665,6 +1696,7 @@ local function CreateLiveCustomizerPanel(hud)
     sc_undo_btn:SetFont(FONT_BODY)
     sc_undo_btn:SetTextColour(0.95, 0.78, 0.82, 1.0)
     sc_undo_btn:SetOnClick(function()
+        if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
         if type(api.UndoLastImport) == "function" and api.UndoLastImport() then
             local zh_now = IsChineseLocale()
             SetShareStatus("info", zh_now and "已撤销上次导入，恢复原配置" or "Reverted to previous config")
@@ -1699,6 +1731,7 @@ local function CreateLiveCustomizerPanel(hud)
         lc.sub:SetColour(0.66, 0.74, 0.82, 0.92)
 
         local function TriggerLookMatch(mode_str)
+            if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
             local zh_now = IsChineseLocale()
             if type(api.StartLookMatch) ~= "function" then
                 SetShareStatus("err", zh_now and "当前未加载视觉分析接口" or "Look Match API unavailable")
@@ -1827,13 +1860,13 @@ local function CreateLiveCustomizerPanel(hud)
     share_open_btn:SetOnClick(ToggleShareCard)
 
     -- =========================================================================
-    -- Floating Curated Preset Gallery Card (6 Original HyperShade Looks)
+    -- Floating Curated Preset Gallery Card (8 Original Hand-Painted Looks · 2x4 Grid)
     --   - Docked left of main panel (mutually exclusive with Share Card)
     --   - Built inside UI.preset_card to consume 0 extra locals!
     -- =========================================================================
     do
         local pc = UI.preset_card
-        local PW, PH = 356, 516
+        local PW, PH = 486, 516
         pc.root = panel:AddChild(Widget("HS_PresetGalleryCard"))
         pc.root:SetPosition(-(W * 0.5 + PW * 0.5 + 10), -10, 0)
         pc.root:Hide()
@@ -1843,9 +1876,9 @@ local function CreateLiveCustomizerPanel(hud)
         NewImage(pc.root, 0, PH * 0.5 - 22, PW, 44, 0.088, 0.104, 0.145, 0.99)
         NewImage(pc.root, 0, PH * 0.5 - 44, PW, 2, 0.95, 0.74, 0.36, 0.75)
 
-        pc.title = NewText(pc.root, 18, is_zh and "HyperShade · 预设面板" or "HyperShade · Preset Gallery",
+        pc.title = NewText(pc.root, 18, is_zh and "HyperShade · 手绘预设画廊" or "HyperShade · Preset Gallery",
             -16, PH * 0.5 - 17, PW - 56, 22, G.ANCHOR_LEFT, 0.98, 0.84, 0.48, 1.0)
-        pc.sub = NewText(pc.root, 11, is_zh and "6 套官方实调预设 · 点选即生效，可随时滑块微调或撤销" or "6 curated HyperShade looks · 1-click apply, editable & undoable",
+        pc.sub = NewText(pc.root, 11, is_zh and "8 套原创手绘美学预设（含清爽晨光 & 明快简雅）· 点选即生效可随时撤销" or "8 curated hand-painted looks (incl. Crisp Morning & Bright Minimal) · 1-click & undoable",
             -6, PH * 0.5 - 35, PW - 36, 16, G.ANCHOR_LEFT, 0.68, 0.76, 0.86, 0.94)
 
         pc.close_btn = NewButton(pc.root, PW * 0.5 - 20, PH * 0.5 - 18, 28, 22, "X", 16, function()
@@ -1874,22 +1907,25 @@ local function CreateLiveCustomizerPanel(hud)
 
         local list = (type(api.GetBuiltinPresets) == "function") and api.GetBuiltinPresets() or {}
         pc.cards = {}
-        local card_w, card_h, stride = PW - 24, 56, 62
-        local start_y = 172
-        for idx = 1, math.min(#list, 6) do
+        local card_w, card_h, row_stride = 226, 82, 90
+        local start_y = 160
+        for idx = 1, math.min(#list, 8) do
             local item = list[idx]
-            local cy = start_y - (idx - 1) * stride
+            local col = (idx - 1) % 2
+            local row = math.floor((idx - 1) / 2)
+            local cx = (col == 0) and -118 or 118
+            local cy = start_y - row * row_stride
             local acc = item.accent or { 0.95, 0.74, 0.36 }
 
-            local cborder = NewImage(pc.root, 0, cy, card_w + 4, card_h + 4, 0.95, 0.74, 0.36, 0.0)
-            local cbg = NewImage(pc.root, 0, cy, card_w, card_h, 0.095, 0.108, 0.145, 0.95)
-            local cbar = NewImage(pc.root, -card_w * 0.5 + 2, cy, 4, card_h, acc[1], acc[2], acc[3], 0.95)
-            local cname = NewText(pc.root, 15, is_zh and item.zh or item.en, -54, cy + 13, 200, 20, G.ANCHOR_LEFT, 0.94, 0.96, 0.98, 1.0)
-            local ctag_bg = NewImage(pc.root, 104, cy + 13, 114, 18, 0.13, 0.17, 0.24, 0.92)
-            local ctag = NewText(pc.root, 11, is_zh and item.tag_zh or item.tag_en, 104, cy + 13, 110, 16, nil, acc[1], acc[2], acc[3], 1.0)
-            local cdesc = NewText(pc.root, 11, WrapText(is_zh and item.desc_zh or item.desc_en, 28.0, 2),
-                4, cy - 11, card_w - 18, 26, G.ANCHOR_LEFT, 0.68, 0.76, 0.85, 0.95)
-            local cbtn = NewButton(pc.root, 0, cy, card_w, card_h, nil, nil, function()
+            local cborder = NewImage(pc.root, cx, cy, card_w + 4, card_h + 4, 0.95, 0.74, 0.36, 0.0)
+            local cbg = NewImage(pc.root, cx, cy, card_w, card_h, 0.095, 0.108, 0.145, 0.95)
+            local cbar = NewImage(pc.root, cx - card_w * 0.5 + 2, cy, 4, card_h, acc[1], acc[2], acc[3], 0.95)
+            local cname = NewText(pc.root, 15, is_zh and item.zh or item.en, cx + 6, cy + 25, card_w - 18, 20, G.ANCHOR_LEFT, 0.94, 0.96, 0.98, 1.0)
+            local ctag_bg = NewImage(pc.root, cx + 3, cy + 6, card_w - 14, 16, 0.13, 0.17, 0.24, 0.92)
+            local ctag = NewText(pc.root, 11, is_zh and item.tag_zh or item.tag_en, cx + 6, cy + 6, card_w - 20, 15, G.ANCHOR_LEFT, acc[1], acc[2], acc[3], 1.0)
+            local cdesc = NewText(pc.root, 11, WrapText(is_zh and item.desc_zh or item.desc_en, 17.5, 2),
+                cx + 6, cy - 18, card_w - 18, 30, G.ANCHOR_LEFT, 0.68, 0.76, 0.85, 0.95)
+            local cbtn = NewButton(pc.root, cx, cy, card_w, card_h, nil, nil, function()
                 if type(api.ApplyBuiltinPreset) == "function" then
                     local ok_p, err_p, applied = api.ApplyBuiltinPreset(item.id)
                     local zh_now = IsChineseLocale()
@@ -1912,8 +1948,8 @@ local function CreateLiveCustomizerPanel(hud)
 
         NewImage(pc.root, 0, -172, PW - 24, 1, 0.76, 0.62, 0.34, 0.35)
 
-        pc.undo_bg = NewImage(pc.root, -112, -195, 104, 26, 0.22, 0.15, 0.18, 0.92)
-        pc.undo_btn = NewButton(pc.root, -112, -195, 104, 26, is_zh and "撤销切换" or "Undo", 14, function()
+        pc.undo_bg = NewImage(pc.root, -152, -195, 140, 26, 0.22, 0.15, 0.18, 0.92)
+        pc.undo_btn = NewButton(pc.root, -152, -195, 140, 26, is_zh and "撤销切换" or "Undo", 14, function()
             local zh_now = IsChineseLocale()
             if type(api.UndoLastImport) == "function" and api.UndoLastImport() then
                 pc.SetStatus("info", zh_now and "已撤销切换，恢复至上一步配置" or "Reverted to previous configuration")
@@ -1925,15 +1961,15 @@ local function CreateLiveCustomizerPanel(hud)
         pc.undo_btn:SetTextColour(0.95, 0.78, 0.82, 1.0)
         pc.undo_btn:SetTextFocusColour(1.0, 0.92, 0.94, 1.0)
 
-        pc.share_bg = NewImage(pc.root, 0, -195, 112, 26, 0.14, 0.24, 0.30, 0.94)
-        pc.share_btn = NewButton(pc.root, 0, -195, 112, 26, is_zh and "分享 / 吸色码" or "Share / Match", 13, function()
+        pc.share_bg = NewImage(pc.root, 0, -195, 146, 26, 0.14, 0.24, 0.30, 0.94)
+        pc.share_btn = NewButton(pc.root, 0, -195, 146, 26, is_zh and "分享 / 吸色码" or "Share / Match", 13, function()
             ToggleShareCard()
         end)
         pc.share_btn:SetTextColour(0.72, 0.94, 1.0, 1.0)
         pc.share_btn:SetTextFocusColour(0.92, 0.98, 1.0, 1.0)
 
-        pc.van_bg = NewImage(pc.root, 112, -195, 104, 26, 0.28, 0.21, 0.11, 0.94)
-        pc.van_btn = NewButton(pc.root, 112, -195, 104, 26, is_zh and "原版纯净" or "Vanilla Pure", 14, function()
+        pc.van_bg = NewImage(pc.root, 152, -195, 140, 26, 0.28, 0.21, 0.11, 0.94)
+        pc.van_btn = NewButton(pc.root, 152, -195, 140, 26, is_zh and "原版纯净" or "Vanilla Pure", 14, function()
             if type(api.ApplyBuiltinPreset) == "function" then
                 api.ApplyBuiltinPreset("vanilla")
                 local zh_now = IsChineseLocale()
@@ -1958,12 +1994,12 @@ local function CreateLiveCustomizerPanel(hud)
                 end
             end
             if pc.home_open_btn then
-                pc.home_open_btn:SetText(zh_now and "6套预设 >>" or "6 Presets >>")
+                pc.home_open_btn:SetText(zh_now and "8套预设 >>" or "8 Presets >>")
             end
-            pc.title:SetString(zh_now and "HyperShade · 预设面板" or "HyperShade · Preset Gallery")
+            pc.title:SetString(zh_now and "HyperShade · 手绘预设画廊" or "HyperShade · Preset Gallery")
             pc.sub:SetString(zh_now
-                and "6 套官方实调预设 · 点选即生效，可随时滑块微调或撤销"
-                or "6 curated HyperShade looks · 1-click apply, editable & undoable")
+                and "8 套原创手绘美学预设（含清爽晨光 & 明快简雅）· 点选即生效可随时撤销"
+                or "8 curated hand-painted looks (incl. Crisp Morning & Bright Minimal) · 1-click & undoable")
             pc.undo_btn:SetText(zh_now and "撤销切换" or "Undo")
             pc.share_btn:SetText(zh_now and "分享 / 吸色码" or "Share / Match")
             pc.van_btn:SetText(zh_now and "原版纯净" or "Vanilla Pure")
@@ -1983,7 +2019,7 @@ local function CreateLiveCustomizerPanel(hud)
                 local acc = it.accent or { 0.95, 0.74, 0.36 }
                 c.name:SetString(zh_now and it.zh or it.en)
                 c.tag:SetString(zh_now and it.tag_zh or it.tag_en)
-                c.desc:SetString(WrapText(zh_now and it.desc_zh or it.desc_en, 28.0, 2))
+                c.desc:SetString(WrapText(zh_now and it.desc_zh or it.desc_en, 17.5, 2))
                 if is_act then
                     c.border:SetTint(0.95, 0.74, 0.36, 0.96)
                     c.bg:SetTint(0.20, 0.16, 0.09, 0.98)
@@ -2548,6 +2584,7 @@ local function CreateLiveCustomizerPanel(hud)
         end
 
         mbtn:SetOnClick(function()
+            if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
             local p, pd = GetBoundParam()
             if not (p and pd and type(api.SetExtPluginParam) == "function") then return end
             local cur = p.values[pd.key] or pd.default
@@ -2555,6 +2592,7 @@ local function CreateLiveCustomizerPanel(hud)
             if panel_refresh_fn then panel_refresh_fn() end
         end)
         pbtn:SetOnClick(function()
+            if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
             local p, pd = GetBoundParam()
             if not (p and pd and type(api.SetExtPluginParam) == "function") then return end
             local cur = p.values[pd.key] or pd.default
@@ -2562,6 +2600,7 @@ local function CreateLiveCustomizerPanel(hud)
             if panel_refresh_fn then panel_refresh_fn() end
         end)
         vbtn:SetOnClick(function()
+            if UI.ReleaseTextFocus then UI.ReleaseTextFocus(false) end
             local p, pd = GetBoundParam()
             if not (p and pd and type(api.SetExtPluginParam) == "function") then return end
             if pd.type == "bool" then

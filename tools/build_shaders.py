@@ -190,8 +190,9 @@ varying vec2 PS_TEXCOORD;
 
 vec3 ToLinear(vec3 c)
 {
-\tvec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
-\treturn mix(c / 12.92, hi, step(vec3(0.04045), c));
+\tvec3 sc = clamp(c, vec3(0.0), vec3(1.0));
+\tvec3 hi = pow((sc + 0.055) / 1.055, vec3(2.4));
+\treturn mix(sc / 12.92, hi, step(vec3(0.04045), sc));
 }
 
 vec3 ToGamma(vec3 c)
@@ -251,8 +252,9 @@ varying vec2 PS_TEXCOORD;
 
 vec3 ToLinear(vec3 c)
 {
-\tvec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
-\treturn mix(c / 12.92, hi, step(vec3(0.04045), c));
+\tvec3 sc = clamp(c, vec3(0.0), vec3(1.0));
+\tvec3 hi = pow((sc + 0.055) / 1.055, vec3(2.4));
+\treturn mix(sc / 12.92, hi, step(vec3(0.04045), sc));
 }
 
 vec3 ToGamma(vec3 c)
@@ -318,8 +320,9 @@ varying vec2 PS_TEXCOORD0;
 
 vec3 ToLinear(vec3 c)
 {
-\tvec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
-\treturn mix(c / 12.92, hi, step(vec3(0.04045), c));
+\tvec3 sc = clamp(c, vec3(0.0), vec3(1.0));
+\tvec3 hi = pow((sc + 0.055) / 1.055, vec3(2.4));
+\treturn mix(sc / 12.92, hi, step(vec3(0.04045), sc));
 }
 
 vec3 ToGamma(vec3 c)
@@ -352,10 +355,10 @@ void main()
 \t\tpx = vec2(1.0 / 1280.0, 1.0 / 720.0);
 \t}
 
-\tvec3 src = ToLinear(texture2D(SRC_IMAGE, uv).rgb);
-\tvec3 l1  = ToLinear(texture2D(BL_L1, uv).rgb);
-\tvec3 l2  = ToLinear(texture2D(BL_L2, uv).rgb);
-\tvec3 l3  = ToLinear(texture2D(BL_L3, uv).rgb);
+\tvec3 src = ToLinear(clamp(texture2D(SRC_IMAGE, uv).rgb, vec3(0.0), vec3(1.0)));
+\tvec3 l1  = ToLinear(clamp(texture2D(BL_L1, uv).rgb, vec3(0.0), vec3(1.0)));
+\tvec3 l2  = ToLinear(clamp(texture2D(BL_L2, uv).rgb, vec3(0.0), vec3(1.0)));
+\tvec3 l3  = ToLinear(clamp(texture2D(BL_L3, uv).rgb, vec3(0.0), vec3(1.0)));
 
 \tfloat b_str      = max(HS_BLOOM_PARAMS.x, 0.0);
 \tfloat b_knee     = clamp(HS_BLOOM_PARAMS.y, 0.0, 1.0);
@@ -404,7 +407,8 @@ void main()
 \t\tsoft_blm *= mix(1.0, sc / max(sl, 1e-4), smoothstep(0.25, 0.95, sl));
 \t}
 
-\tvec3 result = src + soft_blm * (vec3(1.0) - src * b_prot);
+\tfloat face_hl_guard = 1.0 - smoothstep(0.58, 0.90, BLuma(src)) * 0.65;
+\tvec3 result = src + soft_blm * (vec3(1.0) - src * b_prot) * face_hl_guard;
 
 \t// Optional dark-air atmospheric light wrap (thresholded linear l3 only)
 \tif (light_wrap > 0.001) {
@@ -462,7 +466,7 @@ void main()
 #
 #    SAMPLER[0]       = SRC_IMAGE (post-Bloom + post-ColourCube scene)
 #    SAMPLER[1]       = BLOOM_RAW (SEB.BloomSampler for Contract v17 shadow marker)
-#    HS_VISUAL_PARAMS = (cas_str, unused_deconv, dither_str, vig_str)
+#    HS_VISUAL_PARAMS = (cas_str, charcoal_ink_str, dither_str, vig_str)
 #    HS_SHARP_EX      = (anti_ring, dark_prot, chroma_prot, noise_reduce)
 #    HS_SHARP_PRO     = (unused_gate, unused_penetr, unused_rsigma, noise_floor)
 #    HS_AURA_EX       = (ar_thresh, ar_l_over, ar_d_over, unused_ssigma)
@@ -498,8 +502,9 @@ varying vec2 PS_TEXCOORD0;
 
 vec3 ToLinear(vec3 c)
 {
-\tvec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
-\treturn mix(c / 12.92, hi, step(vec3(0.04045), c));
+\tvec3 sc = clamp(c, vec3(0.0), vec3(1.0));
+\tvec3 hi = pow((sc + 0.055) / 1.055, vec3(2.4));
+\treturn mix(sc / 12.92, hi, step(vec3(0.04045), sc));
 }
 
 vec3 ToGamma(vec3 c)
@@ -626,6 +631,7 @@ void main()
 \tvec3 bm0 = texture2D(BLOOM_RAW, uv).rgb;
 
 \tfloat sharp_gain    = clamp(HS_VISUAL_PARAMS.x, 0.0, 1.8);
+\tfloat ink_str       = clamp(HS_VISUAL_PARAMS.y, 0.0, 1.6);
 \tfloat dither_str    = clamp(HS_VISUAL_PARAMS.z, 0.0, 1.0);
 \tfloat vig_str       = clamp(HS_VISUAL_PARAMS.w, 0.0, 0.60);
 \tfloat anti_ring     = clamp(HS_SHARP_EX.x, 0.0, 1.0);
@@ -646,60 +652,73 @@ void main()
 \t\t+ abs(HS_GRADE_C.x) + abs(HS_GRADE_C.y - 1.0) + cdl_act;
 \tbool do_grade = grade_act > 0.001;
 
-\tvec3 e = texture2D(SRC_IMAGE, uv).rgb;
-\tif (do_grade) {
-\t\te = GradePixel(e);
-\t}
+\tvec3 raw_e = texture2D(SRC_IMAGE, uv).rgb;
+\tvec3 e = do_grade ? GradePixel(raw_e) : raw_e;
 
 \tvec3 color = e;
-\tif (sharp_gain > 0.001) {
-\t\tvec3 b3 = texture2D(SRC_IMAGE, uv + vec2(0.0, -px.y)).rgb;
-\t\tvec3 d3 = texture2D(SRC_IMAGE, uv + vec2(-px.x, 0.0)).rgb;
-\t\tvec3 f3 = texture2D(SRC_IMAGE, uv + vec2( px.x, 0.0)).rgb;
-\t\tvec3 h3 = texture2D(SRC_IMAGE, uv + vec2(0.0,  px.y)).rgb;
-\t\tif (do_grade) {
-\t\t\tb3 = GradePixel(b3);
-\t\t\td3 = GradePixel(d3);
-\t\t\tf3 = GradePixel(f3);
-\t\t\th3 = GradePixel(h3);
-\t\t}
-
+\tif (sharp_gain > 0.001 || ink_str > 0.001) {
+\t\tvec3 b3_raw = texture2D(SRC_IMAGE, uv + vec2(0.0, -px.y)).rgb;
+\t\tvec3 d3_raw = texture2D(SRC_IMAGE, uv + vec2(-px.x, 0.0)).rgb;
+\t\tvec3 f3_raw = texture2D(SRC_IMAGE, uv + vec2( px.x, 0.0)).rgb;
+\t\tvec3 h3_raw = texture2D(SRC_IMAGE, uv + vec2(0.0,  px.y)).rgb;
 \t\tvec3 WY = vec3(0.25, 0.5, 0.25);
-\t\tvec3 CO = vec3(1.0, 0.0, -1.0);
-\t\tvec3 CG = vec3(-0.5, 1.0, -0.5);
-\t\tvec4 nbrY = vec4(dot(b3, WY), dot(d3, WY), dot(f3, WY), dot(h3, WY));
-\t\tvec4 Co4  = vec4(dot(b3, CO), dot(d3, CO), dot(f3, CO), dot(h3, CO));
-\t\tvec4 Cg4  = vec4(dot(b3, CG), dot(d3, CG), dot(f3, CG), dot(h3, CG));
 
-\t\tfloat Ye  = dot(e, WY);
-\t\tfloat Coe = dot(e, CO);
-\t\tfloat Cge = dot(e, CG);
-\t\tvec4 diffY = nbrY - Ye;
+\t\tif (sharp_gain > 0.001) {
+\t\t\tvec3 b3 = do_grade ? GradePixel(b3_raw) : b3_raw;
+\t\t\tvec3 d3 = do_grade ? GradePixel(d3_raw) : d3_raw;
+\t\t\tvec3 f3 = do_grade ? GradePixel(f3_raw) : f3_raw;
+\t\t\tvec3 h3 = do_grade ? GradePixel(h3_raw) : h3_raw;
 
-\t\tfloat mn5 = min(Ye, min(min(nbrY.x, nbrY.y), min(nbrY.z, nbrY.w)));
-\t\tfloat mx5 = max(Ye, max(max(nbrY.x, nbrY.y), max(nbrY.z, nbrY.w)));
-\t\tfloat localSpan = mx5 - mn5;
-\t\tfloat madY = dot(abs(diffY), vec4(0.25));
-\t\tfloat mc = 0.5 * (dot(abs(Co4 - Coe), vec4(0.25)) + dot(abs(Cg4 - Cge), vec4(0.25)));
+\t\t\tvec3 CO = vec3(1.0, 0.0, -1.0);
+\t\t\tvec3 CG = vec3(-0.5, 1.0, -0.5);
+\t\t\tvec4 nbrY = vec4(dot(b3, WY), dot(d3, WY), dot(f3, WY), dot(h3, WY));
+\t\t\tvec4 Co4  = vec4(dot(b3, CO), dot(d3, CO), dot(f3, CO), dot(h3, CO));
+\t\t\tvec4 Cg4  = vec4(dot(b3, CG), dot(d3, CG), dot(f3, CG), dot(h3, CG));
 
-\t\t// Clean FidelityFX-style CAS contrast-adaptive luma sharpening (effective gain <= 1.8, noise_floor >= 0.03)
-\t\tfloat amp = sqrt(clamp(min(mn5, 1.0 - mx5) / max(mx5, 0.08), 0.0, 1.0));
-\t\tfloat hp = Ye - dot(nbrY, vec4(0.25));
-\t\tfloat noise_gate = smoothstep(noise_floor * 0.5, noise_floor * 1.5, localSpan);
-\t\tfloat dark_gate  = mix(1.0, smoothstep(0.01, 0.08, Ye), dark_prot);
-\t\tfloat cpg        = 1.0 - chroma_prot * 0.65 * clamp(mc / (madY + 1e-4), 0.0, 1.0);
+\t\t\tfloat Ye  = dot(e, WY);
+\t\t\tfloat Coe = dot(e, CO);
+\t\t\tfloat Cge = dot(e, CG);
+\t\t\tvec4 diffY = nbrY - Ye;
 
-\t\tfloat delta = hp * (0.50 + 0.50 * amp) * sharp_gain * noise_gate * dark_gate * cpg;
-\t\tfloat y_cand = Ye + delta;
-\t\tfloat y_clamped = clamp(y_cand, max(mn5 - ar_d_over, 0.0), min(mx5 + ar_l_over, 1.0));
-\t\tfloat Ysharp = mix(clamp(y_cand, 0.0, 1.0), y_clamped, anti_ring);
+\t\t\tfloat mn5 = min(Ye, min(min(nbrY.x, nbrY.y), min(nbrY.z, nbrY.w)));
+\t\t\tfloat mx5 = max(Ye, max(max(nbrY.x, nbrY.y), max(nbrY.z, nbrY.w)));
+\t\t\tfloat localSpan = mx5 - mn5;
+\t\t\tfloat madY = dot(abs(diffY), vec4(0.25));
+\t\t\tfloat mc = 0.5 * (dot(abs(Co4 - Coe), vec4(0.25)) + dot(abs(Cg4 - Cge), vec4(0.25)));
 
-\t\tfloat sc = 1.0;
-\t\tif (Ye > 1e-6) {
-\t\t\tsc = mix(1.0, clamp(Ysharp / Ye, 0.78, 1.28), smoothstep(0.0, 0.08, Ye));
+\t\t\t// Clean FidelityFX-style CAS contrast-adaptive luma sharpening (effective gain <= 1.8, noise_floor >= 0.03)
+\t\t\tfloat amp = sqrt(clamp(min(mn5, 1.0 - mx5) / max(mx5, 0.08), 0.0, 1.0));
+\t\t\tfloat hp = Ye - dot(nbrY, vec4(0.25));
+\t\t\tfloat noise_gate = smoothstep(noise_floor * 0.5, noise_floor * 1.5, localSpan);
+\t\t\tfloat dark_gate  = mix(1.0, smoothstep(0.01, 0.08, Ye), dark_prot);
+\t\t\tfloat cpg        = 1.0 - chroma_prot * 0.65 * clamp(mc / (madY + 1e-4), 0.0, 1.0);
+
+\t\t\tfloat delta = hp * (0.50 + 0.50 * amp) * sharp_gain * noise_gate * dark_gate * cpg;
+\t\t\tfloat y_cand = Ye + delta;
+\t\t\tfloat y_clamped = clamp(y_cand, max(mn5 - ar_d_over, 0.0), min(mx5 + ar_l_over, 1.0));
+\t\t\tfloat Ysharp = mix(clamp(y_cand, 0.0, 1.0), y_clamped, anti_ring);
+
+\t\t\tfloat sc = 1.0;
+\t\t\tif (Ye > 1e-6) {
+\t\t\t\tsc = mix(1.0, clamp(Ysharp / Ye, 0.78, 1.28), smoothstep(0.0, 0.08, Ye));
+\t\t\t}
+\t\t\tfloat tmp = Ysharp - 0.5 * sc * Cge;
+\t\t\tcolor = vec3(tmp + 0.5 * sc * Coe, sc * Cge + tmp, tmp - 0.5 * sc * Coe);
 \t\t}
-\t\tfloat tmp = Ysharp - 0.5 * sc * Cge;
-\t\tcolor = vec3(tmp + 0.5 * sc * Coe, sc * Cge + tmp, tmp - 0.5 * sc * Coe);
+
+\t\t// Zero-halo inward charcoal ink line reinforcement (works even when GpuClarity replaces CAS!):
+\t\t// Strictly <= 1.0 multiplier on dark hand-drawn ink strokes bordering brighter fill -> 0% white halos!
+\t\tif (ink_str > 0.001) {
+\t\t\tfloat rYe  = dot(raw_e, WY);
+\t\t\tvec4  rNY  = vec4(dot(b3_raw, WY), dot(d3_raw, WY), dot(f3_raw, WY), dot(h3_raw, WY));
+\t\t\tfloat rMx  = max(max(rNY.x, rNY.y), max(rNY.z, rNY.w));
+\t\t\tfloat rAvg = dot(rNY, vec4(0.25));
+\t\t\tfloat darkMask = 1.0 - smoothstep(0.14, 0.36, rYe);
+\t\t\tfloat edgeMask = smoothstep(0.06, 0.22, max(rMx - rYe, 0.0));
+\t\t\tfloat valley   = clamp((rAvg - rYe) * 2.5, 0.0, 1.0);
+\t\t\tfloat inkMul   = 1.0 - ink_str * 0.20 * darkMask * edgeMask * (0.45 + 0.55 * valley);
+\t\t\tcolor *= inkMul;
+\t\t}
 \t}
 
 \t// Soft Ground Shadow Composite (AFTER sharpen -> 9-tap Vogel disk silky penumbra, zero pixel crawl!)

@@ -3,6 +3,7 @@
 - **维护团队**：DST HyperSmooth Architecture Team
 - **基线版本**：DST HyperSmooth / HyperShade v3.9（Native WGL OpenGL 4.6 + `ARB_bindless_texture` + SSBO + Compute 4.3 + 12T Skeletal Pool + Elastic Pool）
 - **配套文献**：
+  - v3.0.0 光影工坊近期更新与演进路线（人话双语版）：[`更新日志与路线.md`](../更新日志与路线.md) / [`CHANGELOG_AND_ROADMAP_EN.md`](../CHANGELOG_AND_ROADMAP_EN.md)
   - 开源溯源与前期架构决策（ADR）：[`PROVENANCE_AND_ARCHITECTURE.md`](PROVENANCE_AND_ARCHITECTURE.md)
   - 跨界参考卷 Vol.1（Factorio FFF）：[`research/REF_VOL1_FACTORIO_FFF.md`](research/REF_VOL1_FACTORIO_FFF.md)
   - 跨界参考卷 Vol.2–Vol.4（Sodium / Iris / Folia / Minestom / PoE2）：[`research/REF_VOL2_4_SODIUM_FOLIA_POE2.md`](research/REF_VOL2_4_SODIUM_FOLIA_POE2.md)

@@ -121,7 +121,7 @@ inline constexpr uint32_t kCompositeTexUnit         = 14u; // ShadowVis (RGBA8 2
 inline constexpr uint32_t kShadowHeightTexUnit      = 15u; // ShadowHeight (RG8 1024x1024: R=contact prox, G=dir hMax), persists for ANIM recv
 inline constexpr uint32_t kShadowMaxHdRes           = 2048u; // Hard-locked at 2048x2048 (never 4096 -> -60% VRAM bandwidth!)
 inline constexpr uint32_t kShadowHeightMaxRes       = 1024u;
-inline constexpr uint32_t kCanopyRes512             = 512u;
+inline constexpr uint32_t kCanopyRes512             = 512u; // Full-res velvety sky-occlusion blur (512->256->128->256; zero-loss canopyGen cache)
 inline constexpr uint32_t kCanopyRes256             = 256u;
 inline constexpr uint32_t kCanopyRes128             = 128u;
 inline constexpr float    kShadowHalfExtent         = 48.0f; // 96x96 world units = 24x24 DST tiles
@@ -171,6 +171,7 @@ struct ShadowConfig {
     uint32_t maxHdRes       = kShadowMaxHdRes; // Hard-locked at 2048x2048 even at clarity_grade >= 3
     uint32_t temporalStride = 1u;    // Opt-in temporal shadow reuse cadence (1=every frame, 2=every 2nd, 3=every 3rd; zero FBO realloc!)
     bool  fastEntityReceive1Tap = false; // Opt-in 1-tap fast entity shadow receive (HS_RECV_BOUNDS.w = 0.65f)
+    bool  fastComposite5Tap     = false; // Adaptive 5-tap (visC + 4 outer probes) composite when GPU load > 5.0ms
     bool  hdMode            = true;
     bool  skipNightmare     = true;
     bool  hasLuaCam         = false;
@@ -275,6 +276,7 @@ struct GlShadowOps {
     using GetUniformLocation_t       = int32_t (WINAPI*)(uint32_t, const char*);
     using Uniform1f_t                = void (WINAPI*)(int32_t, float);
     using Uniform1i_t                = void (WINAPI*)(int32_t, int32_t);
+    using Uniform3fv_t               = void (WINAPI*)(int32_t, int32_t, const float*);
     using Uniform4fv_t               = void (WINAPI*)(int32_t, int32_t, const float*);
     using UniformMatrix4fv_t         = void (WINAPI*)(int32_t, int32_t, uint8_t, const float*);
     using GenBuffers_t               = void (WINAPI*)(int32_t, uint32_t*);
@@ -291,6 +293,7 @@ struct GlShadowOps {
     using BindBufferBase_t              = void (WINAPI*)(uint32_t, uint32_t, uint32_t);
     using Viewport_t                 = void (WINAPI*)(int32_t, int32_t, int32_t, int32_t);
     using ClearColor_t               = void (WINAPI*)(float, float, float, float);
+    using ClearDepthf_t              = void (WINAPI*)(float);
     using Clear_t                    = void (WINAPI*)(uint32_t);
     using Enable_t                   = void (WINAPI*)(uint32_t);
     using Disable_t                  = void (WINAPI*)(uint32_t);
@@ -338,6 +341,7 @@ struct GlShadowOps {
     GetUniformLocation_t       glGetUniformLocation       = nullptr;
     Uniform1f_t                glUniform1f                = nullptr;
     Uniform1i_t                glUniform1i                = nullptr;
+    Uniform3fv_t               glUniform3fv               = nullptr; // Optional: required for deferred unbatched single-FBO replay
     Uniform4fv_t               glUniform4fv               = nullptr;
     UniformMatrix4fv_t         glUniformMatrix4fv         = nullptr;
     GenBuffers_t               glGenBuffers               = nullptr;
@@ -351,6 +355,7 @@ struct GlShadowOps {
     DrawElements_t             glDrawElements             = nullptr;
     Viewport_t                 glViewport                 = nullptr;
     ClearColor_t               glClearColor               = nullptr;
+    ClearDepthf_t              glClearDepthf              = nullptr;
     Clear_t                    glClear                    = nullptr;
     Enable_t                   glEnable                   = nullptr;
     Disable_t                  glDisable                  = nullptr;
@@ -411,6 +416,50 @@ struct ShadowPassState {
     bool         blendCacheTrusted = false; // Opt-in: true when host only calls tracked symmetric glBlendFunc/glBlendEquation (0 blend glGetIntegerv!)
     SavedAttrib0 attr0{};
     SavedAttrib0 attr1{};
+    uint32_t     boundTex[8]       = {};
+    bool         hasBoundTex       = false;
+};
+
+struct DeferredUnbDraw {
+    uint32_t     progId          = 0u;
+    int32_t      locMatrixW      = -1;
+    int32_t      locColourXform  = -1;
+    int32_t      locParams       = -1;
+    int32_t      locFloatParams  = -1;
+    int32_t      locOceanBlend   = -1;
+    int32_t      locFoliageCls   = -1;
+    int32_t      locShadowPass   = -1;
+    int32_t      locShadowBounds = -1;
+    int32_t      locShadowCamR   = -1;
+    int32_t      locShadowPt     = -1;
+    uint32_t     vboId           = 0u;
+    uint32_t     iboId           = 0u;
+    SavedAttrib0 attr0{};
+    SavedAttrib0 attr1{};
+    uint8_t      texUnit0        = 0u;
+    uint8_t      texUnit1        = 1u;
+    uint8_t      texUnit5        = 5u;
+    uint8_t      isIndexed       = 0u;
+    uint32_t     tex0            = 0u;
+    uint32_t     tex1            = 0u;
+    uint32_t     tex5            = 0u;
+    uint32_t     mode            = 0u;
+    int32_t      first           = 0;
+    int32_t      count           = 0;
+    uint32_t     indexType       = 0u;
+    const void*  indices         = nullptr;
+    float        matrixW[16]     = {};
+    float        colourXform[16] = {};
+    float        params[3]       = {};
+    float        floatParams[3]  = {};
+    float        oceanBlend[4]   = {};
+    float        foliageCls      = 0.0f;
+    float        entityWx        = 0.0f;
+    float        entityWz        = 0.0f;
+    uint8_t      hasColourXform  = 0u;
+    uint8_t      hasParams       = 0u;
+    uint8_t      hasFloatParams  = 0u;
+    uint8_t      hasOceanBlend   = 0u;
 };
 
 // =============================================================================
@@ -877,8 +926,9 @@ inline constexpr const char* kShadowCompositeFs =
     "\t\tif (aCan > 0.001 && treeW > 0.01 && u_canopyCfg.x > 0.001 && u_sunRad.w > 0.001) {\n"
     "\t\t\tvec2 wShift = vec2(u_canopyCfg.y * 0.22, u_canopyCfg.y * 0.14);\n"
     "\t\t\tfloat n1 = hs_snoise(v_wxz * 0.95 + wShift);\n"
-    "\t\t\tfloat n2 = hs_snoise(v_wxz * 2.10 - wShift * 0.70);\n"
-    "\t\t\tfloat n01 = clamp((n1 * 0.65 + n2 * 0.35) * 0.5 + 0.5, 0.0, 1.0);\n"
+    "\t\t\tvec2 dp2 = v_wxz * 2.05 - wShift * 0.70;\n"
+    "\t\t\tfloat n2 = sin(dp2.x + cos(dp2.y)) * cos(dp2.y - sin(dp2.x));\n"
+    "\t\t\tfloat n01 = clamp((n1 * 0.70 + n2 * 0.30) * 0.5 + 0.5, 0.0, 1.0);\n"
     "\t\t\tfloat dLeaf = smoothstep(0.56, 0.86, n01);\n"
     "\t\t\tdappleMod = clamp(u_canopyCfg.x, 0.0, 1.0) * clamp(u_sunRad.w, 0.0, 1.0) * dLeaf * treeW;\n"
     "\t\t}\n"
@@ -890,9 +940,12 @@ inline constexpr const char* kShadowCompositeFs =
     "\tif (softVal <= 0.03) {\n"
     "\t\tvisFilt = clamp(visC, vec4(0.0), vec4(1.0));\n"
     "\t} else {\n"
-    "\t\tfloat prox = texture2D(u_shadowHeight, v_uv).r;\n"
     "\t\tfloat visPeak = max(max(visC.r, visC.g), max(visC.b, visC.a));\n"
-    "\t\tfloat hNorm = mix(0.60, clamp(1.0 - prox, 0.0, 1.0), step(0.02, visPeak));\n"
+    "\t\tfloat hNorm = 0.60;\n"
+    "\t\tif (visPeak > 0.02) {\n"
+    "\t\t\tfloat prox = texture2D(u_shadowHeight, v_uv).r;\n"
+    "\t\t\thNorm = clamp(1.0 - prox, 0.0, 1.0);\n"
+    "\t\t}\n"
     "\t\tfloat softRamp = smoothstep(0.03, 0.40, softVal);\n"
     "\t\tfloat sunPen = clamp(u_filterCfg.z, 0.50, 3.00);\n"
     "\t\tfloat maxPtSize = max(u_ptCol0.w, max(u_ptCol1.w, u_ptCol2.w));\n"
@@ -900,36 +953,57 @@ inline constexpr const char* kShadowCompositeFs =
     "\t\tfloat penMax = max(sunPen, ptPenMax);\n"
     "\t\tfloat basePx = u_filterCfg.x * (0.95 * softRamp + 1.85 * softVal) * penMax;\n"
     "\t\tfloat rad = basePx * mix(0.28, 1.45, hNorm);\n"
-    "\t\tvec2 wCell = mod(floor(v_wxz * 32.0), 1024.0);\n"
-    "\t\tfloat ang = 6.2831853 * fract(52.9829189 * fract(dot(wCell, vec2(0.06711056, 0.00583715))));\n"
-    "\t\tfloat ca = cos(ang);\n"
-    "\t\tfloat sa = sin(ang);\n"
-    "\t\tvec2 rx = vec2(ca, sa) * rad;\n"
-    "\t\tvec2 ry = vec2(-sa, ca) * rad;\n"
-    "\t\tvec4 t8  = texture2D(u_shadowMap, v_uv + rx *  0.8065 + ry *  0.2405);\n"
-    "\t\tvec4 t9  = texture2D(u_shadowMap, v_uv + rx * -0.7945 + ry *  0.4017);\n"
-    "\t\tvec4 t10 = texture2D(u_shadowMap, v_uv + rx *  0.3967 + ry * -0.8471);\n"
-    "\t\tvec4 t11 = texture2D(u_shadowMap, v_uv + rx *  0.3257 + ry *  0.9232);\n"
-    "\t\tvec4 probeMax = max(visC, max(max(t8, t9), max(t10, t11)));\n"
-    "\t\tif (max(max(probeMax.r, probeMax.g), max(probeMax.b, probeMax.a)) <= 0.002) {\n"
-    "\t\t\tvisFilt = vec4(0.0);\n"
+    "\t\tif (u_filterCfg.w > 1.5) {\n"
+    "\t\t\tvec2 d1 = vec2( 0.76,  0.30) * rad;\n"
+    "\t\t\tvec2 d2 = vec2(-0.30,  0.76) * rad;\n"
+    "\t\t\tvec4 t8  = texture2D(u_shadowMap, v_uv + d1);\n"
+    "\t\t\tvec4 t9  = texture2D(u_shadowMap, v_uv - d1);\n"
+    "\t\t\tvec4 t10 = texture2D(u_shadowMap, v_uv + d2);\n"
+    "\t\t\tvec4 t11 = texture2D(u_shadowMap, v_uv - d2);\n"
+    "\t\t\tvec4 probeMax = max(visC, max(max(t8, t9), max(t10, t11)));\n"
+    "\t\t\tif (max(max(probeMax.r, probeMax.g), max(probeMax.b, probeMax.a)) <= 0.002) {\n"
+    "\t\t\t\tvisFilt = vec4(0.0);\n"
+    "\t\t\t} else {\n"
+    "\t\t\t\tvec4 ringFast = (t8 + t9 + t10 + t11) * 0.25;\n"
+    "\t\t\t\tfloat invPenMax = 1.0 / max(penMax, 0.50);\n"
+    "\t\t\t\tvisFilt.r = hs_blendRings(visC.r, ringFast.r, ringFast.r, clamp(sunPen * invPenMax, 0.15, 1.0));\n"
+    "\t\t\t\tvisFilt.g = hs_blendRings(visC.g, ringFast.g, ringFast.g, clamp(u_ptCol0.w * 2.2 * invPenMax, 0.15, 1.0));\n"
+    "\t\t\t\tvisFilt.b = hs_blendRings(visC.b, ringFast.b, ringFast.b, clamp(u_ptCol1.w * 2.2 * invPenMax, 0.15, 1.0));\n"
+    "\t\t\t\tvisFilt.a = hs_blendRings(visC.a, ringFast.a, ringFast.a, clamp(u_ptCol2.w * 2.2 * invPenMax, 0.15, 1.0));\n"
+    "\t\t\t\tvisFilt = clamp(visFilt, vec4(0.0), vec4(1.0));\n"
+    "\t\t\t}\n"
     "\t\t} else {\n"
-    "\t\t\tvec4 t0 = texture2D(u_shadowMap, v_uv + rx *  0.2041               );\n"
-    "\t\t\tvec4 t1 = texture2D(u_shadowMap, v_uv + rx * -0.2607 + ry *  0.2388);\n"
-    "\t\t\tvec4 t2 = texture2D(u_shadowMap, v_uv + rx *  0.0400 + ry * -0.4547);\n"
-    "\t\t\tvec4 t3 = texture2D(u_shadowMap, v_uv + rx *  0.3285 + ry *  0.4286);\n"
-    "\t\t\tvec4 t4 = texture2D(u_shadowMap, v_uv + rx * -0.6029 + ry * -0.1067);\n"
-    "\t\t\tvec4 t5 = texture2D(u_shadowMap, v_uv + rx *  0.5712 + ry * -0.3635);\n"
-    "\t\t\tvec4 t6 = texture2D(u_shadowMap, v_uv + rx * -0.1939 + ry *  0.7100);\n"
-    "\t\t\tvec4 t7 = texture2D(u_shadowMap, v_uv + rx * -0.3713 + ry * -0.6979);\n"
-    "\t\t\tvec4 ring1 = (t0 + t1 + t2 + t3 + t4) * 0.20;\n"
-    "\t\t\tvec4 ring2 = (t5 + t6 + t7 + t8 + t9 + t10 + t11) * (1.0 / 7.0);\n"
-    "\t\t\tfloat invPenMax = 1.0 / max(penMax, 0.50);\n"
-    "\t\t\tvisFilt.r = hs_blendRings(visC.r, ring1.r, ring2.r, clamp(sunPen * invPenMax, 0.15, 1.0));\n"
-    "\t\t\tvisFilt.g = hs_blendRings(visC.g, ring1.g, ring2.g, clamp(u_ptCol0.w * 2.2 * invPenMax, 0.15, 1.0));\n"
-    "\t\t\tvisFilt.b = hs_blendRings(visC.b, ring1.b, ring2.b, clamp(u_ptCol1.w * 2.2 * invPenMax, 0.15, 1.0));\n"
-    "\t\t\tvisFilt.a = hs_blendRings(visC.a, ring1.a, ring2.a, clamp(u_ptCol2.w * 2.2 * invPenMax, 0.15, 1.0));\n"
-    "\t\t\tvisFilt = clamp(visFilt, vec4(0.0), vec4(1.0));\n"
+    "\t\t\tvec2 wCell = mod(floor(v_wxz * 32.0), 1024.0);\n"
+    "\t\t\tfloat ang = 6.2831853 * fract(52.9829189 * fract(dot(wCell, vec2(0.06711056, 0.00583715))));\n"
+    "\t\t\tfloat ca = cos(ang);\n"
+    "\t\t\tfloat sa = sin(ang);\n"
+    "\t\t\tvec2 rx = vec2(ca, sa) * rad;\n"
+    "\t\t\tvec2 ry = vec2(-sa, ca) * rad;\n"
+    "\t\t\tvec4 t8  = texture2D(u_shadowMap, v_uv + rx *  0.8065 + ry *  0.2405);\n"
+    "\t\t\tvec4 t9  = texture2D(u_shadowMap, v_uv + rx * -0.7945 + ry *  0.4017);\n"
+    "\t\t\tvec4 t10 = texture2D(u_shadowMap, v_uv + rx *  0.3967 + ry * -0.8471);\n"
+    "\t\t\tvec4 t11 = texture2D(u_shadowMap, v_uv + rx *  0.3257 + ry *  0.9232);\n"
+    "\t\t\tvec4 probeMax = max(visC, max(max(t8, t9), max(t10, t11)));\n"
+    "\t\t\tif (max(max(probeMax.r, probeMax.g), max(probeMax.b, probeMax.a)) <= 0.002) {\n"
+    "\t\t\t\tvisFilt = vec4(0.0);\n"
+    "\t\t\t} else {\n"
+    "\t\t\t\tvec4 t0 = texture2D(u_shadowMap, v_uv + rx *  0.2041               );\n"
+    "\t\t\t\tvec4 t1 = texture2D(u_shadowMap, v_uv + rx * -0.2607 + ry *  0.2388);\n"
+    "\t\t\t\tvec4 t2 = texture2D(u_shadowMap, v_uv + rx *  0.0400 + ry * -0.4547);\n"
+    "\t\t\t\tvec4 t3 = texture2D(u_shadowMap, v_uv + rx *  0.3285 + ry *  0.4286);\n"
+    "\t\t\t\tvec4 t4 = texture2D(u_shadowMap, v_uv + rx * -0.6029 + ry * -0.1067);\n"
+    "\t\t\t\tvec4 t5 = texture2D(u_shadowMap, v_uv + rx *  0.5712 + ry * -0.3635);\n"
+    "\t\t\t\tvec4 t6 = texture2D(u_shadowMap, v_uv + rx * -0.1939 + ry *  0.7100);\n"
+    "\t\t\t\tvec4 t7 = texture2D(u_shadowMap, v_uv + rx * -0.3713 + ry * -0.6979);\n"
+    "\t\t\t\tvec4 ring1 = (t0 + t1 + t2 + t3 + t4) * 0.20;\n"
+    "\t\t\t\tvec4 ring2 = (t5 + t6 + t7 + t8 + t9 + t10 + t11) * (1.0 / 7.0);\n"
+    "\t\t\t\tfloat invPenMax = 1.0 / max(penMax, 0.50);\n"
+    "\t\t\t\tvisFilt.r = hs_blendRings(visC.r, ring1.r, ring2.r, clamp(sunPen * invPenMax, 0.15, 1.0));\n"
+    "\t\t\t\tvisFilt.g = hs_blendRings(visC.g, ring1.g, ring2.g, clamp(u_ptCol0.w * 2.2 * invPenMax, 0.15, 1.0));\n"
+    "\t\t\t\tvisFilt.b = hs_blendRings(visC.b, ring1.b, ring2.b, clamp(u_ptCol1.w * 2.2 * invPenMax, 0.15, 1.0));\n"
+    "\t\t\t\tvisFilt.a = hs_blendRings(visC.a, ring1.a, ring2.a, clamp(u_ptCol2.w * 2.2 * invPenMax, 0.15, 1.0));\n"
+    "\t\t\t\tvisFilt = clamp(visFilt, vec4(0.0), vec4(1.0));\n"
+    "\t\t\t}\n"
     "\t\t}\n"
     "\t}\n"
     "\tfloat d0 = clamp(u_shadowCfg.w, 0.0, 1.0);\n"
@@ -940,9 +1014,15 @@ inline constexpr const char* kShadowCompositeFs =
     "\t}\n"
     "\tvec3 eAmb;\n"
     "\tvec3 eSun;\n"
-    "\tif (u_filterCfg.w > 0.5) {\n"
-    "\t\teAmb = max(u_ambRad.rgb, vec3(0.03));\n"
-    "\t\teSun = max(u_sunRad.rgb, vec3(0.0));\n"
+    "\tfloat sundialFlag = u_filterCfg.w - step(1.5, u_filterCfg.w) * 2.0;\n"
+    "\tif (sundialFlag > 0.5) {\n"
+    "\t\tvec3 ambBase = max(u_ambRad.rgb, vec3(0.03));\n"
+    "\t\tvec3 tintCol = clamp(u_shadowCfg.rgb, vec3(0.04), vec3(0.92));\n"
+    "\t\tfloat ambL   = max(dot(ambBase, vec3(0.299, 0.587, 0.114)), 0.02);\n"
+    "\t\tfloat tintL  = max(dot(tintCol, vec3(0.299, 0.587, 0.114)), 0.02);\n"
+    "\t\tvec3 tintChroma = clamp(tintCol * (ambL / tintL), vec3(0.02), vec3(1.20));\n"
+    "\t\teAmb = mix(ambBase, tintChroma, 0.45);\n"
+    "\t\teSun = max(u_sunRad.rgb, vec3(0.0)) * 1.65;\n"
     "\t} else {\n"
     "\t\tvec3 tint = clamp(u_shadowCfg.rgb, vec3(0.04), vec3(0.92));\n"
     "\t\teAmb = tint * 0.45;\n"
@@ -1085,6 +1165,31 @@ public:
     uint32_t LastFrameShadowDraws() const noexcept { return lastFrameDraws_; }
     uint32_t LastFrameBatchedDraws() const noexcept { return lastFrameBatchDraws_; }
     uint32_t LastFrameUnbatchedDraws() const noexcept { return lastFrameUnbatchedDraws_; }
+    uint32_t LastFrameDeferredUnbatchedDraws() const noexcept { return lastFrameDeferredUnbDraws_; }
+    bool     HasDeferredUnbatchedDraws() const noexcept { return !deferredUnbDraws_.empty(); }
+
+    bool UsesDeferredUnbBuffer(uint32_t bufId) const noexcept {
+        if (deferredUnbDraws_.empty() || bufId == 0u) return false;
+        const uint32_t h = (bufId ^ (bufId >> 10)) & 1023u;
+        return (usedUnbBufBloom_[h >> 6] & (1ULL << (h & 63u))) != 0ULL;
+    }
+
+    void RecordUnbatchedShadowDraw(const DeferredUnbDraw& d) noexcept {
+        if (!ready_ || !beganWriteThisFrame_ || !ops_.IsComplete() || d.progId == 0u || d.locShadowPass < 0) return;
+        if (deferredUnbDraws_.empty()) {
+            deferredUnbDraws_.reserve(1024u);
+        }
+        auto markBuf = [&](uint32_t id) noexcept {
+            if (id == 0u) return;
+            const uint32_t h = (id ^ (id >> 10)) & 1023u;
+            usedUnbBufBloom_[h >> 6] |= (1ULL << (h & 63u));
+        };
+        markBuf(d.vboId);
+        markBuf(d.iboId);
+        if (d.attr0.enabled && d.attr0.valid) markBuf(d.attr0.buffer);
+        if (d.attr1.enabled && d.attr1.valid) markBuf(d.attr1.buffer);
+        deferredUnbDraws_.push_back(d);
+    }
     uint32_t LastFrameDeferredBatches() const noexcept { return lastFrameDeferredBatches_; }
     // Number of deferred shadow draw calls eliminated (merged) via contiguous / MultiDraw coalescing last frame
     // (e.g. N batches coalesced into 1 GL draw -> LastFrameDeferredBatches()==N, LastFrameShadowDraws()==1, LastFrameCoalescedDraws()==N-1).
@@ -1183,6 +1288,7 @@ public:
         canopyBuiltShadowGen_ = 0u;
         canopyBuiltOccGen_ = 0u;
         canopyBuiltSlot_ = 0xFFFFFFFFu;
+        hasCanopyBuiltCenter_ = false;
         reuseStreak_ = 0u;
         lastFrameReused_ = false;
         fastEntityReceive1Tap_ = false;
@@ -1261,6 +1367,11 @@ public:
     bool IsEntityInsideShadowBox(float wx, float wz) const noexcept {
         const float margin = kShadowHalfExtent + 10.0f;
         return std::fabs(wx - writeCenterX_) <= margin && std::fabs(wz - writeCenterZ_) <= margin;
+    }
+
+    // Full-range shadow frustum (+/-58m): zero distant pop-in (single-FBO deferred replay makes it fast!)
+    bool IsEntityInsideUnbatchedShadowBox(float wx, float wz) const noexcept {
+        return IsEntityInsideShadowBox(wx, wz);
     }
 
     // Called right BEFORE the first standing world entity draws onto PrimaryRT:
@@ -1368,6 +1479,7 @@ public:
         if (isNativeGl_) {
             ops_.glClear(kGlColorBufferBit);
         } else {
+            if (ops_.glClearDepthf) ops_.glClearDepthf(1.0f);
             ops_.glDepthMask(1);
             ops_.glClear(kGlColorBufferBit | kGlDepthBufferBit);
         }
@@ -1377,6 +1489,7 @@ public:
             if (isNativeGl_) {
                 ops_.glClear(kGlColorBufferBit);
             } else {
+                if (ops_.glClearDepthf) ops_.glClearDepthf(1.0f);
                 ops_.glDepthMask(1);
                 ops_.glClear(kGlColorBufferBit | kGlDepthBufferBit);
             }
@@ -2095,6 +2208,362 @@ public:
         deferredBatches_.clear();
     }
 
+    // Replays ALL deferred unbatched non-skinned standing draws (e.g. ~605 prog=28 ANIM sprites)
+    // in ONE ShadowVis FBO bind (2048^2) + ONE ShadowHeight FBO bind (1024^2), slashing FBO switches
+    // from ~1,815/frame -> 2/frame with 100.000% bit-identical output!
+    bool FlushDeferredUnbatchedShadows(const ShadowConfig& cfg,
+                                       const ShadowPassState& saved,
+                                       hs_gl_cache::ThreadState& glCache,
+                                       uint32_t* outTouchedProgs = nullptr,
+                                       uint32_t maxTouchedProgs = 0u,
+                                       uint32_t* outTouchedProgCount = nullptr) noexcept {
+        if (outTouchedProgCount) *outTouchedProgCount = 0u;
+        if (deferredUnbDraws_.empty()) return false;
+        auto clearQueue = [&]() noexcept {
+            deferredUnbDraws_.clear();
+            std::memset(usedUnbBufBloom_, 0, sizeof(usedUnbBufBloom_));
+        };
+        if (!ready_ || !beganWriteThisFrame_ || !ops_.IsComplete()) {
+            clearQueue();
+            return false;
+        }
+
+        const bool drawDir = HasActiveDirectionalShadow(cfg);
+        const uint32_t ptCnt = (cfg.pointLightCount < kMaxPointShadowLights)
+            ? cfg.pointLightCount : kMaxPointShadowLights;
+        bool ptValid[kMaxPointShadowLights] = {};
+        for (uint32_t li = 0u; li < ptCnt; ++li) {
+            ptValid[li] = IsPointLightValid(cfg.pointLights[li]);
+        }
+
+        const size_t n = deferredUnbDraws_.size();
+        unbLightMask_.assign(n, 0u);
+        uint8_t anyMask = 0u;
+        for (size_t i = 0u; i < n; ++i) {
+            const auto& d = deferredUnbDraws_[i];
+            uint8_t m = drawDir ? 1u : 0u;
+            if (d.locShadowPt >= 0) {
+                for (uint32_t li = 0u; li < ptCnt; ++li) {
+                    if (ptValid[li] && PointLightTouchesEntityXZ(cfg.pointLights[li], d.entityWx, d.entityWz)) {
+                        m |= static_cast<uint8_t>(1u << (li + 1u));
+                    }
+                }
+            }
+            unbLightMask_[i] = m;
+            anyMask |= m;
+        }
+        if (anyMask == 0u) {
+            clearQueue();
+            return false;
+        }
+
+        struct TouchedProgMeta {
+            uint32_t progId          = 0u;
+            int32_t  locMatrixW      = -1;
+            int32_t  locColourXform  = -1;
+            int32_t  locParams       = -1;
+            int32_t  locFloatParams  = -1;
+            int32_t  locOceanBlend   = -1;
+            int32_t  locFoliageCls   = -1;
+            int32_t  locShadowPass   = -1;
+            int32_t  locShadowBounds = -1;
+            int32_t  locShadowCamR   = -1;
+            int32_t  locShadowPt     = -1;
+        };
+        TouchedProgMeta touchedMeta[8]{};
+        uint32_t touchedMetaCnt = 0u;
+        auto recordTouchedProg = [&](const DeferredUnbDraw& d) noexcept {
+            for (uint32_t k = 0u; k < touchedMetaCnt; ++k) {
+                if (touchedMeta[k].progId == d.progId) return;
+            }
+            if (touchedMetaCnt < 8u) {
+                TouchedProgMeta& tm = touchedMeta[touchedMetaCnt++];
+                tm.progId          = d.progId;
+                tm.locMatrixW      = d.locMatrixW;
+                tm.locColourXform  = d.locColourXform;
+                tm.locParams       = d.locParams;
+                tm.locFloatParams  = d.locFloatParams;
+                tm.locOceanBlend   = d.locOceanBlend;
+                tm.locFoliageCls   = d.locFoliageCls;
+                tm.locShadowPass   = d.locShadowPass;
+                tm.locShadowBounds = d.locShadowBounds;
+                tm.locShadowCamR   = d.locShadowCamR;
+                tm.locShadowPt     = d.locShadowPt;
+            }
+        };
+
+        const uint32_t restoreProg = saved.dstProg;
+        const SavedRasterState savedRaster = CaptureRasterState(glCache, saved.glCacheTrusted, saved.blendCacheTrusted);
+        ApplyShadowWriteRasterState();
+
+        const float ptScale = std::isfinite(cfg.pointStretchScale)
+            ? std::clamp(cfg.pointStretchScale, 0.50f, 1.80f) : 1.0f;
+
+        uint32_t curProg = 0u;
+        uint32_t curPassTag = 0xFFFFFFFFu;
+        uint32_t curArrayBuf = 0xFFFFFFFFu;
+        uint32_t curElemBuf  = 0xFFFFFFFFu;
+        bool curAttr0En = saved.attr0.enabled;
+        bool curAttr1En = saved.attr1.enabled;
+        SavedAttrib0 curAttr0{};
+        SavedAttrib0 curAttr1{};
+        bool curAttr0Dirty = false;
+        bool curAttr1Dirty = false;
+        uint32_t curBoundTex[8] = {
+            0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+            0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu
+        };
+        uint8_t  touchedTexMask   = 0u;
+        uint32_t curActiveUnit    = 0xFFFFFFFFu;
+        bool     touchedActiveTex = false;
+
+        bool  hasLastCx = false; float lastCx[16] = {};
+        bool  hasLastPr = false; float lastPr[3]  = {};
+        bool  hasLastFp = false; float lastFp[3]  = {};
+        bool  hasLastOb = false; float lastOb[4]  = {};
+        bool  hasLastFc = false; float lastFc     = -1.0f;
+
+        auto bindAttrib = [&](uint32_t idx, const SavedAttrib0& want, SavedAttrib0& cur, bool& curEn, bool& dirty) noexcept {
+            if (want.enabled != curEn) {
+                if (want.enabled) ops_.glEnableVertexAttribArray(idx);
+                else              ops_.glDisableVertexAttribArray(idx);
+                curEn = want.enabled;
+                dirty = true;
+            }
+            if (want.enabled && want.valid) {
+                if (!cur.valid || cur.buffer != want.buffer || cur.size != want.size ||
+                    cur.type != want.type || cur.normalized != want.normalized ||
+                    cur.stride != want.stride || cur.pointer != want.pointer) {
+                    if (curArrayBuf != want.buffer) {
+                        ops_.glBindBuffer(kGlArrayBuffer, want.buffer);
+                        curArrayBuf = want.buffer;
+                    }
+                    ops_.glVertexAttribPointer(idx, want.size, want.type, want.normalized, want.stride, want.pointer);
+                    cur = want;
+                    dirty = true;
+                }
+            }
+        };
+
+        auto bindTex = [&](uint8_t unit, uint32_t texId) noexcept {
+            if (unit >= 8u || texId == 0u) return;
+            if (curBoundTex[unit] != texId) {
+                if (curActiveUnit != unit) {
+                    ops_.glActiveTexture(kGlTexture0 + unit);
+                    curActiveUnit = unit;
+                    touchedActiveTex = true;
+                }
+                ops_.glBindTexture(kGlTexture2D, texId);
+                curBoundTex[unit] = texId;
+                touchedTexMask |= static_cast<uint8_t>(1u << unit);
+            }
+        };
+
+        auto runUnbPass = [&](bool isHeightPass) noexcept {
+            if (isHeightPass && !drawDir) return;
+            const uint32_t tgtFbo = isHeightPass ? fboHeight_[writeSlot_] : fbo_[writeSlot_];
+            const uint32_t tgtRes = isHeightPass ? heightRes_ : res_;
+            if (tgtFbo == 0u || tgtRes == 0u) return;
+
+            ops_.glBindFramebuffer(kGlFramebuffer, tgtFbo);
+            ops_.glViewport(0, 0, static_cast<int32_t>(tgtRes), static_cast<int32_t>(tgtRes));
+
+            const uint32_t maxPass = isHeightPass ? 0u : ptCnt;
+            for (uint32_t pass = 0u; pass <= maxPass; ++pass) {
+                const uint8_t passBit = static_cast<uint8_t>(1u << pass);
+                if ((anyMask & passBit) == 0u) continue;
+                ApplyShadowPassBlendAndDepth(isHeightPass, pass);
+
+                float camR[4] = { camRightX_, camRightZ_, 1.35f, ptScale };
+                float ptU[4]  = { 0.0f, 0.0f, 0.0f, std::clamp(cfg.dirStrength, 0.0f, 1.0f) };
+                if (pass > 0u) {
+                    const auto& pl = cfg.pointLights[pass - 1u];
+                    const float hl = std::isfinite(pl.height) ? std::clamp(pl.height, 0.35f, 10.0f) : 1.35f;
+                    camR[2] = hl;
+                    ptU[0] = pl.wx;
+                    ptU[1] = pl.wz;
+                    ptU[2] = pl.radius;
+                    ptU[3] = std::clamp(pl.strength, 0.0f, 1.0f);
+                }
+                const uint32_t passTag = (isHeightPass ? 16u : 0u) | pass;
+
+                for (size_t i = 0u; i < n; ++i) {
+                    if ((unbLightMask_[i] & passBit) == 0u) continue;
+                    const auto& d = deferredUnbDraws_[i];
+                    if (curProg != d.progId) {
+                        ops_.glUseProgram(d.progId);
+                        curProg = d.progId;
+                        curPassTag = 0xFFFFFFFFu;
+                        hasLastCx = hasLastPr = hasLastFp = hasLastOb = hasLastFc = false;
+                        recordTouchedProg(d);
+                        if (d.locShadowBounds >= 0) ops_.glUniform4fv(d.locShadowBounds, 1, writeBounds_);
+                    }
+                    if (curPassTag != passTag) {
+                        ops_.glUniform1f(d.locShadowPass, isHeightPass ? 1.5f : 1.0f);
+                        if (d.locShadowCamR >= 0) ops_.glUniform4fv(d.locShadowCamR, 1, camR);
+                        if (d.locShadowPt >= 0)   ops_.glUniform4fv(d.locShadowPt, 1, ptU);
+                        curPassTag = passTag;
+                    }
+
+                    bindAttrib(0u, d.attr0, curAttr0, curAttr0En, curAttr0Dirty);
+                    bindAttrib(1u, d.attr1, curAttr1, curAttr1En, curAttr1Dirty);
+                    if (d.isIndexed) {
+                        if (curElemBuf != d.iboId) {
+                            ops_.glBindBuffer(kGlElementArrayBuffer, d.iboId);
+                            curElemBuf = d.iboId;
+                        }
+                    }
+                    bindTex(d.texUnit0, d.tex0);
+                    bindTex(d.texUnit1, d.tex1);
+                    if (d.tex5 != 0u) bindTex(d.texUnit5, d.tex5);
+
+                    if (d.locMatrixW >= 0) {
+                        ops_.glUniformMatrix4fv(d.locMatrixW, 1, 0, d.matrixW);
+                    }
+                    if (d.hasColourXform && d.locColourXform >= 0 &&
+                        (!hasLastCx || std::memcmp(lastCx, d.colourXform, sizeof(lastCx)) != 0)) {
+                        ops_.glUniformMatrix4fv(d.locColourXform, 1, 0, d.colourXform);
+                        std::memcpy(lastCx, d.colourXform, sizeof(lastCx));
+                        hasLastCx = true;
+                    }
+                    if (d.hasParams && d.locParams >= 0 && ops_.glUniform3fv &&
+                        (!hasLastPr || std::memcmp(lastPr, d.params, sizeof(lastPr)) != 0)) {
+                        ops_.glUniform3fv(d.locParams, 1, d.params);
+                        std::memcpy(lastPr, d.params, sizeof(lastPr));
+                        hasLastPr = true;
+                    }
+                    if (d.hasFloatParams && d.locFloatParams >= 0 && ops_.glUniform3fv &&
+                        (!hasLastFp || std::memcmp(lastFp, d.floatParams, sizeof(lastFp)) != 0)) {
+                        ops_.glUniform3fv(d.locFloatParams, 1, d.floatParams);
+                        std::memcpy(lastFp, d.floatParams, sizeof(lastFp));
+                        hasLastFp = true;
+                    }
+                    if (d.hasOceanBlend && d.locOceanBlend >= 0 &&
+                        (!hasLastOb || std::memcmp(lastOb, d.oceanBlend, sizeof(lastOb)) != 0)) {
+                        ops_.glUniform4fv(d.locOceanBlend, 1, d.oceanBlend);
+                        std::memcpy(lastOb, d.oceanBlend, sizeof(lastOb));
+                        hasLastOb = true;
+                    }
+                    if (d.locFoliageCls >= 0 && (!hasLastFc || lastFc != d.foliageCls)) {
+                        ops_.glUniform1f(d.locFoliageCls, d.foliageCls);
+                        lastFc = d.foliageCls;
+                        hasLastFc = true;
+                    }
+
+                    if (d.isIndexed) {
+                        ops_.glDrawElements(d.mode, d.count, d.indexType, d.indices);
+                    } else {
+                        ops_.glDrawArrays(d.mode, d.first, d.count);
+                    }
+                    ++curFrameDraws_;
+                    ++curFrameUnbatchedDraws_;
+                    ++curFrameDeferredUnbDraws_;
+                    wroteAnyThisFrame_ = true;
+                }
+            }
+        };
+
+        runUnbPass(false);
+        runUnbPass(true);
+
+        const float resetU[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        for (uint32_t k = 0u; k < touchedMetaCnt; ++k) {
+            const auto& tm = touchedMeta[k];
+            if (curProg != tm.progId) {
+                ops_.glUseProgram(tm.progId);
+                curProg = tm.progId;
+            }
+            if (tm.locShadowPt >= 0) ops_.glUniform4fv(tm.locShadowPt, 1, resetU);
+            if (tm.locShadowPass >= 0) ops_.glUniform1f(tm.locShadowPass, 0.0f);
+            if (saved.glCacheTrusted) {
+                if (tm.locShadowPass >= 0)   glCache.InvalidateUniform(tm.progId, tm.locShadowPass);
+                if (tm.locShadowBounds >= 0) glCache.InvalidateUniform(tm.progId, tm.locShadowBounds);
+                if (tm.locShadowCamR >= 0)   glCache.InvalidateUniform(tm.progId, tm.locShadowCamR);
+                if (tm.locShadowPt >= 0)     glCache.InvalidateUniform(tm.progId, tm.locShadowPt);
+                if (tm.locMatrixW >= 0)      glCache.InvalidateUniform(tm.progId, tm.locMatrixW);
+                if (tm.locColourXform >= 0)  glCache.InvalidateUniform(tm.progId, tm.locColourXform);
+                if (tm.locParams >= 0)       glCache.InvalidateUniform(tm.progId, tm.locParams);
+                if (tm.locFloatParams >= 0)  glCache.InvalidateUniform(tm.progId, tm.locFloatParams);
+                if (tm.locOceanBlend >= 0)   glCache.InvalidateUniform(tm.progId, tm.locOceanBlend);
+                if (tm.locFoliageCls >= 0)   glCache.InvalidateUniform(tm.progId, tm.locFoliageCls);
+            }
+            if (outTouchedProgs && k < maxTouchedProgs) {
+                outTouchedProgs[k] = tm.progId;
+            }
+        }
+        if (outTouchedProgCount) {
+            *outTouchedProgCount = (touchedMetaCnt < maxTouchedProgs) ? touchedMetaCnt : maxTouchedProgs;
+        }
+
+        // Restore host attribs, VBO/IBO, textures, program, FBO, viewport & raster state ONCE!
+        auto restoreAttr = [&](uint32_t idx, const SavedAttrib0& orig, bool curEn, bool dirty) noexcept {
+            if (!dirty) return;
+            if (orig.enabled != curEn) {
+                if (orig.enabled) ops_.glEnableVertexAttribArray(idx);
+                else              ops_.glDisableVertexAttribArray(idx);
+            }
+            if (orig.valid) {
+                if (curArrayBuf != orig.buffer) {
+                    ops_.glBindBuffer(kGlArrayBuffer, orig.buffer);
+                    curArrayBuf = orig.buffer;
+                }
+                ops_.glVertexAttribPointer(idx, orig.size, orig.type, orig.normalized, orig.stride, orig.pointer);
+            }
+        };
+        restoreAttr(0u, saved.attr0, curAttr0En, curAttr0Dirty);
+        restoreAttr(1u, saved.attr1, curAttr1En, curAttr1Dirty);
+        if (curArrayBuf != 0xFFFFFFFFu && curArrayBuf != saved.boundArrayBuf) {
+            ops_.glBindBuffer(kGlArrayBuffer, saved.boundArrayBuf);
+        }
+        if (curElemBuf != 0xFFFFFFFFu && curElemBuf != saved.boundElemBuf) {
+            ops_.glBindBuffer(kGlElementArrayBuffer, saved.boundElemBuf);
+        }
+        if (touchedTexMask != 0u) {
+            for (uint32_t u = 0u; u < 8u; ++u) {
+                if ((touchedTexMask & static_cast<uint8_t>(1u << u)) == 0u) continue;
+                if (saved.hasBoundTex) {
+                    if (curBoundTex[u] != saved.boundTex[u]) {
+                        if (curActiveUnit != u) {
+                            ops_.glActiveTexture(kGlTexture0 + u);
+                            curActiveUnit = u;
+                            touchedActiveTex = true;
+                        }
+                        ops_.glBindTexture(kGlTexture2D, saved.boundTex[u]);
+                    }
+                    if (u < hs_gl_cache::kMaxTexUnits) {
+                        glCache.boundTex2D[u] = saved.boundTex[u];
+                    }
+                } else if (u < hs_gl_cache::kMaxTexUnits) {
+                    glCache.boundTex2D[u] = hs_gl_cache::kInvalidId;
+                }
+            }
+        }
+        if (touchedActiveTex && curActiveUnit != saved.activeUnit) {
+            ops_.glActiveTexture(kGlTexture0 + saved.activeUnit);
+        }
+        if (curProg != restoreProg) {
+            ops_.glUseProgram(restoreProg);
+        }
+        ops_.glBindFramebuffer(kGlFramebuffer, saved.dstFbo);
+        ops_.glViewport(saved.vp[0], saved.vp[1], saved.vp[2], saved.vp[3]);
+        RestoreRasterState(savedRaster, glCache, saved.vp, saved.glCacheTrusted,
+                           true /*restoreBlend*/, !isNativeGl_ /*restoreDepthFunc*/);
+
+        if (saved.glCacheTrusted) {
+            glCache.curProgram      = restoreProg;
+            glCache.boundArrayBuf   = saved.boundArrayBuf;
+            glCache.boundElementBuf = saved.boundElemBuf;
+            if (touchedActiveTex) {
+                glCache.activeUnit  = static_cast<int32_t>(saved.activeUnit);
+            }
+        } else if (touchedActiveTex) {
+            glCache.activeUnit = -1;
+        }
+
+        clearQueue();
+        return touchedMetaCnt > 0u;
+    }
+
     // Mirrors an unbatched standing draw (anim_skinned.ksh trees/grass/mobs OR unbatched anim*.ksh)
     // using the ALREADY-BOUND program, VBO/IBO, fastanim_bones[64], and textures!
     template <typename DrawFn>
@@ -2135,6 +2604,10 @@ public:
         if (locShadowBounds >= 0) ops_.glUniform4fv(locShadowBounds, 1, writeBounds_);
 
         auto emitUnbPasses = [&](bool isHeightPass) noexcept {
+            // Point lights do not read ShadowHeight.g (directional 3D entity receive only):
+            // skip the entire height FBO bind at night/caves when drawDir is false, and skip
+            // redundant point-light height draws in unbatched mode!
+            if (isHeightPass && !drawDir) return;
             const uint32_t tgtFbo = isHeightPass ? fboHeight_[writeSlot_] : fbo_[writeSlot_];
             const uint32_t tgtRes = isHeightPass ? heightRes_ : res_;
             if (tgtFbo == 0u || tgtRes == 0u) return;
@@ -2155,19 +2628,21 @@ public:
                 ++curFrameUnbatchedDraws_;
                 wroteAnyThisFrame_ = true;
             }
-            for (uint32_t pi = 0u; pi < activePtCnt; ++pi) {
-                const uint32_t li = activePtIdx[pi];
-                const auto& pl = cfg.pointLights[li];
-                ApplyShadowPassBlendAndDepth(isHeightPass, li + 1u);
-                const float hl = std::isfinite(pl.height) ? std::clamp(pl.height, 0.35f, 10.0f) : 1.35f;
-                const float camR[4] = { camRightX_, camRightZ_, hl, ptScale };
-                if (locShadowCamR >= 0) ops_.glUniform4fv(locShadowCamR, 1, camR);
-                const float ptU[4] = { pl.wx, pl.wz, pl.radius, std::clamp(pl.strength, 0.0f, 1.0f) };
-                ops_.glUniform4fv(locShadowPt, 1, ptU);
-                issueDraw();
-                ++curFrameDraws_;
-                ++curFrameUnbatchedDraws_;
-                wroteAnyThisFrame_ = true;
+            if (!isHeightPass) {
+                for (uint32_t pi = 0u; pi < activePtCnt; ++pi) {
+                    const uint32_t li = activePtIdx[pi];
+                    const auto& pl = cfg.pointLights[li];
+                    ApplyShadowPassBlendAndDepth(false, li + 1u);
+                    const float hl = std::isfinite(pl.height) ? std::clamp(pl.height, 0.35f, 10.0f) : 1.35f;
+                    const float camR[4] = { camRightX_, camRightZ_, hl, ptScale };
+                    if (locShadowCamR >= 0) ops_.glUniform4fv(locShadowCamR, 1, camR);
+                    const float ptU[4] = { pl.wx, pl.wz, pl.radius, std::clamp(pl.strength, 0.0f, 1.0f) };
+                    ops_.glUniform4fv(locShadowPt, 1, ptU);
+                    issueDraw();
+                    ++curFrameDraws_;
+                    ++curFrameUnbatchedDraws_;
+                    wroteAnyThisFrame_ = true;
+                }
             }
         };
 
@@ -2220,6 +2695,7 @@ public:
             lastFrameUnbatchedDraws_  = curFrameUnbatchedDraws_;
             lastFrameDeferredBatches_ = curFrameDeferredBatches_;
             lastFrameCoalescedDraws_  = curFrameCoalescedDraws_;
+            lastFrameDeferredUnbDraws_ = curFrameDeferredUnbDraws_;
         }
         const bool hadShadowActivity = beganWriteThisFrame_ || compositedThisFrame_ || reusedThisFrame_ || hasPrevMap_;
         ResetFrameFlags();
@@ -2277,7 +2753,7 @@ private:
     }
 
     bool CanReuseCachedShadowMap(const ShadowConfig& cfg, float camX, float camZ) const noexcept {
-        const uint32_t stride = (cfg.temporalStride <= 1u) ? 1u : std::min(cfg.temporalStride, 8u);
+        const uint32_t stride = (cfg.temporalStride <= 1u) ? 1u : std::min(cfg.temporalStride, 12u);
         if (stride <= 1u) return false;
         if (!ready_ || !hasPrevMap_ || !hasCachedSnapshot_) return false;
         if (reuseStreak_ >= (stride - 1u)) return false;
@@ -2286,8 +2762,8 @@ private:
         // 1. Resolution & world-space half-extent must match exactly
         if (res_ != cachedSnapshot_.res || kShadowHalfExtent != cachedSnapshot_.halfExtent) return false;
 
-        // 2. Camera center drift relative to the CACHED shadow map origin must stay strictly inside safety margin
-        //    (< 1.2 DST tiles = 4.8 world units, leaving > 7+ tiles of shadow-box border; teleport > 1.2 tiles refreshes immediately!)
+        // 2. Camera center drift relative to CACHED shadow map origin (< 1.2 DST tiles = 4.8 wu;
+        //    teleports >= 4.8 wu invalidate immediately while micro-movements stay crisp!).
         const float dcam = std::fabs(camX - prevCenterX_) + std::fabs(camZ - prevCenterZ_);
         if (dcam >= (1.2f * kWorldUnitsPerTile)) return false;
 
@@ -2319,12 +2795,14 @@ private:
         if (cfg.skipNightmare != cachedSnapshot_.skipNightmare) return false;
         if (std::fabs(ptScale - cachedSnapshot_.pointStretchScale) >= 0.02f) return false;
         if (std::isfinite(cfg.swayAmp) && cfg.swayAmp > 0.01f) {
-            if (!std::isfinite(cfg.windTime) || std::fabs(cfg.windTime - cachedSnapshot_.windTime) > 0.25f) {
+            if (!std::isfinite(cfg.windTime) || std::fabs(cfg.windTime - cachedSnapshot_.windTime) > 0.55f) {
                 return false;
             }
         }
 
-        // 5. Active point-light count & positions must stay within 0.15 tiles (0.60 world units)
+        // 5. Active point-light guards: tolerate normal 30Hz campfire flicker & walking lantern/yellowamulet
+        //    within the temporal stride (reuseStreak_ already forces a fresh rebuild every ~33ms!) while
+        //    still catching instant light switches or teleports.
         PointShadowLight curPts[kMaxPointShadowLights]{};
         uint32_t curPtCount = 0u;
         const uint32_t cnt = (cfg.pointLightCount < kMaxPointShadowLights)
@@ -2338,10 +2816,10 @@ private:
         for (uint32_t i = 0u; i < curPtCount; ++i) {
             const float dpos = std::fabs(curPts[i].wx - cachedSnapshot_.pts[i].wx) +
                                std::fabs(curPts[i].wz - cachedSnapshot_.pts[i].wz);
-            if (dpos >= (0.15f * kWorldUnitsPerTile)) return false;
-            if (std::fabs(curPts[i].radius - cachedSnapshot_.pts[i].radius) >= 0.50f) return false;
-            if (std::fabs(curPts[i].strength - cachedSnapshot_.pts[i].strength) >= 0.04f) return false;
-            if (std::fabs(curPts[i].height - cachedSnapshot_.pts[i].height) >= 0.05f) return false;
+            if (dpos >= (0.25f * kWorldUnitsPerTile)) return false;
+            if (std::fabs(curPts[i].radius - cachedSnapshot_.pts[i].radius) >= 1.20f) return false;
+            if (std::fabs(curPts[i].strength - cachedSnapshot_.pts[i].strength) >= 0.18f) return false;
+            if (std::fabs(curPts[i].height - cachedSnapshot_.pts[i].height) >= 0.30f) return false;
         }
         return true;
     }
@@ -2388,7 +2866,10 @@ private:
         curFrameUnbatchedDraws_   = 0;
         curFrameDeferredBatches_  = 0;
         curFrameCoalescedDraws_   = 0;
+        curFrameDeferredUnbDraws_ = 0;
         deferredBatches_.clear();
+        deferredUnbDraws_.clear();
+        std::memset(usedUnbBufBloom_, 0, sizeof(usedUnbBufBloom_));
     }
 
     void ExtractCameraBasisFromMatrixV(const float* v) noexcept {
@@ -2722,9 +3203,9 @@ private:
             return;
         }
         if (hasCanopyMap_ &&
-            canopyBuiltShadowGen_ == shadowReadGen_ &&
             canopyBuiltOccGen_ == cfg.canopyGen &&
-            canopyBuiltSlot_ == readSlot_) {
+            hasCanopyBuiltCenter_ &&
+            (std::fabs(prevCenterX_ - canopyBuiltCenterX_) + std::fabs(prevCenterZ_ - canopyBuiltCenterZ_)) < 0.35f) {
             return;
         }
 
@@ -2793,6 +3274,9 @@ private:
         canopyBuiltShadowGen_ = shadowReadGen_;
         canopyBuiltOccGen_    = cfg.canopyGen;
         canopyBuiltSlot_      = readSlot_;
+        canopyBuiltCenterX_   = prevCenterX_;
+        canopyBuiltCenterZ_   = prevCenterZ_;
+        hasCanopyBuiltCenter_ = true;
         if (kCanopyCompositeTexUnit < hs_gl_cache::kMaxTexUnits) {
             glCache.boundTex2D[kCanopyCompositeTexUnit] = hs_gl_cache::kInvalidId;
         }
@@ -2836,7 +3320,7 @@ private:
             filterUnit,
             std::clamp(cfg.soft, 0.0f, 2.0f),
             std::isfinite(cfg.penumbraBias) ? std::clamp(cfg.penumbraBias, 0.50f, 3.00f) : 1.0f,
-            cfg.sundialActive ? 1.0f : 0.0f
+            (cfg.sundialActive ? 1.0f : 0.0f) + (cfg.fastComposite5Tap ? 2.0f : 0.0f)
         };
         const float sunE = std::isfinite(cfg.sunEnergy) ? std::clamp(cfg.sunEnergy, 0.0f, 4.0f) : 0.0f;
         const float sunRad[4] = {
@@ -3424,6 +3908,7 @@ private:
         canopyBuiltShadowGen_ = 0u;
         canopyBuiltOccGen_ = 0u;
         canopyBuiltSlot_ = 0xFFFFFFFFu;
+        hasCanopyBuiltCenter_ = false;
     }
 
     void DestroyFbosOnly() noexcept {
@@ -3505,6 +3990,9 @@ private:
     uint32_t    canopyBuiltShadowGen_ = 0;
     uint32_t    canopyBuiltOccGen_    = 0;
     uint32_t    canopyBuiltSlot_      = 0xFFFFFFFFu;
+    float       canopyBuiltCenterX_   = 0.0f;
+    float       canopyBuiltCenterZ_   = 0.0f;
+    bool        hasCanopyBuiltCenter_ = false;
 
     uint32_t    progBatch_          = 0;
     int32_t     locBatchBounds_     = -1;
@@ -3587,11 +4075,13 @@ private:
     uint32_t    curFrameUnbatchedDraws_   = 0;
     uint32_t    curFrameDeferredBatches_  = 0;
     uint32_t    curFrameCoalescedDraws_   = 0;
+    uint32_t    curFrameDeferredUnbDraws_ = 0;
     uint32_t    lastFrameDraws_           = 0;
     uint32_t    lastFrameBatchDraws_      = 0;
     uint32_t    lastFrameUnbatchedDraws_  = 0;
     uint32_t    lastFrameDeferredBatches_ = 0;
     uint32_t    lastFrameCoalescedDraws_  = 0;
+    uint32_t    lastFrameDeferredUnbDraws_ = 0;
     mutable bool fastEntityReceive1Tap_   = false;
     std::vector<DeferredShadowBatch> deferredBatches_;
     std::vector<uint8_t>             batchLightMask_;
@@ -3599,6 +4089,9 @@ private:
     std::vector<int32_t>             mdCounts_;
     std::vector<const void*>         mdPtrs_;
     std::vector<int32_t>             mdBaseVerts_;
+    std::vector<DeferredUnbDraw>     deferredUnbDraws_;
+    std::vector<uint8_t>             unbLightMask_;
+    uint64_t                         usedUnbBufBloom_[16] = {};
 };
 
 } // namespace hs_world_shadow

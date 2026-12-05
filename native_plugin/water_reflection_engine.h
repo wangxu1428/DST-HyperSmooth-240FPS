@@ -36,8 +36,8 @@
 namespace hs_water_refl {
 
 inline constexpr uint32_t kReflTexUnit    = 12u;   // Unused by ocean_combined/ground (0..3) & Shadow (14..15)
-inline constexpr uint32_t kReflRes        = 1024u; // M3: 1024x1024 RGBA8 + DEPTH16 premultiplied (~12 MB ping-pong)
-inline constexpr float    kReflHalfExtent = 40.0f; // M3: +/-40m (80x80 world units -> 2.4x higher texel density!)
+inline constexpr uint32_t kReflRes        = 1024u; // Full-res 1024x1024 RGBA8+DEPTH16 planar water reflections (single-FBO deferred replay!)
+inline constexpr float    kReflHalfExtent = 40.0f; // +/-40m (80x80 world units)
 
 struct WaterReflConfig {
     float strength      = 0.0f; // [0.0, 1.2], 0.0 in Preset 0 Vanilla Pure
@@ -51,6 +51,10 @@ struct WaterReflConfig {
     float luaCamZ       = 0.0f;
     float luaCamRightX  = 0.707f;
     float luaCamRightZ  = -0.707f;
+    uint32_t temporalStride     = 1u;     // Temporal reuse cadence (1=every frame, 3=batched, 6..12=unbatched)
+    bool  skipCapture           = false;  // Skip unbatched recapture when GPU budget exceeded
+    bool  deferIfShadowWrote    = false;  // Stagger off shadow rebuild frames so Shadow + Refl never collide!
+    bool  shadowWroteThisFrame  = false;  // True when WorldShadowEngine began an active write pass this frame
 
     bool IsOceanEnabled() const noexcept {
         return std::isfinite(strength) && strength > 0.001f;
@@ -294,6 +298,7 @@ public:
     bool SawOceanThisFrame() const noexcept { return sawOceanThisFrame_; }
     bool SawGroundThisFrame() const noexcept { return sawGroundThisFrame_; }
     bool BeganWriteThisFrame() const noexcept { return beganWriteThisFrame_; }
+    bool ReusedPrevThisFrame() const noexcept { return reusedPrevThisFrame_; }
     bool HasPrevMap() const noexcept { return ready_ && hasPrevMap_; }
     uint32_t LastFrameReflDraws() const noexcept { return lastFrameDraws_; }
     uint32_t ReadTextureId() const noexcept { return (ready_ && hasPrevMap_) ? tex_[readSlot_] : 0u; }
@@ -318,10 +323,25 @@ public:
                curFbo == worldFbo_ && worldVp_[2] > 0 && worldVp_[3] > 0;
     }
 
+    bool CanReuseCachedReflMap(const WaterReflConfig& cfg) const noexcept {
+        if (!ready_ || !hasPrevMap_) return false;
+        const uint32_t stride = (cfg.temporalStride <= 1u) ? 1u : std::min(cfg.temporalStride, 16u);
+        const bool staggerDefer = cfg.deferIfShadowWrote && cfg.shadowWroteThisFrame;
+        if (!cfg.skipCapture && !staggerDefer && stride <= 1u) return false;
+        if (!cfg.skipCapture && !staggerDefer && reuseStreak_ >= (stride - 1u)) return false;
+        const float cx = hasCamCenter_ ? camCenterX_ : (cfg.hasLuaCam ? cfg.luaCamX : 0.0f);
+        const float cz = hasCamCenter_ ? camCenterZ_ : (cfg.hasLuaCam ? cfg.luaCamZ : 0.0f);
+        if (!std::isfinite(cx) || !std::isfinite(cz)) return false;
+        // 1.0 DST tile = 4.0 wu normal (1.5 tiles when staggering off shadow frame) -> crisp coastal tracking
+        const float maxDrift = (cfg.skipCapture || staggerDefer) ? (1.5f * 4.0f) : (1.0f * 4.0f);
+        const float dcam = std::fabs(cx - prevCenterX_) + std::fabs(cz - prevCenterZ_);
+        return dcam < maxDrift;
+    }
+
     bool NeedsBeginWrite(uint32_t curFbo, const WaterReflConfig& cfg) const noexcept {
         if (failed_ || !ShouldCaptureThisFrame(cfg)) return false;
         if (!IsInsideWorldPass(curFbo)) return false;
-        return !beganWriteThisFrame_;
+        return !beganWriteThisFrame_ && !reusedPrevThisFrame_ && !skippedCaptureThisFrame_;
     }
 
     void OnGroundDraw(uint32_t curFbo, const int32_t vp[4]) noexcept {
@@ -383,7 +403,33 @@ public:
 
     bool IsEntityInsideReflBox(float wx, float wz) const noexcept {
         const float margin = kReflHalfExtent + 8.0f;
-        return std::fabs(wx - writeCenterX_) <= margin && std::fabs(wz - writeCenterZ_) <= margin;
+        return std::fabs(wx - writeCenterX_) <= margin &&
+               std::fabs(wz - writeCenterZ_) <= margin;
+    }
+
+    bool HasDeferredUnbatchedDraws() const noexcept { return !deferredUnbDraws_.empty(); }
+
+    bool UsesDeferredUnbBuffer(uint32_t bufId) const noexcept {
+        if (deferredUnbDraws_.empty() || bufId == 0u) return false;
+        const uint32_t h = (bufId ^ (bufId >> 10)) & 1023u;
+        return (usedUnbBufBloom_[h >> 6] & (1ULL << (h & 63u))) != 0ULL;
+    }
+
+    void RecordUnbatchedReflDraw(const hs_world_shadow::DeferredUnbDraw& d) noexcept {
+        if (!ready_ || !beganWriteThisFrame_ || !ops_.IsComplete() || d.progId == 0u || d.locShadowPass < 0) return;
+        if (deferredUnbDraws_.empty()) {
+            deferredUnbDraws_.reserve(512u);
+        }
+        auto markBuf = [&](uint32_t id) noexcept {
+            if (id == 0u) return;
+            const uint32_t h = (id ^ (id >> 10)) & 1023u;
+            usedUnbBufBloom_[h >> 6] |= (1ULL << (h & 63u));
+        };
+        markBuf(d.vboId);
+        markBuf(d.iboId);
+        if (d.attr0.enabled && d.attr0.valid) markBuf(d.attr0.buffer);
+        if (d.attr1.enabled && d.attr1.valid) markBuf(d.attr1.buffer);
+        deferredUnbDraws_.push_back(d);
     }
 
     void ResetContext(bool hasAliveCtx) noexcept {
@@ -399,6 +445,7 @@ public:
         ready_ = false;
         failed_ = false;
         hasPrevMap_ = false;
+        reuseStreak_ = 0u;
         ResetFrameFlags();
     }
 
@@ -452,7 +499,16 @@ public:
                                      const hs_world_shadow::ShadowPassState& saved,
                                      hs_gl_cache::ThreadState& glCache) noexcept {
         if (beganWriteThisFrame_) return ready_;
+        if (reusedPrevThisFrame_ || skippedCaptureThisFrame_) return false;
         if (!ShouldCaptureThisFrame(cfg) || !ops_.IsComplete() || !IsInsideWorldPass(saved.dstFbo)) {
+            return false;
+        }
+        if (CanReuseCachedReflMap(cfg)) {
+            reusedPrevThisFrame_ = true;
+            return false;
+        }
+        if (cfg.skipCapture) {
+            skippedCaptureThisFrame_ = true;
             return false;
         }
         if (!EnsureResources(saved, glCache)) {
@@ -622,6 +678,289 @@ public:
         RestoreRasterState(savedRaster, glCache, saved.vp, saved.glCacheTrusted);
     }
 
+    // Replays ALL deferred unbatched standing draws into the 1024x1024 reflection FBO in ONE FBO bind!
+    bool FlushDeferredUnbatchedRefl(const WaterReflConfig& cfg,
+                                    const hs_world_shadow::ShadowPassState& saved,
+                                    hs_gl_cache::ThreadState& glCache,
+                                    uint32_t* outTouchedProgs = nullptr,
+                                    uint32_t maxTouchedProgs = 0u,
+                                    uint32_t* outTouchedProgCount = nullptr) noexcept {
+        if (outTouchedProgCount) *outTouchedProgCount = 0u;
+        if (deferredUnbDraws_.empty()) return false;
+        auto clearQueue = [&]() noexcept {
+            deferredUnbDraws_.clear();
+            std::memset(usedUnbBufBloom_, 0, sizeof(usedUnbBufBloom_));
+        };
+        if (!ready_ || !beganWriteThisFrame_ || !ops_.IsComplete() || !ShouldCaptureThisFrame(cfg)) {
+            clearQueue();
+            return false;
+        }
+
+        struct TouchedProgMeta {
+            uint32_t progId          = 0u;
+            int32_t  locMatrixW      = -1;
+            int32_t  locColourXform  = -1;
+            int32_t  locParams       = -1;
+            int32_t  locFloatParams  = -1;
+            int32_t  locOceanBlend   = -1;
+            int32_t  locFoliageCls   = -1;
+            int32_t  locShadowPass   = -1;
+            int32_t  locShadowBounds = -1;
+            int32_t  locShadowCamR   = -1;
+            int32_t  locShadowPt     = -1;
+        };
+        TouchedProgMeta touchedMeta[8]{};
+        uint32_t touchedMetaCnt = 0u;
+        auto recordTouchedProg = [&](const hs_world_shadow::DeferredUnbDraw& d) noexcept {
+            for (uint32_t k = 0u; k < touchedMetaCnt; ++k) {
+                if (touchedMeta[k].progId == d.progId) return;
+            }
+            if (touchedMetaCnt < 8u) {
+                TouchedProgMeta& tm = touchedMeta[touchedMetaCnt++];
+                tm.progId          = d.progId;
+                tm.locMatrixW      = d.locMatrixW;
+                tm.locColourXform  = d.locColourXform;
+                tm.locParams       = d.locParams;
+                tm.locFloatParams  = d.locFloatParams;
+                tm.locOceanBlend   = d.locOceanBlend;
+                tm.locFoliageCls   = d.locFoliageCls;
+                tm.locShadowPass   = d.locShadowPass;
+                tm.locShadowBounds = d.locShadowBounds;
+                tm.locShadowCamR   = d.locShadowCamR;
+                tm.locShadowPt     = d.locShadowPt;
+            }
+        };
+
+        const uint32_t restoreProg = saved.dstProg;
+        const SavedRasterState savedRaster = CaptureRasterState(glCache, saved.glCacheTrusted);
+
+        ops_.glBindFramebuffer(hs_world_shadow::kGlFramebuffer, fbo_[writeSlot_]);
+        ops_.glViewport(0, 0, static_cast<int32_t>(kReflRes), static_cast<int32_t>(kReflRes));
+        ApplyReflWriteRasterState();
+
+        const float eyeU[4]  = { effEyeX_, effEyeY_, effEyeZ_, 0.0f };
+        const float backU[4] = { effBackX_, effBackY_, effBackZ_, 0.0f };
+
+        uint32_t curProg = 0u;
+        uint32_t curArrayBuf = 0xFFFFFFFFu;
+        uint32_t curElemBuf  = 0xFFFFFFFFu;
+        bool curAttr0En = saved.attr0.enabled;
+        bool curAttr1En = saved.attr1.enabled;
+        hs_world_shadow::SavedAttrib0 curAttr0{};
+        hs_world_shadow::SavedAttrib0 curAttr1{};
+        bool curAttr0Dirty = false;
+        bool curAttr1Dirty = false;
+        uint32_t curBoundTex[8] = {
+            0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+            0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu
+        };
+        uint8_t  touchedTexMask   = 0u;
+        uint32_t curActiveUnit    = 0xFFFFFFFFu;
+        bool     touchedActiveTex = false;
+
+        bool  hasLastCx = false; float lastCx[16] = {};
+        bool  hasLastPr = false; float lastPr[3]  = {};
+        bool  hasLastFp = false; float lastFp[3]  = {};
+        bool  hasLastOb = false; float lastOb[4]  = {};
+        bool  hasLastFc = false; float lastFc     = -1.0f;
+
+        auto bindAttrib = [&](uint32_t idx, const hs_world_shadow::SavedAttrib0& want,
+                              hs_world_shadow::SavedAttrib0& cur, bool& curEn, bool& dirty) noexcept {
+            if (want.enabled != curEn) {
+                if (want.enabled) ops_.glEnableVertexAttribArray(idx);
+                else              ops_.glDisableVertexAttribArray(idx);
+                curEn = want.enabled;
+                dirty = true;
+            }
+            if (want.enabled && want.valid) {
+                if (!cur.valid || cur.buffer != want.buffer || cur.size != want.size ||
+                    cur.type != want.type || cur.normalized != want.normalized ||
+                    cur.stride != want.stride || cur.pointer != want.pointer) {
+                    if (curArrayBuf != want.buffer) {
+                        ops_.glBindBuffer(hs_world_shadow::kGlArrayBuffer, want.buffer);
+                        curArrayBuf = want.buffer;
+                    }
+                    ops_.glVertexAttribPointer(idx, want.size, want.type, want.normalized, want.stride, want.pointer);
+                    cur = want;
+                    dirty = true;
+                }
+            }
+        };
+
+        auto bindTex = [&](uint8_t unit, uint32_t texId) noexcept {
+            if (unit >= 8u || texId == 0u) return;
+            if (curBoundTex[unit] != texId) {
+                if (curActiveUnit != unit) {
+                    ops_.glActiveTexture(hs_world_shadow::kGlTexture0 + unit);
+                    curActiveUnit = unit;
+                    touchedActiveTex = true;
+                }
+                ops_.glBindTexture(hs_world_shadow::kGlTexture2D, texId);
+                curBoundTex[unit] = texId;
+                touchedTexMask |= static_cast<uint8_t>(1u << unit);
+            }
+        };
+
+        for (const auto& d : deferredUnbDraws_) {
+            if (curProg != d.progId) {
+                ops_.glUseProgram(d.progId);
+                curProg = d.progId;
+                hasLastCx = hasLastPr = hasLastFp = hasLastOb = hasLastFc = false;
+                recordTouchedProg(d);
+                ops_.glUniform1f(d.locShadowPass, 2.0f);
+                if (d.locShadowBounds >= 0) ops_.glUniform4fv(d.locShadowBounds, 1, writeBounds_);
+                if (d.locShadowCamR >= 0)   ops_.glUniform4fv(d.locShadowCamR, 1, eyeU);
+                if (d.locShadowPt >= 0)     ops_.glUniform4fv(d.locShadowPt, 1, backU);
+            }
+
+            bindAttrib(0u, d.attr0, curAttr0, curAttr0En, curAttr0Dirty);
+            bindAttrib(1u, d.attr1, curAttr1, curAttr1En, curAttr1Dirty);
+            if (d.isIndexed) {
+                if (curElemBuf != d.iboId) {
+                    ops_.glBindBuffer(hs_world_shadow::kGlElementArrayBuffer, d.iboId);
+                    curElemBuf = d.iboId;
+                }
+            }
+            bindTex(d.texUnit0, d.tex0);
+            bindTex(d.texUnit1, d.tex1);
+            if (d.tex5 != 0u) bindTex(d.texUnit5, d.tex5);
+
+            if (d.locMatrixW >= 0) {
+                ops_.glUniformMatrix4fv(d.locMatrixW, 1, 0, d.matrixW);
+            }
+            if (d.hasColourXform && d.locColourXform >= 0 &&
+                (!hasLastCx || std::memcmp(lastCx, d.colourXform, sizeof(lastCx)) != 0)) {
+                ops_.glUniformMatrix4fv(d.locColourXform, 1, 0, d.colourXform);
+                std::memcpy(lastCx, d.colourXform, sizeof(lastCx));
+                hasLastCx = true;
+            }
+            if (d.hasParams && d.locParams >= 0 && ops_.glUniform3fv &&
+                (!hasLastPr || std::memcmp(lastPr, d.params, sizeof(lastPr)) != 0)) {
+                ops_.glUniform3fv(d.locParams, 1, d.params);
+                std::memcpy(lastPr, d.params, sizeof(lastPr));
+                hasLastPr = true;
+            }
+            if (d.hasFloatParams && d.locFloatParams >= 0 && ops_.glUniform3fv &&
+                (!hasLastFp || std::memcmp(lastFp, d.floatParams, sizeof(lastFp)) != 0)) {
+                ops_.glUniform3fv(d.locFloatParams, 1, d.floatParams);
+                std::memcpy(lastFp, d.floatParams, sizeof(lastFp));
+                hasLastFp = true;
+            }
+            if (d.hasOceanBlend && d.locOceanBlend >= 0 &&
+                (!hasLastOb || std::memcmp(lastOb, d.oceanBlend, sizeof(lastOb)) != 0)) {
+                ops_.glUniform4fv(d.locOceanBlend, 1, d.oceanBlend);
+                std::memcpy(lastOb, d.oceanBlend, sizeof(lastOb));
+                hasLastOb = true;
+            }
+            if (d.locFoliageCls >= 0 && (!hasLastFc || lastFc != d.foliageCls)) {
+                ops_.glUniform1f(d.locFoliageCls, d.foliageCls);
+                lastFc = d.foliageCls;
+                hasLastFc = true;
+            }
+
+            if (d.isIndexed) {
+                ops_.glDrawElements(d.mode, d.count, d.indexType, d.indices);
+            } else {
+                ops_.glDrawArrays(d.mode, d.first, d.count);
+            }
+            ++curFrameDraws_;
+            wroteAnyThisFrame_ = true;
+        }
+
+        for (uint32_t k = 0u; k < touchedMetaCnt; ++k) {
+            const auto& tm = touchedMeta[k];
+            if (curProg != tm.progId) {
+                ops_.glUseProgram(tm.progId);
+                curProg = tm.progId;
+            }
+            if (tm.locShadowPass >= 0) ops_.glUniform1f(tm.locShadowPass, 0.0f);
+            if (saved.glCacheTrusted) {
+                if (tm.locShadowPass >= 0)   glCache.InvalidateUniform(tm.progId, tm.locShadowPass);
+                if (tm.locShadowBounds >= 0) glCache.InvalidateUniform(tm.progId, tm.locShadowBounds);
+                if (tm.locShadowCamR >= 0)   glCache.InvalidateUniform(tm.progId, tm.locShadowCamR);
+                if (tm.locShadowPt >= 0)     glCache.InvalidateUniform(tm.progId, tm.locShadowPt);
+                if (tm.locMatrixW >= 0)      glCache.InvalidateUniform(tm.progId, tm.locMatrixW);
+                if (tm.locColourXform >= 0)  glCache.InvalidateUniform(tm.progId, tm.locColourXform);
+                if (tm.locParams >= 0)       glCache.InvalidateUniform(tm.progId, tm.locParams);
+                if (tm.locFloatParams >= 0)  glCache.InvalidateUniform(tm.progId, tm.locFloatParams);
+                if (tm.locOceanBlend >= 0)   glCache.InvalidateUniform(tm.progId, tm.locOceanBlend);
+                if (tm.locFoliageCls >= 0)   glCache.InvalidateUniform(tm.progId, tm.locFoliageCls);
+            }
+            if (outTouchedProgs && k < maxTouchedProgs) {
+                outTouchedProgs[k] = tm.progId;
+            }
+        }
+        if (outTouchedProgCount) {
+            *outTouchedProgCount = (touchedMetaCnt < maxTouchedProgs) ? touchedMetaCnt : maxTouchedProgs;
+        }
+
+        auto restoreAttr = [&](uint32_t idx, const hs_world_shadow::SavedAttrib0& orig, bool curEn, bool dirty) noexcept {
+            if (!dirty) return;
+            if (orig.enabled != curEn) {
+                if (orig.enabled) ops_.glEnableVertexAttribArray(idx);
+                else              ops_.glDisableVertexAttribArray(idx);
+            }
+            if (orig.valid) {
+                if (curArrayBuf != orig.buffer) {
+                    ops_.glBindBuffer(hs_world_shadow::kGlArrayBuffer, orig.buffer);
+                    curArrayBuf = orig.buffer;
+                }
+                ops_.glVertexAttribPointer(idx, orig.size, orig.type, orig.normalized, orig.stride, orig.pointer);
+            }
+        };
+        restoreAttr(0u, saved.attr0, curAttr0En, curAttr0Dirty);
+        restoreAttr(1u, saved.attr1, curAttr1En, curAttr1Dirty);
+        if (curArrayBuf != 0xFFFFFFFFu && curArrayBuf != saved.boundArrayBuf) {
+            ops_.glBindBuffer(hs_world_shadow::kGlArrayBuffer, saved.boundArrayBuf);
+        }
+        if (curElemBuf != 0xFFFFFFFFu && curElemBuf != saved.boundElemBuf) {
+            ops_.glBindBuffer(hs_world_shadow::kGlElementArrayBuffer, saved.boundElemBuf);
+        }
+        if (touchedTexMask != 0u) {
+            for (uint32_t u = 0u; u < 8u; ++u) {
+                if ((touchedTexMask & static_cast<uint8_t>(1u << u)) == 0u) continue;
+                if (saved.hasBoundTex) {
+                    if (curBoundTex[u] != saved.boundTex[u]) {
+                        if (curActiveUnit != u) {
+                            ops_.glActiveTexture(hs_world_shadow::kGlTexture0 + u);
+                            curActiveUnit = u;
+                            touchedActiveTex = true;
+                        }
+                        ops_.glBindTexture(hs_world_shadow::kGlTexture2D, saved.boundTex[u]);
+                    }
+                    if (u < hs_gl_cache::kMaxTexUnits) {
+                        glCache.boundTex2D[u] = saved.boundTex[u];
+                    }
+                } else if (u < hs_gl_cache::kMaxTexUnits) {
+                    glCache.boundTex2D[u] = hs_gl_cache::kInvalidId;
+                }
+            }
+        }
+        if (touchedActiveTex && curActiveUnit != saved.activeUnit) {
+            ops_.glActiveTexture(hs_world_shadow::kGlTexture0 + saved.activeUnit);
+        }
+        if (curProg != restoreProg) {
+            ops_.glUseProgram(restoreProg);
+        }
+        ops_.glBindFramebuffer(hs_world_shadow::kGlFramebuffer, saved.dstFbo);
+        ops_.glViewport(saved.vp[0], saved.vp[1], saved.vp[2], saved.vp[3]);
+        RestoreRasterState(savedRaster, glCache, saved.vp, saved.glCacheTrusted);
+
+        if (saved.glCacheTrusted) {
+            glCache.curProgram      = restoreProg;
+            glCache.boundArrayBuf   = saved.boundArrayBuf;
+            glCache.boundElementBuf = saved.boundElemBuf;
+            if (touchedActiveTex) {
+                glCache.activeUnit  = static_cast<int32_t>(saved.activeUnit);
+            }
+        } else if (touchedActiveTex) {
+            glCache.activeUnit = -1;
+        }
+
+        clearQueue();
+        return touchedMetaCnt > 0u;
+    }
+
     void OnEndFrame() noexcept {
         if (wroteAnyThisFrame_) {
             readSlot_    = writeSlot_;
@@ -629,9 +968,13 @@ public:
             prevCenterX_ = writeCenterX_;
             prevCenterZ_ = writeCenterZ_;
             hasPrevMap_  = true;
+            reuseStreak_ = 0u;
+        } else if (reusedPrevThisFrame_) {
+            ++reuseStreak_;
         } else {
             // Clear stale coastal map immediately when moving inland / caves / turning OFF!
-            hasPrevMap_ = false;
+            hasPrevMap_  = false;
+            reuseStreak_ = 0u;
         }
         lastFrameDraws_ = curFrameDraws_;
         ResetFrameFlags();
@@ -642,11 +985,15 @@ private:
         sawOceanThisFrame_        = false;
         sawGroundThisFrame_       = false;
         beganWriteThisFrame_      = false;
+        reusedPrevThisFrame_      = false;
+        skippedCaptureThisFrame_  = false;
         wroteAnyThisFrame_        = false;
         batchUniUploadedFrame_    = false;
         batchGpuUniUploadedFrame_ = false;
         boundForOceanThisFrame_ = false;
         curFrameDraws_          = 0u;
+        deferredUnbDraws_.clear();
+        std::memset(usedUnbBufBloom_, 0, sizeof(usedUnbBufBloom_));
     }
 
     void ResolveEffectiveCamera(const WaterReflConfig& cfg) noexcept {
@@ -1120,12 +1467,17 @@ private:
     bool     sawOceanThisFrame_      = false;
     bool     sawGroundThisFrame_     = false;
     bool     beganWriteThisFrame_    = false;
+    bool     reusedPrevThisFrame_    = false;
+    bool     skippedCaptureThisFrame_ = false;
     bool     wroteAnyThisFrame_      = false;
     bool     batchUniUploadedFrame_    = false;
     bool     batchGpuUniUploadedFrame_ = false;
     bool     boundForOceanThisFrame_ = false;
+    uint32_t reuseStreak_            = 0u;
     uint32_t curFrameDraws_          = 0u;
     uint32_t lastFrameDraws_         = 0u;
+    std::vector<hs_world_shadow::DeferredUnbDraw> deferredUnbDraws_;
+    uint64_t                                      usedUnbBufBloom_[16] = {};
 };
 
 } // namespace hs_water_refl

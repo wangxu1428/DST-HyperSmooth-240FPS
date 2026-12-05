@@ -733,6 +733,20 @@ AddSimPostInit(function()
             cam:Update(1/240) -- Frame 1: evaluates native smoother (need_reset=false -> sx = rx - 0.10)
             assert(native_cam_calls >= 2, "FollowCamera must invoke native HyperSmooth_SmoothCameraTarget even with locomotor ~= nil!")
             assert(math.abs(cam.targetpos.x - 12.10) < 1e-4, "Native FollowCamera lockstep failed with locomotor ~= nil, got " .. tostring(cam.targetpos.x))
+            -- Real DST camera target is TheFocalPoint (child entity whose entity:GetParent() == ThePlayer)
+            local focal_calls_before = native_cam_calls
+            local mock_focal = {
+                Transform = { GetWorldPosition = function() return raw_px, 0.0, 0.0 end },
+                entity = { GetParent = function() return mock_player end },
+                components = {},
+            }
+            fakeG.TheFocalPoint = mock_focal
+            cam.target = mock_focal
+            cam:Update(1/240)
+            assert(native_cam_calls > focal_calls_before, "FollowCamera must invoke HyperSmooth_SmoothCameraTarget when target == TheFocalPoint!")
+            assert(math.abs(cam.targetpos.x - 12.10) < 1e-4, "TheFocalPoint native lockstep failed, got " .. tostring(cam.targetpos.x))
+            fakeG.TheFocalPoint = nil
+            cam.target = mock_player
             fakeG.HyperSmooth_SmoothCameraTarget = nil
             mock_player.components.locomotor = nil
         end

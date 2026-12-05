@@ -342,7 +342,7 @@ inline constexpr const char* kL1ExtractFs =
     "uniform vec4 u_texel;\n" // (invSrcW, invSrcH, threshold, warmBoost)
     "varying vec2 v_uv;\n"
     "vec3 ExtractSample(vec2 uv, out float wOut) {\n"
-    "\tvec3 s = max(texture2D(u_src, uv).rgb, vec3(0.0));\n"
+    "\tvec3 s = clamp(texture2D(u_src, uv).rgb, vec3(0.0), vec3(1.0));\n"
     "\tvec3 lin = s * s;\n"
     "\tfloat y = dot(lin, vec3(0.2126, 0.7152, 0.0722));\n"
     "\tfloat mx = max(lin.r, max(lin.g, lin.b));\n"

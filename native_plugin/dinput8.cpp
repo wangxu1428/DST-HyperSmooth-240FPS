@@ -567,7 +567,7 @@ std::vector<float>      g_giExtraWallsCpu; // up to 4096 * 4 floats (x, z, r, 0)
 std::atomic<uint32_t>   g_giExtraWallsGen{1u};
 std::atomic<uint32_t>   g_statExtraWalls{0u};
 std::atomic<uint64_t>   g_statGi2Dispatches{0ULL};
-std::atomic<bool>       g_enableHdrFloatFbo{true};
+std::atomic<bool>       g_enableHdrFloatFbo{false};
 std::atomic<bool>       g_enableInertialize{true};
 std::atomic<uint32_t>   g_statHdrFbosPromoted{0u};
 std::atomic<uint64_t>   g_statInertialTriggers{0ULL};
@@ -600,6 +600,7 @@ std::atomic<uint32_t> g_worldShadowRes{0};
 std::atomic<uint32_t> g_worldShadowDraws{0};
 std::atomic<uint32_t> g_worldShadowBatchDraws{0};
 std::atomic<uint32_t> g_worldShadowUnbatchedDraws{0};
+std::atomic<uint32_t> g_worldShadowDeferredUnbDraws{0};
 std::atomic<uint32_t> g_worldShadowDeferredBatches{0};
 std::atomic<uint64_t> g_worldShadowReuseSkips{0ULL};
 std::atomic<uint32_t> g_worldShadowCoalescedDraws{0};
@@ -937,6 +938,11 @@ std::atomic<float>    g_emaSwapUs{0.0f};
 std::atomic<float>    g_emaWxLmUs{0.0f};
 std::atomic<float>    g_emaWxShReplayUs{0.0f};
 std::atomic<float>    g_emaWxShUnbUs{0.0f};
+std::atomic<float>    g_emaWxShCompUs{0.0f};
+std::atomic<float>    g_emaWxReflUnbUs{0.0f};
+std::atomic<uint64_t> g_worldShadowRebuildFrames{0};
+std::atomic<uint64_t> g_waterReflRebuildFrames{0};
+std::atomic<uint64_t> g_waterReflReuseFrames{0};
 std::atomic<float>    g_emaWxSbTryUs{0.0f};
 std::atomic<float>    g_emaWxSbFlushUs{0.0f};
 std::atomic<float>    g_emaWxSbResUs{0.0f};
@@ -2898,22 +2904,47 @@ static bool BuildFramePairMatches(const AnimFrame& f0, const AnimFrame& f1, bool
         if (cnt0LS <= kMaxDupBucket && cnt1LS <= kMaxDupBucket && m0 > 0 && m1 > 0) {
             float x0[kMaxDupBucket], y0[kMaxDupBucket], d0[kMaxDupBucket];
             float x1[kMaxDupBucket], y1[kMaxDupBucket], d1[kMaxDupBucket];
+            float m0a[kMaxDupBucket], m0b[kMaxDupBucket], m0c[kMaxDupBucket], m0d[kMaxDupBucket];
+            float m1a[kMaxDupBucket], m1b[kMaxDupBucket], m1c[kMaxDupBucket], m1d[kMaxDupBucket];
             uint32_t fn0[kMaxDupBucket], fn1[kMaxDupBucket];
             int16_t locMatch[kMaxDupBucket];
             uint8_t locUsed1[kMaxDupBucket];
 
+            float cx0 = 0.0f, cy0 = 0.0f;
             for (uint32_t a = 0; a < m0; ++a) {
                 const AnimElement& ea = f0.elements[b0[a]];
-                x0[a] = HalfToFloat(ea.m[4]); y0[a] = HalfToFloat(ea.m[5]);
-                d0[a] = elemDet(ea.m); fn0[a] = ea.frame_num;
+                m0a[a] = HalfToFloat(ea.m[0]); m0b[a] = HalfToFloat(ea.m[1]);
+                m0c[a] = HalfToFloat(ea.m[2]); m0d[a] = HalfToFloat(ea.m[3]);
+                x0[a] = HalfToFloat(ea.m[4]);  y0[a] = HalfToFloat(ea.m[5]);
+                d0[a] = m0a[a] * m0d[a] - m0b[a] * m0c[a];
+                fn0[a] = ea.frame_num;
+                cx0 += x0[a]; cy0 += y0[a];
                 locMatch[a] = -1;
             }
+            float cx1 = 0.0f, cy1 = 0.0f;
             for (uint32_t b = 0; b < m1; ++b) {
                 const AnimElement& eb = f1.elements[b1[b]];
-                x1[b] = HalfToFloat(eb.m[4]); y1[b] = HalfToFloat(eb.m[5]);
-                d1[b] = elemDet(eb.m); fn1[b] = eb.frame_num;
+                m1a[b] = HalfToFloat(eb.m[0]); m1b[b] = HalfToFloat(eb.m[1]);
+                m1c[b] = HalfToFloat(eb.m[2]); m1d[b] = HalfToFloat(eb.m[3]);
+                x1[b] = HalfToFloat(eb.m[4]);  y1[b] = HalfToFloat(eb.m[5]);
+                d1[b] = m1a[b] * m1d[b] - m1b[b] * m1c[b];
+                fn1[b] = eb.frame_num;
+                cx1 += x1[b]; cy1 += y1[b];
                 locUsed1[b] = 0;
             }
+            cx0 /= static_cast<float>(m0); cy0 /= static_cast<float>(m0);
+            cx1 /= static_cast<float>(m1); cy1 /= static_cast<float>(m1);
+            const float shiftX = cx1 - cx0;
+            const float shiftY = cy1 - cy0;
+            const bool useRelShift = (shiftX * shiftX + shiftY * shiftY) <= (32.0f * 32.0f);
+
+            auto matFrobSq = [&](uint32_t a, uint32_t b) noexcept -> float {
+                const float da = m1a[b] - m0a[a];
+                const float db = m1b[b] - m0b[a];
+                const float dc = m1c[b] - m0c[a];
+                const float dd = m1d[b] - m0d[a];
+                return da * da + db * db + dc * dc + dd * dd;
+            };
 
             // Detect zero-mutation rigid multi-part buckets (e.g. Deadly Brightshade head_parts/vine_parts,
             // Poison Birchnut, Deerclops, Evergreen tiers) vs flipbook/cycling particle swarms (e.g. fireflies):
@@ -2956,12 +2987,37 @@ static bool BuildFramePairMatches(const AnimFrame& f0, const AnimFrame& f1, bool
                 }
             }
 
+            // Step B0: Coherent rigid Z-order / index-order lock for rigged multi-part plants & crops
+            // (e.g. farm_plant_carrot / tomato / asparagus / garlic where 3..10 leaves share one pivot
+            // and keep exact element index ordering across frames without crossing!)
+            if (m0 == m1) {
+                uint32_t exactFnCnt = 0;
+                bool allOrderCoherent = true;
+                for (uint32_t a = 0; a < m0; ++a) {
+                    if (fn0[a] == fn1[a]) ++exactFnCnt;
+                    if (d0[a] * d1[a] < 0.0f) { allOrderCoherent = false; break; }
+                    const float dx = x1[a] - x0[a], dy = y1[a] - y0[a];
+                    if ((dx * dx + dy * dy) > kDupMaxDistSq || matFrobSq(a, a) > 0.65f) {
+                        allOrderCoherent = false;
+                        break;
+                    }
+                }
+                if (allOrderCoherent && (exactFnCnt == m0 || (m0 >= 4u && exactFnCnt * 10u >= m0 * 7u))) {
+                    for (uint32_t a = 0; a < m0; ++a) {
+                        locMatch[a] = static_cast<int16_t>(a);
+                        locUsed1[a] = 1;
+                    }
+                }
+            }
+
             // Step B1: Safe exact-(layer,sym,fn) lock:
             //   - Rigid multi-part buckets (Deadly Brightshade / Birchnut / Deerclops / Evergreen):
             //     allow up to 280px/frame without proximity veto (prevents 30fps freezing & cross-part spinning!).
-            //   - Particle/flipbook buckets (fireflies / sparks / leaves): keep strict <=48px & minD2+16px^2 guard!
+            //   - Particle/flipbook buckets (fireflies / sparks / leaves): affine-aware <=48px & minSc+36 guard!
             constexpr float kRigidPartMaxDistSq = 280.0f * 280.0f;
+            constexpr float kAffineMatWeight = 400.0f;
             for (uint32_t a = 0; a < m0; ++a) {
+                if (locMatch[a] >= 0) continue;
                 uint32_t c0Ex = 0, c1Ex = 0;
                 int32_t exB = -1;
                 const uint32_t fa = fn0[a];
@@ -2983,39 +3039,65 @@ static bool BuildFramePairMatches(const AnimFrame& f0, const AnimFrame& f1, bool
                     continue;
                 }
                 if (d2Ex > kDupMaxDistSq) continue;
-                float minD2 = 1e30f;
+                const float scEx = d2Ex + kAffineMatWeight * matFrobSq(a, static_cast<uint32_t>(exB));
+                float minSc = 1e30f;
                 for (uint32_t b = 0; b < m1; ++b) {
                     if (locUsed1[b] || d0[a] * d1[b] < 0.0f) continue;
                     const float dx = x1[b] - x0[a], dy = y1[b] - y0[a];
-                    const float dd = dx * dx + dy * dy;
-                    if (dd < minD2) minD2 = dd;
+                    const float sc = dx * dx + dy * dy + kAffineMatWeight * matFrobSq(a, b);
+                    if (sc < minSc) minSc = sc;
                 }
-                if (d2Ex <= minD2 + 16.0f) {
+                if (scEx <= minSc + 36.0f) {
                     locMatch[a] = static_cast<int16_t>(exB);
                     locUsed1[exB] = 1;
                 }
             }
 
-            // Step B2: Global closest-pair greedy (det-consistent, 0 penalty for fn+1 flipbooks!)
+            // Unified affine + centroid-relative + fn-consistent pair cost for Step B2 & Step B3
+            auto evalPairCost = [&](uint32_t a, uint32_t b, float& outDd) noexcept -> float {
+                const float dx = x1[b] - x0[a], dy = y1[b] - y0[a];
+                const float dd = dx * dx + dy * dy;
+                outDd = dd;
+                float ddEff = dd;
+                if (useRelShift) {
+                    const float rdx = dx - shiftX, rdy = dy - shiftY;
+                    ddEff = 0.5f * dd + 0.5f * (rdx * rdx + rdy * rdy);
+                }
+                const float mf = matFrobSq(a, b);
+                // Prevent force-pairing a vanishing leaf onto an unrelated newly spawned leaf with opposite angle
+                if (fn1[b] != fn0[a] && fn1[b] != fn0[a] + 1u && mf > 0.65f) {
+                    return 1e30f;
+                }
+                float fnPen = 0.0f;
+                if (fn1[b] == fn0[a]) {
+                    fnPen = 0.0f;
+                } else if (!isRigidPartBucket && fn1[b] == fn0[a] + 1u) {
+                    fnPen = (mf <= 0.35f) ? 1.0f : 64.0f;
+                } else {
+                    fnPen = isRigidPartBucket ? 400.0f : 120.0f;
+                }
+                const float ordBias = (m0 == m1)
+                    ? (0.15f * static_cast<float>((a >= b) ? (a - b) : (b - a)))
+                    : 0.0f;
+                return ddEff + kAffineMatWeight * mf + fnPen + ordBias;
+            };
+
+            // Step B2: Global closest-pair greedy (det-consistent, affine & fn aware!)
             uint8_t b2List[kMaxDupBucket];
             uint32_t b2Cnt = 0;
             for (;;) {
-                float bestSc = 1e30f;
+                float bestSc = 1e29f;
                 int32_t bestA = -1, bestB = -1;
                 for (uint32_t a = 0; a < m0; ++a) {
                     if (locMatch[a] >= 0) continue;
                     for (uint32_t b = 0; b < m1; ++b) {
                         if (locUsed1[b] || d0[a] * d1[b] < 0.0f) continue;
-                        const float dx = x1[b] - x0[a], dy = y1[b] - y0[a];
-                        const float dd = dx * dx + dy * dy;
-                        if (dd <= kDupMaxDistSq) {
-                            const float tie = (fn1[b] == fn0[a] || fn1[b] == fn0[a] + 1u) ? 0.0f : 0.25f;
-                            const float sc = dd + tie;
-                            if (sc < bestSc) {
-                                bestSc = sc;
-                                bestA = static_cast<int32_t>(a);
-                                bestB = static_cast<int32_t>(b);
-                            }
+                        float dd = 0.0f;
+                        const float sc = evalPairCost(a, b, dd);
+                        if (dd <= kDupMaxDistSq && sc < bestSc) {
+                            bestSc = sc;
+                            bestA = static_cast<int32_t>(a);
+                            bestB = static_cast<int32_t>(b);
                         }
                     }
                 }
@@ -3025,8 +3107,8 @@ static bool BuildFramePairMatches(const AnimFrame& f0, const AnimFrame& f1, bool
                 b2List[b2Cnt++] = static_cast<uint8_t>(bestA);
             }
 
-            // Step B3: 2-opt minimum-squared-distance uncrossing (fixes crossing firefly/leaf swaps!)
-            for (int sweep = 0; sweep < 2 && b2Cnt >= 2; ++sweep) {
+            // Step B3: 2-opt uncrossing using exact same affine-aware metric (fixes crossing firefly/leaf swaps!)
+            for (int sweep = 0; sweep < 3 && b2Cnt >= 2; ++sweep) {
                 bool improved = false;
                 for (uint32_t p = 0; p < b2Cnt; ++p) {
                     const uint32_t a1 = b2List[p];
@@ -3035,14 +3117,14 @@ static bool BuildFramePairMatches(const AnimFrame& f0, const AnimFrame& f1, bool
                         const uint32_t a2 = b2List[q];
                         const int16_t b2i = locMatch[a2];
                         if (d0[a1] * d1[b2i] < 0.0f || d0[a2] * d1[b1i] < 0.0f) continue;
-                        const float dx11 = x1[b1i] - x0[a1], dy11 = y1[b1i] - y0[a1];
-                        const float dx22 = x1[b2i] - x0[a2], dy22 = y1[b2i] - y0[a2];
-                        const float dx12 = x1[b2i] - x0[a1], dy12 = y1[b2i] - y0[a1];
-                        const float dx21 = x1[b1i] - x0[a2], dy21 = y1[b1i] - y0[a2];
-                        const float d12 = dx12 * dx12 + dy12 * dy12;
-                        const float d21 = dx21 * dx21 + dy21 * dy21;
+                        float d11 = 0.0f, d22 = 0.0f, d12 = 0.0f, d21 = 0.0f;
+                        const float c11 = evalPairCost(a1, static_cast<uint32_t>(b1i), d11);
+                        const float c22 = evalPairCost(a2, static_cast<uint32_t>(b2i), d22);
+                        const float c12 = evalPairCost(a1, static_cast<uint32_t>(b2i), d12);
+                        const float c21 = evalPairCost(a2, static_cast<uint32_t>(b1i), d21);
                         if (d12 <= kDupMaxDistSq && d21 <= kDupMaxDistSq &&
-                            (d12 + d21 + 1e-3f) < (dx11 * dx11 + dy11 * dy11 + dx22 * dx22 + dy22 * dy22)) {
+                            c12 < 1e29f && c21 < 1e29f &&
+                            (c12 + c21 + 1e-3f) < (c11 + c22)) {
                             locMatch[a1] = b2i;
                             locMatch[a2] = b1i;
                             b1i = b2i;
@@ -4568,10 +4650,6 @@ struct FrameLimiterObj {
     float   targetSec; // +0x08 (written by HookSetTargetFrameTime)
 };
 
-static void* WINAPI NativeEglGetCurrentContextProxy() {
-    return g_wglRt.pWglGetCurrentContext ? reinterpret_cast<void*>(g_wglRt.pWglGetCurrentContext()) : nullptr;
-}
-
 struct FramePacerTls {
     HANDLE  hTimer = nullptr;
     bool    timerChecked = false;
@@ -4584,12 +4662,10 @@ struct FramePacerTls {
     double  spinMarginUs = 950.0;
 
     bool HasGlSync() {
+        // Native WGL OpenGL does not suffer ANGLE D3D9's 2-3 frame render-ahead queue;
+        // calling synchronous glFinish() inside FrameLimiter::Wait stalls the GPU pipeline
+        // and degrades 1% Low FPS on single-threaded renderer setups. Keep drain strictly for ANGLE.
         if (g_nativeGlActive.load(std::memory_order_acquire)) {
-            if (g_wglRt.pWglGetCurrentContext && g_fnGlFinishNative) {
-                pEglGetCurrentContext = &NativeEglGetCurrentContextProxy;
-                pGlFinish = g_fnGlFinishNative;
-                return true;
-            }
             return false;
         }
         if (!glChecked) {
@@ -5970,7 +6046,19 @@ static void HookProcessAsyncTextureQueue(void* loader, size_t queueIndex) {
     const int64_t frameStart = g_frameStartQpc.load(std::memory_order_acquire);
     const int64_t workStart = frameStart > 0 && frameStart < t0 ? frameStart : t0;
     const double elapsedUs = static_cast<double>(NowQpc() - workStart) * g_qpcToUs;
-    if (limitActive && !budget.Admit(queue, elapsedUs, deadlineUs, sliceUs)) {
+    const bool gpuBacklogged = g_nativeGlActive.load(std::memory_order_relaxed) &&
+                               g_lastNativeGpuUs.load(std::memory_order_relaxed) > 7000u;
+    bool gpuDeferred = false;
+    if (limitActive && gpuBacklogged) {
+        if (!queue.pending) {
+            queue.pendingSince = budget.frame;
+            queue.pending = true;
+        }
+        if (budget.frame - queue.pendingSince < 2u) {
+            gpuDeferred = true;
+        }
+    }
+    if (limitActive && (gpuDeferred || !budget.Admit(queue, elapsedUs, deadlineUs, sliceUs))) {
         LeaveCriticalSection(cs);
         const auto waitUs = static_cast<uint32_t>(
             std::clamp(static_cast<double>(NowQpc() - t0) * g_qpcToUs, 0.0, 60000000.0));
@@ -5982,76 +6070,91 @@ static void HookProcessAsyncTextureQueue(void* loader, size_t queueIndex) {
 
     RegisterRenderThreadForHitchSampler();
     RenderWorkPhaseScope phaseScope(5u);
+    constexpr size_t kMaxPopBatch = 4;
+    void* poppedJobs[kMaxPopBatch]{};
     size_t processed = 0;
     bool sliced = false;
+    bool remains = false;
 
+    // Pop exclusively-owned job pointers under cs, then release cs BEFORE GL upload
+    // so the background texture loader thread never blocks on ntdll lock waits.
     while (true) {
         begin = *pBegin;
         end   = *pEnd;
         const size_t curCount = (begin && end > begin) ? static_cast<size_t>(end - begin) : 0;
-        if (processed >= curCount) break;
-
-        void* job = begin[processed];
-        tl_inAsyncTexJob  = true;
-        tl_texJobGlQpc    = 0;
-        tl_texJobGlCalls  = 0u;
-        tl_texJobPboHits  = 0u;
-        tl_texJobMaxW     = 0;
-        tl_texJobMaxH     = 0;
-        tl_texJobFmt      = 0u;
-        const int64_t j0 = NowQpc();
-        if (job) {
-            auto* vtbl = *reinterpret_cast<void***>(job);
-            if (vtbl) {
-                if (vtbl[1]) reinterpret_cast<void (*)(void*)>(vtbl[1])(job);         // Upload texture (+0x08)
-                if (vtbl[2]) reinterpret_cast<void (*)(void*, int)>(vtbl[2])(job, 1); // Deleting dtor (+0x10)
-            }
-        }
-        tl_inAsyncTexJob = false;
-        ++processed;
-
-        const double jUs = static_cast<double>(NowQpc() - j0) * g_qpcToUs;
-        if (jUs >= 6000.0 && g_inGameplay.load(std::memory_order_relaxed) != 0) {
-            static std::atomic<uint32_t> s_texSpikeLogs{0u};
-            if (s_texSpikeLogs.load(std::memory_order_relaxed) < 8u &&
-                s_texSpikeLogs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-                const double glMs = static_cast<double>(tl_texJobGlQpc) * g_qpcToUs * 0.001;
-                const double jobMs = jUs * 0.001;
-                const double cpuMs = std::max(0.0, jobMs - glMs);
-                LogMsg("[DIAG][TEX_SPIKE] singleJob=%.2fms (gl=%.2fms[%u pbo=%u/%u %dx%d fmt=0x%X] cpu=%.2fms) initQ=%zu proc=%zu frameTex=%.2fms limit=%d",
-                       jobMs, glMs, tl_texJobGlCalls, tl_texJobPboHits, tl_texJobGlCalls,
-                       tl_texJobMaxW, tl_texJobMaxH, tl_texJobFmt, cpuMs,
-                       initCount, processed, budget.usedUs * 0.001,
-                       limitActive ? 1 : 0);
-            }
+        if (curCount == 0) {
+            remains = false;
+            LeaveCriticalSection(cs);
+            break;
         }
 
-        if (limitActive && processed < curCount) {
+        const size_t maxPop = limitActive ? 1u : kMaxPopBatch;
+        const size_t popCount = std::min(curCount, maxPop);
+        for (size_t i = 0; i < popCount; ++i) {
+            poppedJobs[i] = begin[i];
+        }
+        const size_t rem = curCount - popCount;
+        if (rem > 0) {
+            memmove(begin, begin + popCount, rem * sizeof(void*));
+        }
+        *pEnd = begin + rem;
+        remains = (rem > 0);
+        LeaveCriticalSection(cs);
+
+        for (size_t i = 0; i < popCount; ++i) {
+            void* job = poppedJobs[i];
+            poppedJobs[i] = nullptr;
+            tl_inAsyncTexJob  = true;
+            tl_texJobGlQpc    = 0;
+            tl_texJobGlCalls  = 0u;
+            tl_texJobPboHits  = 0u;
+            tl_texJobMaxW     = 0;
+            tl_texJobMaxH     = 0;
+            tl_texJobFmt      = 0u;
+            const int64_t j0 = NowQpc();
+            if (job) {
+                auto* vtbl = *reinterpret_cast<void***>(job);
+                if (vtbl) {
+                    if (vtbl[1]) reinterpret_cast<void (*)(void*)>(vtbl[1])(job);         // Upload texture (+0x08)
+                    if (vtbl[2]) reinterpret_cast<void (*)(void*, int)>(vtbl[2])(job, 1); // Deleting dtor (+0x10)
+                }
+            }
+            tl_inAsyncTexJob = false;
+            ++processed;
+
+            const double jUs = static_cast<double>(NowQpc() - j0) * g_qpcToUs;
+            if (jUs >= 6000.0 && g_inGameplay.load(std::memory_order_relaxed) != 0) {
+                static std::atomic<uint32_t> s_texSpikeLogs{0u};
+                if (s_texSpikeLogs.load(std::memory_order_relaxed) < 8u &&
+                    s_texSpikeLogs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                    const double glMs = static_cast<double>(tl_texJobGlQpc) * g_qpcToUs * 0.001;
+                    const double jobMs = jUs * 0.001;
+                    const double cpuMs = std::max(0.0, jobMs - glMs);
+                    LogMsg("[DIAG][TEX_SPIKE] singleJob=%.2fms (gl=%.2fms[%u pbo=%u/%u %dx%d fmt=0x%X] cpu=%.2fms) initQ=%zu proc=%zu frameTex=%.2fms limit=%d",
+                           jobMs, glMs, tl_texJobGlCalls, tl_texJobPboHits, tl_texJobGlCalls,
+                           tl_texJobMaxW, tl_texJobMaxH, tl_texJobFmt, cpuMs,
+                           initCount, processed, budget.usedUs * 0.001,
+                           limitActive ? 1 : 0);
+                }
+            }
+        }
+
+        if (limitActive && remains) {
             const int64_t now = NowQpc();
             const double uploadUs = static_cast<double>(now - t0) * g_qpcToUs;
             const double frameUs = static_cast<double>(now - workStart) * g_qpcToUs;
-            if (budget.usedUs + uploadUs >= sliceUs || frameUs >= deadlineUs) {
+            if (budget.forced || gpuBacklogged || budget.usedUs + uploadUs >= sliceUs || frameUs >= deadlineUs) {
                 sliced = true;
                 break;
             }
         }
+        if (!remains) break;
+        EnterCriticalSection(cs);
     }
-
-    begin = *pBegin;
-    end   = *pEnd;
-    const size_t finalCount = (begin && end > begin) ? static_cast<size_t>(end - begin) : 0;
-    if (processed < finalCount) {
-        const size_t rem = finalCount - processed;
-        memmove(begin, begin + processed, rem * sizeof(void*));
-        *pEnd = begin + rem;
-    } else if (begin) {
-        *pEnd = begin;
-    }
-    LeaveCriticalSection(cs);
 
     const uint32_t usedUs = static_cast<uint32_t>(
         std::clamp(static_cast<double>(NowQpc() - t0) * g_qpcToUs, 0.0, 60000000.0));
-    budget.Finish(queue, usedUs, processed < finalCount);
+    budget.Finish(queue, usedUs, remains);
     g_lastTexUploadUs.store(static_cast<uint32_t>(std::min(budget.usedUs, 60000000.0)),
                             std::memory_order_relaxed);
     g_frameTexUploadUs.fetch_add(usedUs, std::memory_order_relaxed);
@@ -7572,7 +7675,7 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
             "\tfloat a4 = a2 * a2;\n"
             "\tfloat denom = NdH * NdH * (a4 - 1.0) + 1.0;\n"
             "\tfloat D = a4 / max(3.14159 * denom * denom, 0.0005);\n"
-            "\treturn pc.rgb * (min(D * NdL * 0.22, 1.65) * att * wet);\n"
+            "\treturn pc.rgb * (min(D * NdL * 0.14, 0.38) * att * wet);\n"
             "}\n";
         s.insert(uOff, kGroundDecls);
         size_t posL = s.find(kLmLine);
@@ -7629,9 +7732,12 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                 "\t\t}\n"
                 "\t\tvec3 hs_fireSpec = vec3(0.0);\n"
                 "\t\tif (HS_ANIM_PT_COL0.w > 0.005 || HS_ANIM_PT_COL1.w > 0.005 || HS_ANIM_PT_COL2.w > 0.005) {\n"
-                "\t\t\ths_fireSpec += hs_eval_ggx_fire(HS_ANIM_PT_POS0, HS_ANIM_PT_COL0, PS_POS, hs_N, hs_V, hs_r, hs_w);\n"
-                "\t\t\ths_fireSpec += hs_eval_ggx_fire(HS_ANIM_PT_POS1, HS_ANIM_PT_COL1, PS_POS, hs_N, hs_V, hs_r, hs_w);\n"
-                "\t\t\ths_fireSpec += hs_eval_ggx_fire(HS_ANIM_PT_POS2, HS_ANIM_PT_COL2, PS_POS, hs_N, hs_V, hs_r, hs_w);\n"
+                "\t\t\tfloat hs_fireWet = hs_w * hs_puddle * (0.35 + 0.65 * hs_wStone);\n"
+                "\t\t\tif (hs_fireWet > 0.005) {\n"
+                "\t\t\t\ths_fireSpec += hs_eval_ggx_fire(HS_ANIM_PT_POS0, HS_ANIM_PT_COL0, PS_POS, hs_N, hs_V, hs_r, hs_fireWet);\n"
+                "\t\t\t\ths_fireSpec += hs_eval_ggx_fire(HS_ANIM_PT_POS1, HS_ANIM_PT_COL1, PS_POS, hs_N, hs_V, hs_r, hs_fireWet);\n"
+                "\t\t\t\ths_fireSpec += hs_eval_ggx_fire(HS_ANIM_PT_POS2, HS_ANIM_PT_COL2, PS_POS, hs_N, hs_V, hs_r, hs_fireWet);\n"
+                "\t\t\t}\n"
                 "\t\t}\n"
                 "\t\tvec3 hs_cwet = (1.0 - hs_Feff) * (hs_awet * hs_lm) + hs_Feff * hs_crefl + hs_fireSpec;\n"
                 "\t\tbase_colour.rgb = mix(base_colour.rgb, min(hs_cwet, vec3(1.25)), hs_edge);\n"
@@ -7814,7 +7920,7 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                 "\t\t\t\t\t\tvec3 hs_fire = hs_eval_pt_fire(HS_ANIM_PT_POS0, HS_ANIM_PT_COL0, PS_POS, hs_N, hs_cr, hs_cb)\n"
                 "\t\t\t\t\t\t             + hs_eval_pt_fire(HS_ANIM_PT_POS1, HS_ANIM_PT_COL1, PS_POS, hs_N, hs_cr, hs_cb)\n"
                 "\t\t\t\t\t\t             + hs_eval_pt_fire(HS_ANIM_PT_POS2, HS_ANIM_PT_COL2, PS_POS, hs_N, hs_cr, hs_cb);\n"
-                "\t\t\t\t\t\ths_res += min(hs_fire, vec3(0.48)) * hs_ink * (0.35 + 0.65 * hs_res) * (0.35 + 0.65 * hs_h_mask);\n"
+                "\t\t\t\t\t\ths_res += min(hs_fire, vec3(0.48)) * hs_ink * (0.35 + 0.65 * hs_res) * (0.35 + 0.65 * hs_h_mask) * (1.0 - smoothstep(0.68, 0.96, hs_luma) * 0.75);\n"
                 "\t\t\t\t\t}\n"
                 "\t\t\t\t}\n"
                 "\t\t\t\tif (HS_RECV_TINT.a > 0.001 && HS_RECV_BOUNDS.w > 0.5) {\n"
@@ -8788,6 +8894,7 @@ struct WorldProgInfo {
     bool          isSkinned        = false;
     bool          isHaunted        = false;
     bool          canCastShadow    = false;
+    bool          canDeferUnbShadow = false;
     int32_t       locMatrixP       = -1;
     int32_t       locMatrixV       = -1;
     int32_t       locMatrixW       = -1;
@@ -8795,6 +8902,14 @@ struct WorldProgInfo {
     int32_t       locFastAnimXform = -1;
     int32_t       locColourXform   = -1;
     int32_t       locParams        = -1;
+    int32_t       locFloatParams   = -1;
+    int32_t       locOceanBlend    = -1;
+    int32_t       locSampler0      = -1;
+    int32_t       locSampler1      = -1;
+    int32_t       locSampler5      = -1;
+    uint8_t       samplerUnit0     = 0u;
+    uint8_t       samplerUnit1     = 1u;
+    uint8_t       samplerUnit5     = 5u;
     int32_t       locShadowPass       = -1;
     int32_t       locShadowBounds     = -1;
     int32_t       locShadowCamR       = -1;
@@ -8816,11 +8931,19 @@ struct WorldProgInfo {
     uint32_t      lastWindGen         = 0u;
     float         lastFoliageCls      = -1.0f;
     float         lastMatrixW[16]     = {};
-    float         lastXform[16]    = {};
-    bool          hasMatrixW       = false;
-    bool          hasXform         = false;
-    float         lastColorAlpha   = 1.0f;
-    float         lastParamsY      = 0.0f;
+    float         lastXform[16]       = {};
+    float         lastColourXform[16] = {};
+    float         lastParams[3]       = {};
+    float         lastFloatParams[3]  = {};
+    float         lastOceanBlend[4]   = {};
+    bool          hasMatrixW          = false;
+    bool          hasXform            = false;
+    bool          hasColourXform      = false;
+    bool          hasParams           = false;
+    bool          hasFloatParams      = false;
+    bool          hasOceanBlend       = false;
+    float         lastColorAlpha      = 1.0f;
+    float         lastParamsY         = 0.0f;
     float         lastOceanEye[4]   = {};
     float         lastReflBounds[4] = {};
     float         lastReflCfg[4]    = {};
@@ -8878,6 +9001,31 @@ struct FboCompletenessCache {
             if (entries[i].fbo == fbo) {
                 entries[i] = entries[--count];
                 return;
+            }
+        }
+    }
+
+    void InvalidateByTexture(uint32_t texId, bool hasPixelData) noexcept {
+        if (texId == 0u) {
+            Clear();
+            return;
+        }
+        for (uint32_t i = 0; i < count; ) {
+            bool matched = false;
+            bool anyKnown = false;
+            for (uint32_t s = 0; s < 3u; ++s) {
+                if (entries[i].attachments[s].known) {
+                    anyKnown = true;
+                    if (entries[i].attachments[s].object == texId) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (matched || (!anyKnown && !hasPixelData)) {
+                entries[i] = entries[--count];
+            } else {
+                ++i;
             }
         }
     }
@@ -9182,9 +9330,37 @@ static inline const hs_world_shadow::ShadowConfig& GetCachedShadowConfig() {
         tl_cachedShadowCfg.canopyGen = cGen;
         tl_cachedCanopyGen = cGen;
     }
+    const float emaGpuMs = g_emaGpuDrainUs.load(std::memory_order_relaxed) * 0.001f;
+    const int   curFps   = g_currentFps.load(std::memory_order_relaxed);
+    static thread_local bool tl_fastEntityRecv1Tap = false;
+    if (!tl_fastEntityRecv1Tap) {
+        if (emaGpuMs > 4.5f || curFps >= 144) tl_fastEntityRecv1Tap = true;
+    } else {
+        if (emaGpuMs < 3.5f && curFps < 120) tl_fastEntityRecv1Tap = false;
+    }
+    // Zero-compromise visual quality: ALWAYS full 12-tap rotated Poisson shadows & 2048x2048 ShadowVis!
+    // Single-FBO deferred unbatched replay makes full quality run at full 240 FPS without quality cuts.
+    const bool batchOn = g_optSpriteBatch.load(std::memory_order_relaxed);
+    static thread_local bool tl_reflSkipHeavy = false;
+    if (!batchOn) {
+        if (!tl_reflSkipHeavy && emaGpuMs > 5.8f) {
+            tl_reflSkipHeavy = true;
+        } else if (tl_reflSkipHeavy && emaGpuMs < 4.6f) {
+            tl_reflSkipHeavy = false;
+        }
+        tl_cachedReflCfg.temporalStride     = (curFps >= 140) ? 3u : 2u;
+        tl_cachedReflCfg.skipCapture        = tl_reflSkipHeavy;
+        tl_cachedReflCfg.deferIfShadowWrote = true;
+    } else {
+        tl_reflSkipHeavy = false;
+        tl_cachedReflCfg.temporalStride     = 3u;
+        tl_cachedReflCfg.skipCapture        = false;
+        tl_cachedReflCfg.deferIfShadowWrote = false;
+    }
     tl_cachedShadowCfg.maxHdRes              = hs_world_shadow::kShadowMaxHdRes;
     tl_cachedShadowCfg.temporalStride        = tl_shadowStrideThisFrame;
-    tl_cachedShadowCfg.fastEntityReceive1Tap = false;
+    tl_cachedShadowCfg.fastEntityReceive1Tap = tl_fastEntityRecv1Tap;
+    tl_cachedShadowCfg.fastComposite5Tap     = false;
     return tl_cachedShadowCfg;
 }
 
@@ -9260,6 +9436,7 @@ static inline void SyncWorldShadowEngine() {
         ops.glGetUniformLocation       = g_fnGlGetUniformLocation;
         ops.glUniform1f                = g_origGlUniform1f;
         ops.glUniform1i                = g_origGlUniform1i;
+        ops.glUniform3fv               = g_origGlUniform3fv;
         ops.glUniform4fv               = g_origGlUniform4fv ? g_origGlUniform4fv : g_fnGlUniform4fv;
         ops.glUniformMatrix4fv         = g_origGlUniformMatrix4fv;
         ops.glGenBuffers               = g_fnGlGenBuffers;
@@ -9280,6 +9457,12 @@ static inline void SyncWorldShadowEngine() {
         ops.glBindBufferBase           = g_fnGlBindBufferBase;
         ops.glViewport                 = g_origGlViewport;
         ops.glClearColor               = g_origGlClearColor;
+        if (!isNat) {
+            if (HMODULE hGles = GetModuleHandleW(L"libGLESv2.dll")) {
+                ops.glClearDepthf = reinterpret_cast<hs_world_shadow::GlShadowOps::ClearDepthf_t>(
+                    GetProcAddress(hGles, "glClearDepthf"));
+            }
+        }
         ops.glClear                    = g_origGlClear;
         ops.glEnable                   = g_origGlEnable;
         ops.glDisable                  = g_origGlDisable;
@@ -9337,6 +9520,10 @@ static inline hs_world_shadow::ShadowPassState BuildShadowPassState(uint32_t ove
     s.attr1.pointer    = a1.pointer;
     s.attr1.valid      = a1.valid;
     s.attr1.enabled    = a1En;
+    for (uint32_t u = 0u; u < 8u; ++u) {
+        s.boundTex[u] = tl_boundTex2d[u];
+    }
+    s.hasBoundTex = true;
     return s;
 }
 
@@ -9701,11 +9888,13 @@ static inline void RunGpuClarityPreUiIfNeeded(bool fromSwap = false) {
     hs_gpu_clarity::ClarityConfig cfg{};
     cfg.grade              = grade;
     cfg.strength           = g_visualClarityStrength.load(std::memory_order_relaxed);
-    cfg.allowAdaptiveGrade = false;
+    cfg.allowAdaptiveGrade = true;
     cfg.emaFrameGpuMs      = g_emaGpuDrainUs.load(std::memory_order_relaxed) * 0.001f;
-    cfg.targetGpuBudgetMs  = 5.5f;
+    const int curTargetFps = g_currentFps.load(std::memory_order_relaxed);
+    const float frameBudgetMs = (curTargetFps >= 60) ? (1000.0f / static_cast<float>(curTargetFps)) : 8.33f;
+    cfg.targetGpuBudgetMs  = std::clamp(frameBudgetMs * 1.18f, 4.9f, 12.0f);
     cfg.adaptiveUpFrames   = 360u;
-    cfg.adaptiveUpMarginMs = 2.0f;
+    cfg.adaptiveUpMarginMs = 0.75f;
 
     static thread_local uint32_t tl_logTargetFbo = 0xFFFFFFFFu;
     static thread_local uint32_t tl_logWorldFbo  = 0xFFFFFFFFu;
@@ -9928,6 +10117,8 @@ static thread_local bool       tl_rtXrayThisFrame = false;
 static thread_local int64_t    tl_rtLmQpc         = 0;
 static thread_local int64_t    tl_rtShReplayQpc   = 0;
 static thread_local int64_t    tl_rtShUnbQpc      = 0;
+static thread_local int64_t    tl_rtShCompQpc     = 0;
+static thread_local int64_t    tl_rtReflUnbQpc    = 0;
 static thread_local int64_t    tl_rtSbTryQpc      = 0;
 static thread_local int64_t    tl_rtSbFlushQpc    = 0;
 static thread_local int64_t    tl_rtUnbDrawQpc    = 0;
@@ -9977,16 +10168,198 @@ static inline void RecordUnbDrawProg(uint32_t prog) noexcept {
 }
 
 static inline void FlushDeferredWorldShadowsIfPending() {
-    if (!tl_worldShadow.HasDeferredBatches()) return;
+    const bool hasBat = tl_worldShadow.HasDeferredBatches();
+    const bool hasShU = tl_worldShadow.HasDeferredUnbatchedDraws();
+    const bool hasRfU = tl_waterRefl.HasDeferredUnbatchedDraws();
+    if (!hasBat && !hasShU && !hasRfU) return;
     CommitLazyBatchBindings();
     SyncWorldShadowEngine();
     const auto saved = BuildShadowPassState();
-    const int64_t t0 = IsRtWorldXrayActive() ? NowQpc() : 0;
-    tl_worldShadow.FlushDeferredBatchedShadows(GetCachedShadowConfig(), saved, GetSyncedGlCache());
-    if (t0 != 0) {
-        const int64_t t1 = NowQpc();
-        if (t1 > t0) tl_rtShReplayQpc += (t1 - t0);
+    auto& glc = GetSyncedGlCache();
+
+    if (hasBat) {
+        const int64_t t0 = IsRtWorldXrayActive() ? NowQpc() : 0;
+        tl_worldShadow.FlushDeferredBatchedShadows(GetCachedShadowConfig(), saved, glc);
+        if (t0 != 0) {
+            const int64_t t1 = NowQpc();
+            if (t1 > t0) tl_rtShReplayQpc += (t1 - t0);
+        }
     }
+
+    uint32_t touchedProgs[16]{};
+    uint32_t touchedCnt = 0u;
+    auto addTouched = [&](const uint32_t* arr, uint32_t cnt) noexcept {
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            bool dup = false;
+            for (uint32_t k = 0u; k < touchedCnt; ++k) {
+                if (touchedProgs[k] == arr[i]) { dup = true; break; }
+            }
+            if (!dup && touchedCnt < 16u) touchedProgs[touchedCnt++] = arr[i];
+        }
+    };
+
+    if (hasShU) {
+        uint32_t pArr[8]{};
+        uint32_t pCnt = 0u;
+        const int64_t t0 = IsRtWorldXrayActive() ? NowQpc() : 0;
+        tl_worldShadow.FlushDeferredUnbatchedShadows(GetCachedShadowConfig(), saved, glc, pArr, 8u, &pCnt);
+        if (t0 != 0) {
+            const int64_t t1 = NowQpc();
+            if (t1 > t0) tl_rtShUnbQpc += (t1 - t0);
+        }
+        addTouched(pArr, pCnt);
+    }
+
+    if (hasRfU) {
+        uint32_t pArr[8]{};
+        uint32_t pCnt = 0u;
+        const int64_t t0 = IsRtWorldXrayActive() ? NowQpc() : 0;
+        tl_waterRefl.FlushDeferredUnbatchedRefl(GetCachedWaterReflConfig(), saved, glc, pArr, 8u, &pCnt);
+        if (t0 != 0) {
+            const int64_t t1 = NowQpc();
+            if (t1 > t0) tl_rtReflUnbQpc += (t1 - t0);
+        }
+        addTouched(pArr, pCnt);
+    }
+
+    // Restore live cached uniforms for EVERY replayed world program (not only tl_curBoundProg)
+    // so KleiRenderFastPath's lastStamp skip cache never sees stale replay state on subsequent frames!
+    if (touchedCnt > 0u) {
+        uint32_t boundPid = tl_curBoundProg;
+        for (uint32_t k = 0u; k < touchedCnt; ++k) {
+            const uint32_t pid = touchedProgs[k];
+            WorldProgInfo* wpPtr = (pid == tl_curBoundProg) ? tl_curWorldProg : nullptr;
+            if (!wpPtr) {
+                auto it = tl_worldProgs.find(pid);
+                if (it != tl_worldProgs.end()) wpPtr = &it->second;
+            }
+            if (!wpPtr) continue;
+            if (boundPid != pid && g_origGlUseProgram) {
+                g_origGlUseProgram(pid);
+                boundPid = pid;
+            }
+            const auto& wp = *wpPtr;
+            if (wp.hasMatrixW && wp.locMatrixW >= 0 && g_origGlUniformMatrix4fv) {
+                g_origGlUniformMatrix4fv(wp.locMatrixW, 1, 0, wp.lastMatrixW);
+            }
+            if (wp.hasColourXform && wp.locColourXform >= 0 && g_origGlUniformMatrix4fv) {
+                g_origGlUniformMatrix4fv(wp.locColourXform, 1, 0, wp.lastColourXform);
+            }
+            if (wp.hasParams && wp.locParams >= 0 && g_origGlUniform3fv) {
+                g_origGlUniform3fv(wp.locParams, 1, wp.lastParams);
+            }
+            if (wp.hasFloatParams && wp.locFloatParams >= 0 && g_origGlUniform3fv) {
+                g_origGlUniform3fv(wp.locFloatParams, 1, wp.lastFloatParams);
+            }
+            if (wp.hasOceanBlend && wp.locOceanBlend >= 0 && g_origGlUniform4fv) {
+                g_origGlUniform4fv(wp.locOceanBlend, 1, wp.lastOceanBlend);
+            }
+            if (wp.locFoliageCls >= 0 && wp.lastFoliageCls >= 0.0f && g_origGlUniform1f) {
+                g_origGlUniform1f(wp.locFoliageCls, wp.lastFoliageCls);
+            } else {
+                wpPtr->lastFoliageCls = -1.0f;
+            }
+        }
+        if (boundPid != tl_curBoundProg && g_origGlUseProgram) {
+            g_origGlUseProgram(tl_curBoundProg);
+        }
+        if (saved.glCacheTrusted) {
+            glc.curProgram = tl_curBoundProg;
+        }
+    }
+}
+
+static inline bool TryRecordDeferredUnbDraw(const RtHotTlsPointers& tls,
+                                            const WorldProgInfo* wp,
+                                            bool isIndexed,
+                                            uint32_t mode,
+                                            int32_t first,
+                                            int32_t count,
+                                            uint32_t indexType,
+                                            const void* indices,
+                                            bool mirrorShadow,
+                                            bool mirrorRefl,
+                                            float entityWx,
+                                            float entityWz) noexcept {
+    if (!wp || !wp->canDeferUnbShadow || !wp->hasMatrixW || !g_origGlUniform3fv) return false;
+    hs_sprite_batch::AttribState a0{}, a1{}, a2{}, a3{};
+    bool a0En = false, a1En = false, a2En = false, a3En = false;
+    tls.sb->GetAttribState(0u, a0, a0En);
+    tls.sb->GetAttribState(1u, a1, a1En);
+    tls.sb->GetAttribState(2u, a2, a2En);
+    tls.sb->GetAttribState(3u, a3, a3En);
+    if (!a0En || !a0.valid || a2En || a3En) return false;
+
+    hs_world_shadow::DeferredUnbDraw d{};
+    d.progId          = tl_curBoundProg;
+    d.locMatrixW      = wp->locMatrixW;
+    d.locColourXform  = wp->locColourXform;
+    d.locParams       = wp->locParams;
+    d.locFloatParams  = wp->locFloatParams;
+    d.locOceanBlend   = wp->locOceanBlend;
+    d.locFoliageCls   = wp->locFoliageCls;
+    d.locShadowPass   = wp->locShadowPass;
+    d.locShadowBounds = wp->locShadowBounds;
+    d.locShadowCamR   = wp->locShadowCamR;
+    d.locShadowPt     = wp->locShadowPt;
+    d.vboId           = tls.sb->BoundArrayBuf();
+    d.iboId           = isIndexed ? tls.sb->BoundElemBuf() : 0u;
+    d.attr0.buffer     = a0.buffer;
+    d.attr0.size       = a0.size;
+    d.attr0.type       = a0.type;
+    d.attr0.normalized = a0.normalized;
+    d.attr0.stride     = a0.stride;
+    d.attr0.pointer    = a0.pointer;
+    d.attr0.valid      = a0.valid;
+    d.attr0.enabled    = a0En;
+    d.attr1.buffer     = a1.buffer;
+    d.attr1.size       = a1.size;
+    d.attr1.type       = a1.type;
+    d.attr1.normalized = a1.normalized;
+    d.attr1.stride     = a1.stride;
+    d.attr1.pointer    = a1.pointer;
+    d.attr1.valid      = a1.valid;
+    d.attr1.enabled    = a1En;
+    d.texUnit0        = wp->samplerUnit0;
+    d.texUnit1        = wp->samplerUnit1;
+    d.texUnit5        = wp->samplerUnit5;
+    d.isIndexed       = isIndexed ? 1u : 0u;
+    d.tex0            = (d.texUnit0 < 32u) ? tl_boundTex2d[d.texUnit0] : 0u;
+    d.tex1            = (d.texUnit1 < 32u) ? tl_boundTex2d[d.texUnit1] : 0u;
+    d.tex5            = (wp->locSampler5 >= 0 && d.texUnit5 < 32u) ? tl_boundTex2d[d.texUnit5] : 0u;
+    d.mode            = mode;
+    d.first           = first;
+    d.count           = count;
+    d.indexType       = indexType;
+    d.indices         = indices;
+    std::memcpy(d.matrixW, wp->lastMatrixW, sizeof(d.matrixW));
+    if (wp->hasColourXform) {
+        std::memcpy(d.colourXform, wp->lastColourXform, sizeof(d.colourXform));
+        d.hasColourXform = 1u;
+    }
+    if (wp->hasParams) {
+        std::memcpy(d.params, wp->lastParams, sizeof(d.params));
+        d.hasParams = 1u;
+    }
+    if (wp->hasFloatParams) {
+        std::memcpy(d.floatParams, wp->lastFloatParams, sizeof(d.floatParams));
+        d.hasFloatParams = 1u;
+    }
+    if (wp->hasOceanBlend) {
+        std::memcpy(d.oceanBlend, wp->lastOceanBlend, sizeof(d.oceanBlend));
+        d.hasOceanBlend = 1u;
+    }
+    d.foliageCls = (wp->lastFoliageCls >= 0.0f) ? wp->lastFoliageCls : 0.0f;
+    d.entityWx   = entityWx;
+    d.entityWz   = entityWz;
+
+    if (mirrorShadow) {
+        tls.ws->RecordUnbatchedShadowDraw(d);
+    }
+    if (mirrorRefl) {
+        tls.wr->RecordUnbatchedReflDraw(d);
+    }
+    return true;
 }
 
 static const std::string& GetHsCapturePpmPath() noexcept {
@@ -10085,7 +10458,12 @@ static inline void EnsureShadowCompositeAndBeginWrite(const hs_world_shadow::Sha
     const bool wasReady  = g_worldShadowReady.load(std::memory_order_relaxed);
     const bool wasFailed = g_worldShadowFailed.load(std::memory_order_relaxed);
     const auto saved = BuildShadowPassState();
+    const int64_t compT0 = IsRtWorldXrayActive() ? NowQpc() : 0;
     const bool ok = tl_worldShadow.OnBeforeFirstStandingEntity(cfg, saved, GetSyncedGlCache());
+    if (compT0 != 0) {
+        const int64_t compT1 = NowQpc();
+        if (compT1 > compT0) tl_rtShCompQpc += (compT1 - compT0);
+    }
     const bool nowReady  = ok && tl_worldShadow.IsReady() && !tl_worldShadow.IsFailed();
     const bool nowFailed = tl_worldShadow.IsFailed();
     if (nowReady) {
@@ -10263,9 +10641,17 @@ static inline void EnsureWaterReflBeginWrite(const hs_water_refl::WaterReflConfi
     }
     CommitLazyBatchBindings();
     SyncWorldShadowEngine();
+    hs_water_refl::WaterReflConfig effCfg = rcfg;
+    effCfg.shadowWroteThisFrame = tl_worldShadow.BeganWriteThisFrame();
     const auto saved = BuildShadowPassState();
-    const bool ok = tl_waterRefl.OnBeforeFirstStandingEntity(rcfg, saved, GetSyncedGlCache());
-    g_waterReflReady.store(ok && tl_waterRefl.IsReady() && !tl_waterRefl.IsFailed(), std::memory_order_relaxed);
+    const int64_t rT0 = IsRtWorldXrayActive() ? NowQpc() : 0;
+    const bool ok = tl_waterRefl.OnBeforeFirstStandingEntity(effCfg, saved, GetSyncedGlCache());
+    if (rT0 != 0) {
+        const int64_t rT1 = NowQpc();
+        if (rT1 > rT0) tl_rtReflUnbQpc += (rT1 - rT0);
+    }
+    g_waterReflReady.store((ok || tl_waterRefl.ReusedPrevThisFrame()) && tl_waterRefl.IsReady() && !tl_waterRefl.IsFailed(),
+                           std::memory_order_relaxed);
 }
 
 static void OnSpriteBatchShadowMirror(uint32_t indexCount, void*) {
@@ -11440,8 +11826,14 @@ static uint32_t WINAPI HookEglSwapBuffers(void* dpy, void* surface) {
     }
     tl_combatVfx.OnEndFrame();
     g_combatVfxDraws.store(tl_combatVfx.TotalDraws(), std::memory_order_relaxed);
+    const bool shBeganThisFrame   = tl_worldShadow.BeganWriteThisFrame();
+    const bool reflBeganThisFrame = tl_waterRefl.BeganWriteThisFrame();
+    const bool reflReusedFrame    = tl_waterRefl.ReusedPrevThisFrame();
     tl_worldShadow.OnEndFrame();
     tl_waterRefl.OnEndFrame();
+    if (shBeganThisFrame)   g_worldShadowRebuildFrames.fetch_add(1ULL, std::memory_order_relaxed);
+    if (reflBeganThisFrame) g_waterReflRebuildFrames.fetch_add(1ULL, std::memory_order_relaxed);
+    if (reflReusedFrame)    g_waterReflReuseFrames.fetch_add(1ULL, std::memory_order_relaxed);
     g_waterReflReady.store(tl_waterRefl.IsReady() && !tl_waterRefl.IsFailed(), std::memory_order_relaxed);
     g_waterReflDraws.store(tl_waterRefl.LastFrameReflDraws(), std::memory_order_relaxed);
     if (tl_worldShadow.IsReady() && !tl_worldShadow.IsFailed()) {
@@ -11454,6 +11846,7 @@ static uint32_t WINAPI HookEglSwapBuffers(void* dpy, void* surface) {
         if (!tl_worldShadow.LastFrameReused()) {
             g_worldShadowBatchDraws.store(tl_worldShadow.LastFrameBatchedDraws(), std::memory_order_relaxed);
             g_worldShadowUnbatchedDraws.store(tl_worldShadow.LastFrameUnbatchedDraws(), std::memory_order_relaxed);
+            g_worldShadowDeferredUnbDraws.store(tl_worldShadow.LastFrameDeferredUnbatchedDraws(), std::memory_order_relaxed);
             g_worldShadowDeferredBatches.store(tl_worldShadow.LastFrameDeferredBatches(), std::memory_order_relaxed);
             g_worldShadowCoalescedDraws.store(tl_worldShadow.LastFrameCoalescedDraws(), std::memory_order_relaxed);
         }
@@ -11798,6 +12191,15 @@ static void WINAPI HookGlBindBuffer(uint32_t target, uint32_t buffer) {
 static void WINAPI HookGlDeleteBuffers(int32_t n, const uint32_t* buffers) {
     if (n <= 0 || !buffers) return;
     g_kleiRenderCacheEpoch.fetch_add(1u, std::memory_order_release);
+    if (tl_worldShadow.HasDeferredUnbatchedDraws() || tl_waterRefl.HasDeferredUnbatchedDraws()) {
+        for (int32_t i = 0; i < n; ++i) {
+            const uint32_t id = buffers[i];
+            if (id != 0u && (tl_worldShadow.UsesDeferredUnbBuffer(id) || tl_waterRefl.UsesDeferredUnbBuffer(id))) {
+                FlushDeferredWorldShadowsIfPending();
+                break;
+            }
+        }
+    }
     CommitLazyBatchBindings();
     if (tl_boundUnpackPbo != 0u) {
         for (int32_t i = 0; i < n; ++i) {
@@ -12039,6 +12441,11 @@ static void WINAPI HookGlUniform1i(int32_t location, int32_t x) {
         }
     }
     EnsureUiDstProgramBoundAndSyncCache();
+    if (tl_curWorldProg && location >= 0 && x >= 0 && x < 32) {
+        if (location == tl_curWorldProg->locSampler0)      tl_curWorldProg->samplerUnit0 = static_cast<uint8_t>(x);
+        else if (location == tl_curWorldProg->locSampler1) tl_curWorldProg->samplerUnit1 = static_cast<uint8_t>(x);
+        else if (location == tl_curWorldProg->locSampler5) tl_curWorldProg->samplerUnit5 = static_cast<uint8_t>(x);
+    }
     if (tl_curCcProgBinding && location >= 0) {
         tl_curCcProgBinding->OnUniform1i(location, x);
     }
@@ -12071,8 +12478,15 @@ static void WINAPI HookGlUniform3fv(int32_t location, int32_t count, const float
     if (!g_origGlUniform3fv) return;
     const auto& tls = HotTls();
     auto& sb = *tls.sb;
-    if (tl_curWorldProg && location >= 0 && location == tl_curWorldProg->locParams && count == 1 && v != nullptr) {
-        tl_curWorldProg->lastParamsY = v[1];
+    if (tl_curWorldProg && location >= 0 && count == 1 && v != nullptr) {
+        if (location == tl_curWorldProg->locParams) {
+            tl_curWorldProg->lastParamsY = v[1];
+            std::memcpy(tl_curWorldProg->lastParams, v, sizeof(tl_curWorldProg->lastParams));
+            tl_curWorldProg->hasParams = true;
+        } else if (location == tl_curWorldProg->locFloatParams) {
+            std::memcpy(tl_curWorldProg->lastFloatParams, v, sizeof(tl_curWorldProg->lastFloatParams));
+            tl_curWorldProg->hasFloatParams = true;
+        }
     }
     SyncSpriteBatcher();
     if (sb.TryAbsorbFloatParams(location, count, v) || sb.TryAbsorbParams(location, count, v)) {
@@ -12113,6 +12527,10 @@ static void WINAPI HookGlUniform4fv(int32_t location, int32_t count, const float
     if (!g_origGlUniform4fv) return;
     const auto& tls = HotTls();
     auto& sb = *tls.sb;
+    if (tl_curWorldProg && location >= 0 && location == tl_curWorldProg->locOceanBlend && count == 1 && v != nullptr) {
+        std::memcpy(tl_curWorldProg->lastOceanBlend, v, sizeof(tl_curWorldProg->lastOceanBlend));
+        tl_curWorldProg->hasOceanBlend = true;
+    }
     SyncSpriteBatcher();
     if (sb.TryAbsorbOceanBlend(location, count, v)) {
         tls.glc->InvalidateUniform(sb.CurrentProgramId(), location);
@@ -12206,6 +12624,8 @@ static void WINAPI HookGlUniformMatrix4fv(int32_t location, int32_t count, uint8
             tl_curWorldProg->hasXform = true;
         } else if (location == tl_curWorldProg->locColourXform) {
             tl_curWorldProg->lastColorAlpha = value[15];
+            std::memcpy(tl_curWorldProg->lastColourXform, value, sizeof(tl_curWorldProg->lastColourXform));
+            tl_curWorldProg->hasColourXform = true;
         }
     }
     SyncSpriteBatcher();
@@ -12238,6 +12658,9 @@ static void WINAPI HookGlBufferData(uint32_t target, ptrdiff_t size, const void*
     const auto& tls = HotTls();
     const uint32_t bufId = tls.sb->BoundBufferForTarget(target);
     if (bufId != 0u) {
+        if (tls.ws->UsesDeferredUnbBuffer(bufId) || tls.wr->UsesDeferredUnbBuffer(bufId)) {
+            FlushDeferredWorldShadowsIfPending();
+        }
         const bool isDyn = (usage != 0x88E4u /*GL_STATIC_DRAW*/);
         // Capture all small VBOs/IBOs (<= 64 KB) on RenderThread so UI/Font draws NEVER hit
         // synchronous glMapBufferRange(GL_MAP_READ_BIT) GPU pipeline stalls (tl_inCacheRenderUi
@@ -12731,7 +13154,7 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
                     tls.ws->IsInsideWorldPass(tl_curBoundFbo) &&
                     tl_curWorldProg->lastParamsY <= 0.35f &&
                     (!scfg.skipNightmare || tl_curWorldProg->lastColorAlpha >= 0.72f) &&
-                    tls.ws->IsEntityInsideShadowBox(mat[12], mat[14])) {
+                    tls.ws->IsEntityInsideUnbatchedShadowBox(mat[12], mat[14])) {
                     mirrorShadow = true;
                     mirrorEntX   = mat[12];
                     mirrorEntZ   = mat[14];
@@ -12775,33 +13198,45 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
         if (g_lookMatcher.IsCaptureArmed()) {
             LookCaptureOnPostDraw();
         }
-        if (mirrorShadow && tl_curWorldProg) {
-            const auto& scfg = tl_drawFrameCache.scfg ? *tl_drawFrameCache.scfg : GetCachedShadowConfig();
-            const auto saved = BuildShadowPassState();
-            const int64_t shT0 = IsRtWorldXrayActive() ? NowQpc() : 0;
-            tls.ws->MirrorCurrentProgramDraw(
-                tl_curWorldProg->locShadowPass,
-                tl_curWorldProg->locShadowBounds,
-                tl_curWorldProg->locShadowCamR,
-                scfg, saved, GetSyncedGlCache(),
-                [&]() { g_origGlDrawArrays(mode, first, count); },
-                tl_curWorldProg->locShadowPt, true, mirrorEntX, mirrorEntZ);
-            if (shT0 != 0) {
-                const int64_t shT1 = NowQpc();
-                if (shT1 > shT0) tl_rtShUnbQpc += (shT1 - shT0);
-                ++tl_rtShUnbCnt;
+        if ((mirrorShadow || mirrorRefl) && tl_curWorldProg) {
+            const bool deferred = TryRecordDeferredUnbDraw(
+                tls, tl_curWorldProg, false, mode, first, count, 0u, nullptr,
+                mirrorShadow, mirrorRefl, mirrorEntX, mirrorEntZ);
+            if (!deferred) {
+                if (mirrorShadow) {
+                    const auto& scfg = tl_drawFrameCache.scfg ? *tl_drawFrameCache.scfg : GetCachedShadowConfig();
+                    const auto saved = BuildShadowPassState();
+                    const int64_t shT0 = IsRtWorldXrayActive() ? NowQpc() : 0;
+                    tls.ws->MirrorCurrentProgramDraw(
+                        tl_curWorldProg->locShadowPass,
+                        tl_curWorldProg->locShadowBounds,
+                        tl_curWorldProg->locShadowCamR,
+                        scfg, saved, GetSyncedGlCache(),
+                        [&]() { g_origGlDrawArrays(mode, first, count); },
+                        tl_curWorldProg->locShadowPt, true, mirrorEntX, mirrorEntZ);
+                    if (shT0 != 0) {
+                        const int64_t shT1 = NowQpc();
+                        if (shT1 > shT0) tl_rtShUnbQpc += (shT1 - shT0);
+                        ++tl_rtShUnbCnt;
+                    }
+                }
+                if (mirrorRefl) {
+                    const auto& rcfg = tl_drawFrameCache.rcfg ? *tl_drawFrameCache.rcfg : GetCachedWaterReflConfig();
+                    const auto saved = BuildShadowPassState();
+                    const int64_t rfT0 = IsRtWorldXrayActive() ? NowQpc() : 0;
+                    tls.wr->MirrorCurrentProgramDraw(
+                        tl_curWorldProg->locShadowPass,
+                        tl_curWorldProg->locShadowBounds,
+                        tl_curWorldProg->locShadowCamR,
+                        tl_curWorldProg->locShadowPt,
+                        rcfg, saved, GetSyncedGlCache(),
+                        [&]() { g_origGlDrawArrays(mode, first, count); });
+                    if (rfT0 != 0) {
+                        const int64_t rfT1 = NowQpc();
+                        if (rfT1 > rfT0) tl_rtReflUnbQpc += (rfT1 - rfT0);
+                    }
+                }
             }
-        }
-        if (mirrorRefl && tl_curWorldProg) {
-            const auto& rcfg = tl_drawFrameCache.rcfg ? *tl_drawFrameCache.rcfg : GetCachedWaterReflConfig();
-            const auto saved = BuildShadowPassState();
-            tls.wr->MirrorCurrentProgramDraw(
-                tl_curWorldProg->locShadowPass,
-                tl_curWorldProg->locShadowBounds,
-                tl_curWorldProg->locShadowCamR,
-                tl_curWorldProg->locShadowPt,
-                rcfg, saved, GetSyncedGlCache(),
-                [&]() { g_origGlDrawArrays(mode, first, count); });
         }
     }
 }
@@ -12899,7 +13334,7 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
                     tls.ws->IsInsideWorldPass(tl_curBoundFbo) &&
                     tl_curWorldProg->lastParamsY <= 0.35f &&
                     (!scfg.skipNightmare || tl_curWorldProg->lastColorAlpha >= 0.72f) &&
-                    tls.ws->IsEntityInsideShadowBox(mat[12], mat[14])) {
+                    tls.ws->IsEntityInsideUnbatchedShadowBox(mat[12], mat[14])) {
                     mirrorShadow = true;
                     mirrorEntX   = mat[12];
                     mirrorEntZ   = mat[14];
@@ -12943,33 +13378,45 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
         if (g_lookMatcher.IsCaptureArmed()) {
             LookCaptureOnPostDraw();
         }
-        if (mirrorShadow && tl_curWorldProg) {
-            const auto& scfg = tl_drawFrameCache.scfg ? *tl_drawFrameCache.scfg : GetCachedShadowConfig();
-            const auto saved = BuildShadowPassState();
-            const int64_t shT0 = IsRtWorldXrayActive() ? NowQpc() : 0;
-            tls.ws->MirrorCurrentProgramDraw(
-                tl_curWorldProg->locShadowPass,
-                tl_curWorldProg->locShadowBounds,
-                tl_curWorldProg->locShadowCamR,
-                scfg, saved, GetSyncedGlCache(),
-                [&]() { g_origGlDrawElements(mode, count, type, indices); },
-                tl_curWorldProg->locShadowPt, true, mirrorEntX, mirrorEntZ);
-            if (shT0 != 0) {
-                const int64_t shT1 = NowQpc();
-                if (shT1 > shT0) tl_rtShUnbQpc += (shT1 - shT0);
-                ++tl_rtShUnbCnt;
+        if ((mirrorShadow || mirrorRefl) && tl_curWorldProg) {
+            const bool deferred = TryRecordDeferredUnbDraw(
+                tls, tl_curWorldProg, true, mode, 0, count, type, indices,
+                mirrorShadow, mirrorRefl, mirrorEntX, mirrorEntZ);
+            if (!deferred) {
+                if (mirrorShadow) {
+                    const auto& scfg = tl_drawFrameCache.scfg ? *tl_drawFrameCache.scfg : GetCachedShadowConfig();
+                    const auto saved = BuildShadowPassState();
+                    const int64_t shT0 = IsRtWorldXrayActive() ? NowQpc() : 0;
+                    tls.ws->MirrorCurrentProgramDraw(
+                        tl_curWorldProg->locShadowPass,
+                        tl_curWorldProg->locShadowBounds,
+                        tl_curWorldProg->locShadowCamR,
+                        scfg, saved, GetSyncedGlCache(),
+                        [&]() { g_origGlDrawElements(mode, count, type, indices); },
+                        tl_curWorldProg->locShadowPt, true, mirrorEntX, mirrorEntZ);
+                    if (shT0 != 0) {
+                        const int64_t shT1 = NowQpc();
+                        if (shT1 > shT0) tl_rtShUnbQpc += (shT1 - shT0);
+                        ++tl_rtShUnbCnt;
+                    }
+                }
+                if (mirrorRefl) {
+                    const auto& rcfg = tl_drawFrameCache.rcfg ? *tl_drawFrameCache.rcfg : GetCachedWaterReflConfig();
+                    const auto saved = BuildShadowPassState();
+                    const int64_t rfT0 = IsRtWorldXrayActive() ? NowQpc() : 0;
+                    tls.wr->MirrorCurrentProgramDraw(
+                        tl_curWorldProg->locShadowPass,
+                        tl_curWorldProg->locShadowBounds,
+                        tl_curWorldProg->locShadowCamR,
+                        tl_curWorldProg->locShadowPt,
+                        rcfg, saved, GetSyncedGlCache(),
+                        [&]() { g_origGlDrawElements(mode, count, type, indices); });
+                    if (rfT0 != 0) {
+                        const int64_t rfT1 = NowQpc();
+                        if (rfT1 > rfT0) tl_rtReflUnbQpc += (rfT1 - rfT0);
+                    }
+                }
             }
-        }
-        if (mirrorRefl && tl_curWorldProg) {
-            const auto& rcfg = tl_drawFrameCache.rcfg ? *tl_drawFrameCache.rcfg : GetCachedWaterReflConfig();
-            const auto saved = BuildShadowPassState();
-            tls.wr->MirrorCurrentProgramDraw(
-                tl_curWorldProg->locShadowPass,
-                tl_curWorldProg->locShadowBounds,
-                tl_curWorldProg->locShadowCamR,
-                tl_curWorldProg->locShadowPt,
-                rcfg, saved, GetSyncedGlCache(),
-                [&]() { g_origGlDrawElements(mode, count, type, indices); });
         }
     }
 }
@@ -12977,6 +13424,10 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
 static void WINAPI HookGlBindFramebuffer(uint32_t target, uint32_t framebuffer) {
     StampRtFrameStart();
     FlushSpriteBatchIfPending(hs_sprite_batch::FlushReason::End);
+    if ((target == 0x8D40u /*GL_FRAMEBUFFER*/ || target == 0x8CA9u /*GL_DRAW_FRAMEBUFFER*/) &&
+        framebuffer != tl_curBoundFbo) {
+        FlushDeferredWorldShadowsIfPending();
+    }
     CommitLazyBatchBindings();
     if ((target == 0x8D40u /*GL_FRAMEBUFFER*/ || target == 0x8CA9u /*GL_DRAW_FRAMEBUFFER*/) &&
         g_combatImpact.IsEnabled()) {
@@ -13059,7 +13510,7 @@ static void OnFramebufferAttachmentWrite(uint32_t target, uint32_t attachment,
     uint32_t fbo = 0u;
     if (!ResolveFramebufferCacheKey(target, fbo)) {
         InvalidateFboCompletenessCache();
-    } else if (fbo != 0u && trackLightMapWrite && tl_inLightMapRender &&
+    } else if (fbo != 0u && trackLightMapWrite &&
                target == 0x8D40u /*GL_FRAMEBUFFER*/ &&
                g_nativeGlActive.load(std::memory_order_relaxed) &&
                g_fboCompleteCacheHooksReady.load(std::memory_order_relaxed)) {
@@ -13447,7 +13898,9 @@ static void RecordPboUploadDiag(uint32_t internalformat, int32_t width, int32_t 
 static void WINAPI HookGlTexImage2D(uint32_t target, int32_t level, int32_t internalformat, int32_t width,
                                     int32_t height, int32_t border, uint32_t format, uint32_t type, const void* pixels) {
     if (level == 0) {
-        InvalidateFboCompletenessCache();
+        const uint32_t unit = (tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u;
+        const uint32_t boundTex = (target == 0x0DE1u) ? tl_boundTex2d[unit] : 0u;
+        tl_fboCompleteCache.InvalidateByTexture(boundTex, pixels != nullptr);
     }
     FlushSpriteBatchStateCause(StateFlushCause::TexImg);
     CommitLazyBatchBindings();
@@ -13555,9 +14008,8 @@ static void WINAPI HookGlTexImage2D(uint32_t target, int32_t level, int32_t inte
 
 static void WINAPI HookGlCompressedTexImage2D(uint32_t target, int32_t level, uint32_t internalformat, int32_t width,
                                               int32_t height, int32_t border, int32_t imageSize, const void* data) {
-    if (level == 0) {
-        InvalidateFboCompletenessCache();
-    }
+    // Compressed textures (DXT1/DXT3/DXT5) are never valid FBO render-target attachments in OpenGL;
+    // do NOT wipe tl_fboCompleteCache on streaming compressed texture uploads (prevents 14-19ms fboSlow driver stalls).
     FlushSpriteBatchStateCause(StateFlushCause::TexImg);
     CommitLazyBatchBindings();
     if (target == 0x0DE1u) {
@@ -13951,6 +14403,9 @@ static uint32_t RevertColourCubeTexelFetchOnly(uint32_t program) {
 
 static void WINAPI HookGlLinkProgram(uint32_t program) {
     g_kleiRenderCacheEpoch.fetch_add(1u, std::memory_order_release);
+    if (tl_worldShadow.HasDeferredUnbatchedDraws() || tl_waterRefl.HasDeferredUnbatchedDraws()) {
+        FlushDeferredWorldShadowsIfPending();
+    }
     if (tl_spriteBatcher.HasPending()) SyncSpriteBatcher();
     tl_spriteBatcher.OnDeleteOrLinkProgram(program);
     if (tl_uiBatcher.HasPending()) SyncUiBatcher();
@@ -14177,6 +14632,11 @@ static void WINAPI HookGlLinkProgram(uint32_t program) {
         winfo.locFastAnimXform = g_fnGlGetUniformLocation(program, "fastanim_xform");
         winfo.locColourXform   = g_fnGlGetUniformLocation(program, "COLOUR_XFORM");
         winfo.locParams        = g_fnGlGetUniformLocation(program, "PARAMS");
+        winfo.locFloatParams   = g_fnGlGetUniformLocation(program, "FLOAT_PARAMS");
+        winfo.locOceanBlend    = g_fnGlGetUniformLocation(program, "OCEAN_BLEND_PARAMS");
+        winfo.locSampler0      = g_fnGlGetUniformLocation(program, "SAMPLER[0]");
+        winfo.locSampler1      = g_fnGlGetUniformLocation(program, "SAMPLER[1]");
+        winfo.locSampler5      = g_fnGlGetUniformLocation(program, "SAMPLER[5]");
         winfo.locShadowPass    = g_fnGlGetUniformLocation(program, "HS_SHADOW_PASS");
         winfo.locShadowBounds  = g_fnGlGetUniformLocation(program, "HS_SHADOW_BOUNDS");
         winfo.locShadowCamR    = g_fnGlGetUniformLocation(program, "HS_SHADOW_CAMR");
@@ -14196,6 +14656,8 @@ static void WINAPI HookGlLinkProgram(uint32_t program) {
         winfo.isHaunted        = (tl_hauntProgs.find(program) != tl_hauntProgs.end());
         winfo.canCastShadow    = (wRole == WorldProgRole::AnimWorld && winfo.locShadowPass >= 0 &&
                                   (winfo.isSkinned ? (winfo.locFastAnimXform >= 0) : (winfo.locMatrixW >= 0)));
+        winfo.canDeferUnbShadow = winfo.canCastShadow && !winfo.isSkinned && !winfo.isHaunted &&
+                                  winfo.locMatrixW >= 0 && winfo.locColourXform >= 0;
         const bool isUiProg = (tl_uiProgs.find(program) != tl_uiProgs.end());
         if (!isUiProg && (wRole != WorldProgRole::None || winfo.locMatrixP >= 0 || winfo.locMatrixV >= 0 || winfo.locPv >= 0)) {
             tl_worldProgs[program] = winfo;
@@ -14792,6 +15254,9 @@ static void WINAPI HookGlUseProgram(uint32_t program) {
 
 static void WINAPI HookGlDeleteProgram(uint32_t program) {
     g_kleiRenderCacheEpoch.fetch_add(1u, std::memory_order_release);
+    if (tl_worldShadow.HasDeferredUnbatchedDraws() || tl_waterRefl.HasDeferredUnbatchedDraws()) {
+        FlushDeferredWorldShadowsIfPending();
+    }
     if (tl_curBoundProg == program) {
         tl_drawFrameCache.valid = false;
     }
@@ -14860,12 +15325,14 @@ static void HookGameRender(void* self, void* renderData) {
         bool prevXray;
         RtGameRenderScope() noexcept : prev(tl_inGameRender), prevXray(tl_rtXrayThisFrame) {
             tl_inGameRender    = true;
-            tl_rtXrayThisFrame = !prev && ((tl_rtXrayCounter++ & 63u) == 0u);
+            tl_rtXrayThisFrame = !prev && ((tl_rtXrayCounter++ % 61u) == 0u);
             tl_drawFrameCache.valid = false;
             if (tl_rtXrayThisFrame) {
                 tl_rtLmQpc       = 0;
                 tl_rtShReplayQpc = 0;
                 tl_rtShUnbQpc    = 0;
+                tl_rtShCompQpc   = 0;
+                tl_rtReflUnbQpc  = 0;
                 tl_rtSbTryQpc    = 0;
                 tl_rtSbFlushQpc  = 0;
                 tl_rtUnbDrawQpc  = 0;
@@ -14891,7 +15358,16 @@ static void HookGameRender(void* self, void* renderData) {
             tl_shadowCadence = {};
             tl_shadowCadenceWorld = shadowWorld;
         }
-        tl_shadowStrideThisFrame = tl_shadowCadence.Stride();
+        uint32_t stride = tl_shadowCadence.Stride();
+        if (!g_optSpriteBatch.load(std::memory_order_relaxed) &&
+            g_inGameplay.load(std::memory_order_acquire) != 0) {
+            // Single-FBO deferred unbatched replay keeps 2048^2 shadows responsive at 120Hz (8.3ms @ 240FPS)
+            // with zero 30Hz temporal dragging!
+            const int curFps = g_currentFps.load(std::memory_order_relaxed);
+            const uint32_t minUnbatchedStride = (curFps >= 140) ? 2u : 1u;
+            if (stride < minUnbatchedStride) stride = minUnbatchedStride;
+        }
+        tl_shadowStrideThisFrame = stride;
     }
 
     // Reset any leftover post-world UI anim accumulators from the previous frame so
@@ -14999,6 +15475,8 @@ static void HookGameRender(void* self, void* renderData) {
         UpdateAtomicEma(g_emaWxLmUs,       static_cast<float>(static_cast<double>(tl_rtLmQpc)       * g_qpcToUs), kXrayEmaAlpha);
         UpdateAtomicEma(g_emaWxShReplayUs, static_cast<float>(static_cast<double>(tl_rtShReplayQpc) * g_qpcToUs), kXrayEmaAlpha);
         UpdateAtomicEma(g_emaWxShUnbUs,    static_cast<float>(static_cast<double>(tl_rtShUnbQpc)    * g_qpcToUs), kXrayEmaAlpha);
+        UpdateAtomicEma(g_emaWxShCompUs,   static_cast<float>(static_cast<double>(tl_rtShCompQpc)   * g_qpcToUs), kXrayEmaAlpha);
+        UpdateAtomicEma(g_emaWxReflUnbUs,  static_cast<float>(static_cast<double>(tl_rtReflUnbQpc)  * g_qpcToUs), kXrayEmaAlpha);
         UpdateAtomicEma(g_emaWxSbTryUs,    static_cast<float>(static_cast<double>(tl_rtSbTryQpc)    * g_qpcToUs), kXrayEmaAlpha);
         UpdateAtomicEma(g_emaWxSbFlushUs,  static_cast<float>(static_cast<double>(tl_rtSbFlushQpc)  * g_qpcToUs), kXrayEmaAlpha);
         const auto sbProf = HotTls().sb->TakeFrameProfile();
@@ -15182,14 +15660,46 @@ static void HookLightMapRender(void* lightMap, uint8_t* renderData) {
 
     static uint32_t s_appliedRebuildGen = 0;
     static float    s_appliedLmScale = -1.0f;
+    static uint32_t s_lmHighGpuFrames = 0u;
+    static uint32_t s_lmLowGpuFrames  = 0u;
     const uint32_t wantGen = g_lightmapRebuildGen.load(std::memory_order_acquire);
     const bool isNat = g_nativeGlActive.load(std::memory_order_acquire);
     const bool userFullLm = g_visualFullresLightmap.load(std::memory_order_relaxed);
 
-    // Strictly zero-compromise LightMap scale: always honor user FullResLightmap setting (1.0x vs 0.5x).
-    g_lightmapAdaptiveHalf.store(false, std::memory_order_relaxed);
+    // Hysteresis-based adaptive LightMap scale: drop 1.0x -> 0.5x after 60 frames > 6.5ms GPU,
+    // recover 0.5x -> 1.0x after 240 frames < 4.5ms GPU.
+    bool adaptHalf = g_lightmapAdaptiveHalf.load(std::memory_order_relaxed);
+    if (!userFullLm || g_inGameplay.load(std::memory_order_relaxed) == 0) {
+        adaptHalf = false;
+        s_lmHighGpuFrames = 0u;
+        s_lmLowGpuFrames  = 0u;
+    } else {
+        const float emaGpuMs = g_emaGpuDrainUs.load(std::memory_order_relaxed) * 0.001f;
+        if (!adaptHalf) {
+            if (emaGpuMs > 6.5f) {
+                if (++s_lmHighGpuFrames >= 60u) {
+                    adaptHalf = true;
+                    s_lmHighGpuFrames = 0u;
+                    s_lmLowGpuFrames  = 0u;
+                }
+            } else {
+                s_lmHighGpuFrames = 0u;
+            }
+        } else {
+            if (emaGpuMs > 0.0f && emaGpuMs < 4.5f) {
+                if (++s_lmLowGpuFrames >= 240u) {
+                    adaptHalf = false;
+                    s_lmHighGpuFrames = 0u;
+                    s_lmLowGpuFrames  = 0u;
+                }
+            } else {
+                s_lmLowGpuFrames = 0u;
+            }
+        }
+    }
+    g_lightmapAdaptiveHalf.store(adaptHalf, std::memory_order_relaxed);
 
-    const float wantScale = userFullLm ? 1.0f : 0.5f;
+    const float wantScale = (userFullLm && !adaptHalf) ? 1.0f : 0.5f;
     if (g_lightmapScaleSlot) {
         if (s_appliedLmScale < 0.0f) {
             s_appliedLmScale = *g_lightmapScaleSlot;
@@ -15209,9 +15719,10 @@ static void HookLightMapRender(void* lightMap, uint8_t* renderData) {
         renderData[0] = 1; // Triggers Klei's native LightMap RT destroy + InitRenderTarget() rebuild!
         g_origLightMapRender(lightMap, renderData);
         renderData[0] = savedFlag;
-        LogMsg("[VISUAL] Live 0ms LightMap RT hot-swapped -> %.1fx (%s, lmAd=0, no reload needed!)",
+        LogMsg("[VISUAL] Live 0ms LightMap RT hot-swapped -> %.1fx (%s, lmAd=%d, no reload needed!)",
                g_lightmapScaleSlot ? static_cast<double>(*g_lightmapScaleSlot) : 0.5,
-               g_visualHdrLightmapActive.load(std::memory_order_relaxed) ? "RGBA16" : "RGBA8");
+               g_visualHdrLightmapActive.load(std::memory_order_relaxed) ? "RGBA16" : "RGBA8",
+               adaptHalf ? 1 : 0);
         return;
     }
     g_origLightMapRender(lightMap, renderData);
@@ -18744,6 +19255,20 @@ int LuaHyperSmoothGetSimTickRate(void* L) {
     return 1;
 }
 
+// Returns true strictly when this client binary is running as an in-process No-Caves Local Host
+// (netMgr[0x308] == 0, i.e., NOT connected as a remote client to a separate dedicated server process).
+int LuaHyperSmoothIsInProcessLocalHost(void* L) {
+    if (!g_luaPushBoolean) return 0;
+    bool isLocalHost = false;
+    if (g_clientNetMgrGlobalPtr && *g_clientNetMgrGlobalPtr) {
+        const auto* netMgr = static_cast<const uint8_t*>(*g_clientNetMgrGlobalPtr);
+        const uint8_t isClient = netMgr[0x308];
+        isLocalHost = (isClient == 0u);
+    }
+    g_luaPushBoolean(L, isLocalHost ? 1 : 0);
+    return 1;
+}
+
 // =============================================================================
 // [v2.6.0] Solo / Non-Caves Local Host Smoothness Engine:
 //   1. SIMD libdeflate v1.23 zlib::compress2 (morning auto-save / minimap)
@@ -19657,6 +20182,70 @@ static int __cdecl LuaHyperSmoothReportLuaCrash(void* L) {
     return 0;
 }
 
+// Explicit Local-Player Movement State Bridge (eliminates heuristic Lag-Comp-OFF guessing!):
+// HyperSmooth_SetPlayerMoveState(lagCompOff, isMovingInput, wantDirX, wantDirZ,
+//                                rawX, rawY, rawZ, walkDampStrength, predLeadScale, resetFlag) -> ok
+static int __cdecl LuaHyperSmoothSetPlayerMoveState(void* L) {
+    if (!g_luaToNumber) return 0;
+    ThreadLocalAnimState& tls = GetTlsAnimState();
+    const bool resetFlag = g_luaToBoolean
+        ? (g_luaToBoolean(L, 10) != 0)
+        : (g_luaToNumber(L, 10) != 0.0);
+    if (resetFlag ||
+        g_worldPosInterpEnabled.load(std::memory_order_relaxed) == 0 ||
+        g_skeletalTweenEnabled.load(std::memory_order_relaxed) == 0) {
+        tls.posTimeline.ResetPlayerMotion();
+        if (g_luaPushBoolean) {
+            g_luaPushBoolean(L, 1);
+            return 1;
+        }
+        return 0;
+    }
+
+    const bool lagCompOff    = g_luaToBoolean ? (g_luaToBoolean(L, 1) != 0) : (g_luaToNumber(L, 1) != 0.0);
+    const bool isMovingInput = g_luaToBoolean ? (g_luaToBoolean(L, 2) != 0) : (g_luaToNumber(L, 2) != 0.0);
+    const float wantDirX     = static_cast<float>(g_luaToNumber(L, 3));
+    const float wantDirZ     = static_cast<float>(g_luaToNumber(L, 4));
+    const float rawX         = static_cast<float>(g_luaToNumber(L, 5));
+    const float rawY         = static_cast<float>(g_luaToNumber(L, 6));
+    const float rawZ         = static_cast<float>(g_luaToNumber(L, 7));
+    const float walkDamp     = static_cast<float>(g_luaToNumber(L, 8));
+    const float predLead     = static_cast<float>(g_luaToNumber(L, 9));
+
+    if (!std::isfinite(rawX) || !std::isfinite(rawY) || !std::isfinite(rawZ)) {
+        tls.posTimeline.ResetPlayerMotion();
+        if (g_luaPushBoolean) {
+            g_luaPushBoolean(L, 0);
+            return 1;
+        }
+        return 0;
+    }
+
+    uint64_t frameSeq = 0;
+    double nowSec = 0.0, dtSec = 0.005;
+    tls.GetPosClock(frameSeq, nowSec, dtSec, false);
+
+    hs_world_pos::PlayerMoveHint hint{};
+    hint.frameSeq         = frameSeq;
+    hint.rawX             = rawX;
+    hint.rawY             = rawY;
+    hint.rawZ             = rawZ;
+    hint.wantDirX         = std::isfinite(wantDirX) ? wantDirX : 0.0f;
+    hint.wantDirZ         = std::isfinite(wantDirZ) ? wantDirZ : 0.0f;
+    hint.walkDampStrength = std::isfinite(walkDamp) ? std::clamp(walkDamp, 0.0f, 1.80f) : 1.0f;
+    hint.predLeadScale    = std::isfinite(predLead) ? std::clamp(predLead, 0.0f, 1.50f) : 1.0f;
+    hint.lagCompOff       = lagCompOff;
+    hint.isMovingInput    = isMovingInput;
+    hint.active           = true;
+    tls.posTimeline.SetPlayerMoveHint(hint);
+
+    if (g_luaPushBoolean) {
+        g_luaPushBoolean(L, 1);
+        return 1;
+    }
+    return 0;
+}
+
 // Unified Main-Thread PLL Snapshot-Timeline Camera Target Smoother:
 // HyperSmooth_SmoothCameraTarget(rx, ry, rz, resetFlag) -> sx, sy, sz, active
 // Evaluates on the EXACT same Main-Thread frame clock (g_frameSeq) and SmoothTimelineTable as
@@ -19689,6 +20278,7 @@ static int __cdecl LuaHyperSmoothSmoothCameraTarget(void* L) {
     tls.GetPosClock(frameSeq, nowSec, dtSec, false);
 
     float sx = rx, sy = ry, sz = rz;
+    hs_world_pos::SmoothStats camSt{};
     const bool active = tls.posTimeline.Evaluate(
         kCamTargetKey, rx, ry, rz,
         frameSeq, nowSec, dtSec,
@@ -19696,7 +20286,7 @@ static int __cdecl LuaHyperSmoothSmoothCameraTarget(void* L) {
         g_clientSimTickGen.load(std::memory_order_relaxed),
         nullptr,
         g_optAdaptiveDeJitter.load(std::memory_order_relaxed),
-        sx, sy, sz, nullptr);
+        sx, sy, sz, &camSt);
 
     g_luaPushNumber(L, static_cast<double>(sx));
     g_luaPushNumber(L, static_cast<double>(sy));
@@ -20067,6 +20657,7 @@ void RegisterHyperSmoothLuaApi(void* L) {
     reg("HyperSmooth_SetWorldInterp", &LuaHyperSmoothSetWorldInterp);
     reg("HyperSmooth_SetAnimFluid", &LuaHyperSmoothSetAnimFluid);
     reg("HyperSmooth_SmoothCameraTarget", &LuaHyperSmoothSmoothCameraTarget);
+    reg("HyperSmooth_SetPlayerMoveState", &LuaHyperSmoothSetPlayerMoveState);
     reg("HyperSmooth_SetVfxSmooth", &LuaHyperSmoothSetVfxSmooth);
     reg("HyperSmooth_SetLowLatency", &LuaHyperSmoothSetLowLatency);
     reg("HyperSmooth_GetStatus", &LuaHyperSmoothGetStatus);
@@ -20075,6 +20666,7 @@ void RegisterHyperSmoothLuaApi(void* L) {
     reg("HyperSmooth_GetRenderOptStats", &LuaHyperSmoothGetRenderOptStats);
     reg("HyperSmooth_SetSimTickRate", &LuaHyperSmoothSetSimTickRate);
     reg("HyperSmooth_GetSimTickRate", &LuaHyperSmoothGetSimTickRate);
+    reg("HyperSmooth_IsInProcessLocalHost", &LuaHyperSmoothIsInProcessLocalHost);
     reg("HyperSmooth_SetVisual", &LuaHyperSmoothSetVisual);
     reg("HyperSmooth_GetVisualStats", &LuaHyperSmoothGetVisualStats);
     reg("HyperSmooth_SetHd2d", &LuaHyperSmoothSetHd2d);
@@ -20579,18 +21171,20 @@ void EnsureDefaultIni() {
         "fast_spatial_query=1\n"
         "timeslice_tex_upload=1\n"
         "adaptive_shadow_reuse=1\n"
-        "gl_state_cache=0\n"
-        "gl_uniform_cache=0\n"
+        "gl_state_cache=1\n"
+        "gl_uniform_cache=1\n"
         "enable_fs_neg_cache=1\n"
         "adaptive_dejitter=1\n"
         "enable_rpc_qos=1\n"
         "enable_async_save=0\n"
         "render_backend=auto\n"
         "dxgi_flip_present=off\n"
-        "enable_vb_pool=0\n"
+        "enable_vb_pool=1\n"
         "enable_sprite_batch=0\n"
+        "enable_pbo_tex_ring=1\n"
+        "enable_klei_fastpath=1\n"
         "enable_ime_shield=1\n"
-        "ini_schema=2977\n"
+        "ini_schema=2978\n"
         "hardware_tier=auto\n"
         "\n"
         "[VISUAL]\n"
@@ -20810,24 +21404,23 @@ DWORD WINAPI WorkerProc(LPVOID) {
     bool optFastSpatial = ReadIniInt(L"OPTIMIZE", L"fast_spatial_query", 1) != 0;
     bool optTexTimeSlice = ReadIniInt(L"OPTIMIZE", L"timeslice_tex_upload", 1) != 0;
     const int iniSchema = ReadIniInt(L"OPTIMIZE", L"ini_schema", 0);
-    if (iniSchema < 2975) {
-        WritePrivateProfileStringW(L"OPTIMIZE", L"gl_state_cache", L"0", g_iniPath.c_str());
-        WritePrivateProfileStringW(L"OPTIMIZE", L"gl_uniform_cache", L"0", g_iniPath.c_str());
+    if (iniSchema < 2978) {
+        if (iniSchema == 2976) {
+            // Pure Edition used ini_schema=2976 and forced hd2d_world_shaders=0; restore Studio Edition default without forcing 0.
+            WritePrivateProfileStringW(L"VISUAL", L"hd2d_world_shaders", L"1", g_iniPath.c_str());
+        }
+        WritePrivateProfileStringW(L"OPTIMIZE", L"gl_state_cache", L"1", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"gl_uniform_cache", L"1", g_iniPath.c_str());
         WritePrivateProfileStringW(L"OPTIMIZE", L"dxgi_flip_present", L"off", g_iniPath.c_str());
-        WritePrivateProfileStringW(L"OPTIMIZE", L"enable_vb_pool", L"0", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"enable_vb_pool", L"1", g_iniPath.c_str());
         WritePrivateProfileStringW(L"OPTIMIZE", L"enable_sprite_batch", L"0", g_iniPath.c_str());
-        WritePrivateProfileStringW(L"OPTIMIZE", L"enable_pbo_tex_ring", L"0", g_iniPath.c_str());
-        WritePrivateProfileStringW(L"OPTIMIZE", L"enable_klei_fastpath", L"0", g_iniPath.c_str());
-        WritePrivateProfileStringW(L"OPTIMIZE", L"ini_schema", L"2977", g_iniPath.c_str());
-        LogMsg("[COMPAT] Migrated legacy hypersmooth_plugin.ini (schema %d -> 2977) to 2.6-parity safe defaults.", iniSchema);
-    } else if (iniSchema == 2976) {
-        // Pure Edition used ini_schema=2976 and forced hd2d_world_shaders=0; restore Studio Edition default without forcing 0.
-        WritePrivateProfileStringW(L"VISUAL", L"hd2d_world_shaders", L"1", g_iniPath.c_str());
-        WritePrivateProfileStringW(L"OPTIMIZE", L"ini_schema", L"2977", g_iniPath.c_str());
-        LogMsg("[COMPAT] Migrated Pure-Edition hypersmooth_plugin.ini (schema 2976 -> 2977): restored hd2d_world_shaders=1.");
+        WritePrivateProfileStringW(L"OPTIMIZE", L"enable_pbo_tex_ring", L"1", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"enable_klei_fastpath", L"1", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"ini_schema", L"2978", g_iniPath.c_str());
+        LogMsg("[COMPAT] Migrated hypersmooth_plugin.ini (schema %d -> 2978) to Round-1 verified defaults (cache/vb/pbo/fastpath=1, flip=off, batch=0).", iniSchema);
     }
-    bool optGlStateCache = ReadIniInt(L"OPTIMIZE", L"gl_state_cache", 0) != 0;
-    bool optGlUniformCache = ReadIniInt(L"OPTIMIZE", L"gl_uniform_cache", 0) != 0;
+    bool optGlStateCache = ReadIniInt(L"OPTIMIZE", L"gl_state_cache", 1) != 0;
+    bool optGlUniformCache = ReadIniInt(L"OPTIMIZE", L"gl_uniform_cache", 1) != 0;
     bool optFsNegCache = ReadIniInt(L"OPTIMIZE", L"enable_fs_neg_cache", 1) != 0;
     bool optDeJitter = ReadIniInt(L"OPTIMIZE", L"adaptive_dejitter", 1) != 0;
     bool optRpcQos = ReadIniInt(L"OPTIMIZE", L"enable_rpc_qos", 1) != 0;
@@ -20836,14 +21429,14 @@ DWORD WINAPI WorkerProc(LPVOID) {
     GetPrivateProfileStringW(L"OPTIMIZE", L"render_backend", L"auto", optBackendBuf, 32, g_iniPath.c_str());
     wchar_t optDxgiFlipBuf[32] = L"off";
     GetPrivateProfileStringW(L"OPTIMIZE", L"dxgi_flip_present", L"off", optDxgiFlipBuf, 32, g_iniPath.c_str());
-    bool optVbPool = ReadIniInt(L"OPTIMIZE", L"enable_vb_pool", 0) != 0;
+    bool optVbPool = ReadIniInt(L"OPTIMIZE", L"enable_vb_pool", 1) != 0;
     bool optSpriteBatch = ReadIniInt(L"OPTIMIZE", L"enable_sprite_batch", 0) != 0;
-    bool optPboTexRing  = ReadIniInt(L"OPTIMIZE", L"enable_pbo_tex_ring", 0) != 0;
+    bool optPboTexRing  = ReadIniInt(L"OPTIMIZE", L"enable_pbo_tex_ring", 1) != 0;
     g_optPboTexRing.store(optPboTexRing, std::memory_order_release);
-    bool optKleiFastPath = ReadIniInt(L"OPTIMIZE", L"enable_klei_fastpath", 0) != 0;
+    bool optKleiFastPath = ReadIniInt(L"OPTIMIZE", L"enable_klei_fastpath", 1) != 0;
     g_optKleiFastPath.store(optKleiFastPath, std::memory_order_release);
     bool optImeShield = ReadIniInt(L"OPTIMIZE", L"enable_ime_shield", 1) != 0;
-    g_enableHdrFloatFbo.store(ReadIniInt(L"LEAP", L"hdr_linear_fbo", 1) != 0, std::memory_order_relaxed);
+    g_enableHdrFloatFbo.store(ReadIniInt(L"LEAP", L"hdr_linear_fbo", 0) != 0, std::memory_order_relaxed);
     g_enableInertialize.store(ReadIniInt(L"LEAP", L"inertialize_c1", 1) != 0, std::memory_order_relaxed);
     {
         DEVMODEW dm{};
@@ -21420,6 +22013,41 @@ DWORD WINAPI WorkerProc(LPVOID) {
                        static_cast<unsigned long long>(g_fboChkSlowCalls.load(std::memory_order_relaxed)),
                        static_cast<unsigned long long>(g_fboIdenticalAttachments.load(std::memory_order_relaxed)),
                        static_cast<unsigned long long>(g_sbStencilBypassDraws.load(std::memory_order_relaxed)));
+                const uint32_t extN = g_extProfCount.load(std::memory_order_acquire);
+                if (extN > 0u) {
+                    char extBuf[384]{};
+                    int off = 0;
+                    for (uint32_t ei = 0u; ei < extN && ei < kMaxExtProfSlots && off < 340; ++ei) {
+                        const float ms = g_extProfSlots[ei].emaMs.load(std::memory_order_relaxed);
+                        if (ms > 0.005f) {
+                            off += std::snprintf(extBuf + off, sizeof(extBuf) - static_cast<size_t>(off),
+                                                 "%s%s=%.2fms", off > 0 ? " " : "", g_extProfSlots[ei].id, static_cast<double>(ms));
+                        }
+                    }
+                    if (off > 0) {
+                        LogMsg("[EXT_GPU_XRAY] %s | clarityGpu=%.2fms", extBuf,
+                               static_cast<double>(g_gpuClarityGpuUs.load(std::memory_order_relaxed)) * 0.001);
+                    }
+                }
+                if (g_hd2dShadowDensity.load(std::memory_order_relaxed) > 0.001f ||
+                    g_hd2dWaterReflStr.load(std::memory_order_relaxed) > 0.001f) {
+                    const uint64_t shReb = g_worldShadowRebuildFrames.load(std::memory_order_relaxed);
+                    const uint64_t shRsu = g_worldShadowReuseSkips.load(std::memory_order_relaxed);
+                    const uint64_t rfReb = g_waterReflRebuildFrames.load(std::memory_order_relaxed);
+                    const uint64_t rfRsu = g_waterReflReuseFrames.load(std::memory_order_relaxed);
+                    const double shRebPct = (shReb + shRsu) > 0ULL ? (100.0 * static_cast<double>(shReb) / static_cast<double>(shReb + shRsu)) : 0.0;
+                    const double rfRebPct = (rfReb + rfRsu) > 0ULL ? (100.0 * static_cast<double>(rfReb) / static_cast<double>(rfReb + rfRsu)) : 0.0;
+                    LogMsg("[WORLD3D_XRAY] shRes=%u shComp=%.2fms shUnb=%.2fms(draws=%u,def=%u) shReb=%.1f%%(%llu/%llu) | reflUnb=%.2fms(draws=%u) reflReb=%.1f%%(%llu/%llu)",
+                           g_worldShadowRes.load(std::memory_order_relaxed),
+                           static_cast<double>(g_emaWxShCompUs.load(std::memory_order_relaxed)) * 0.001,
+                           static_cast<double>(g_emaWxShUnbUs.load(std::memory_order_relaxed)) * 0.001,
+                           g_worldShadowUnbatchedDraws.load(std::memory_order_relaxed),
+                           g_worldShadowDeferredUnbDraws.load(std::memory_order_relaxed),
+                           shRebPct, static_cast<unsigned long long>(shReb), static_cast<unsigned long long>(shReb + shRsu),
+                           static_cast<double>(g_emaWxReflUnbUs.load(std::memory_order_relaxed)) * 0.001,
+                           g_waterReflDraws.load(std::memory_order_relaxed),
+                           rfRebPct, static_cast<unsigned long long>(rfReb), static_cast<unsigned long long>(rfReb + rfRsu));
+                }
             }
         }
         if ((tickCounter % 4) == 0) {

@@ -2,108 +2,102 @@
   <strong>简体中文</strong> | <a href="README_EN.md">English</a>
 </p>
 
-# DST HyperShade — 240FPS & Visual Engine（原 DST HyperSmooth）
+# DST HyperShade — 《饥荒联机版》高帧丝滑 + 光影工坊版
 
-> **《饥荒联机版》（Don't Starve Together 64-bit）纯客户端旗舰级超帧性能引擎、独立渲染管线、视觉风格闭环与开放着色器底座**  
-> **Client-Only 240Hz Performance Engine, Native OpenGL Rendering Pipeline, Visual Closed-Loop (`HS1-`) & Open `HS_EXT_V1` Platform**  
-> 服务端套件（Windows `iphlpapi.dll` 与 Linux x86_64 `libhypercore.so`）请切换分支 👉 [`server-hypercore`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/tree/server-hypercore)（[Releases 下载](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases)）
->
-> *说明：对外品牌现升级为 **`HyperShade · 饥荒超帧与视觉引擎`**（简称 `HS`），内部目录 `dst_smooth_highfps`、已有 `HS1-` 分享码、玩家自存槽 `hypersmooth_slot_1..3.cfg` 与原生接口名均保持 100% 向后兼容。*
+> **一句话看懂**：让《饥荒联机版》突破 60 帧上限、告别走路卡顿和操作延迟，并且自带 **8 套可选手绘画风与真实光影**。  
+> **纯客户端生效**，进官方服/公共服完全安全；**默认进图仍是 100% 原版画面**，想开光影再点开，随时一键变回原版！  
+> **QQ 交流与反馈群**：`978808336`
 
 ---
 
-## 核心定位：四大支柱 × 玩家优先铁律
+## 仓库有 3 个版本，选哪个？（别下错分支）
 
-1. **画面流畅（240Hz Engine & Native GL）**
-   - **全场景 240Hz 同相补帧**：主世界/特效/UI 三通道 2D 骨骼、关延迟补偿世界坐标（含自适应 De-Jitter）、全引擎 VFX/旧版粒子、动态光源、动态地面影、跟拍镜头、`FollowText` 气泡与滚动面板。
-   - **Native OpenGL ES2 硬件直通 + 32MB 双轨 GPU VBPool + 2D 精灵/UI 多纹理合批**：自动探测硬件 OpenGL 支持并保留 D3D9 兜底，显著压低巨型基地与 Boss 爆发期的 Draw Call 与缓冲重建卡顿。
-   - **零争抢 RTSS 级稳帧 (`FrameLimiter::Wait`)** + **Async `libdeflate+Base64` 后台零堵帧存盘队列** + **`FastJson` / `FastDataDumper` / `FastAStar` / `libdeflate` 极速加载与单人本地建房加速** + **负向 Stat 缓存 (`fs_neg_cache.h`)**。
-2. **操作低延迟（Ultra-Low Latency & Causal RPC QoS）**
-   - **因果安全 3 通道 `RakNet::RPC4` QoS + 实时网络监控**：动态将社交/图鉴广播隔离至 Ch1/Ch2，确保战斗、走位、切装备、小体积 ModRPC 与含实体 ClientRPC 100% 独占 `Ch0 IMMEDIATE_PRIORITY`；500ms 实时采样真实 Ping/丢包率并直显 HUD。
-   - **D3D9Ex 硬件 1 帧低延迟队列 + 240Hz 边沿直发与急甩防漏 (`Ctrl+LMB` / WASD)** + **RakNet 零停顿事件唤醒**。
-3. **全参数 117 旋钮实时画质光影工坊 · 内置 6 套预设面板 · 事务级 `HS1-` 分享生态（默认 100% 原版纯净）**
-   - **内置 6 套官方实调「预设面板」（100% 原创调校 · 零第三方预设）**：在面板顶部或简易模式一键打开「预设面板」（或控制台 `c_hspreset()`），涵盖 **原版纯净 / 护眼高清 / 电影绘本 / 清透日系 / 篝火暖夜 / 林间晨雾**，点选即刻生效、可继续滑块微调、支持一键撤销。**原版纯净模式严格保持科雷原生 `0.25×` BloomSampler 采样，魔光护符/火把/萤火虫亮度与无 Mod 原版 100% 一致，不附加任何视觉效果。**
-   - **一楼 · 单 Pass 全自由电影后处理**：BCAS Pro 双边锐化、手绘墨线反卷积、AURA 防白边光晕、高分辨率边缘/地皮微纹理增强、电影调色、ASC CDL（Slope/Offset/Power）、多级辉光金字塔/丁达尔光束、动态胶片颗粒、8-bit TPDF 防色带抖动，以及完全独立可逆的原版滤镜接管（理智色/扭曲/积雪上限/沙尘暴）。
-   - **二楼 & 三楼 · 原生 C++ 独立世界空间渲染管线**：
-     - **世界空间独立 ShadowMask FBO 流体阴影 + 360° 多光源篝火/提灯动态投影**：最多 3 盏近场火源实时径向投影、雨雪四季衰减、满月冷蓝影、黄昏火影门控、低矮杂物影过滤、闪电/瞬光动态影，以及无重影原版脚底圆影自动隐藏/还原；
-     - **沿岸真·平面水面倒影（M3）+ PBR 立体海洋光学 + 体积光雾**：内陆/洞穴 0 开销平面水面倒影、3 层解析法线 PBR 海浪/天空倒影/米氏碎金高光、林间/洞穴及可选全域基地 3D 水中木阳光柱、流动云影/树冠斑驳影与受光地雾/海界迷雾；
-     - **真·白名单植被微风与穿行拨草（M4）+ 无震动打击感 & 原生 VFX 氛围粒子**：严格标签白名单防建筑果冻、零镜头晃动卡肉前冲/物理落地碎屑火星、篝火升腾火星、空气光尘孢子与地皮脚步微尘；
-     - **崩溃侦探（Crash Detective）+ 双屏防甩出鼠标锁（M1 + M2）**：异常自动输出中英双语 `hypersmooth_crash_report.txt`（含模块+RVA 堆栈与 Lua Mod 归因），可选双屏鼠标锁在暂停/控制台/切屏/崩溃时 100% 自动释放。
-   - **严格三阶段事务分享码（`HS1-`）& 可读 JSON 预设库（`hypersmooth_presets.json`）**：支持可选 UTF-8 标题、CRC-16 校验与 Win32 一键复制剪贴板；导入严守 **「只读校验 → 原子应用 → 落盘」**，坏码/截断/越界绝不覆盖现有配置，并支持 **一键撤销导入** 与 3 个玩家自存槽。*（`HS1-` 保证参数配置与开关状态的精确复现；最终画面像素会受显卡驱动、分辨率、游戏场景与渲染后端影响。）*
-   - **视觉风格闭环（`Visual Closed-Loop` · 0 新增 DLL，内置于 `dinput8.dll`）**：
-     - 玩家复制任意游戏/电影/ReShade 截图（`Win+Shift+S` / `Ctrl+C` / 复制图片文件）后，在分享卡片点「吸取剪贴板截图」或输入 `c_hslook()`，后台线程经 Windows 原生剪贴板 + WIC 解码缩放（Native OpenGL 同步配合 `glBlitFramebuffer + PBO + glFenceSync` 非阻塞采样当前帧），自动区分**通用 Look Matching（跨游戏统计迁移）**与**同场景精确匹配（Robust Huber 逐点优化）**并附带分项置信度；
-     - 严格通过**能力白名单（Capability Whitelist）**仅映射到 HyperShade 自有且稳定可控的渲染管线参数，一键输出可复现参数状态、可继续微调、可一键撤销的 `HS1-` 分享码；
-     - 不读取、不解析、不复制任何第三方 Mod 的着色器、素材或代码，仅从用户提供的图像提取视觉统计特征生成自有参数预设，从工程上显著降低知识产权风险（但不构成法律结论）。
-4. **开放标准：`HS_EXT_V1` 标准 Shader 扩展接口 + 硬件 GPU 实时计费**
-   - **兼容标准，而不是兼容每一个模组**：第三方开发者只需编写纯数学 `.frag`（`vec4 hs_main(vec2 uv, vec4 color)`）并用 [tools/hs_pack_shader.py](tools/hs_pack_shader.py) 一键打包校验为 `.ksh`，在 `modmain.lua` 通过 `GLOBAL.HyperSmooth.RegisterPlugin(spec)` 声明式注册，即可自动获得：
-     - 6 阶段确定性渲染图排序（`PRE_BLOOM → BLOOM → POST_BLOOM → COLOR_GRADE → POST_SHARPEN → FINAL_FX`）与互斥组仲裁；
-     - 共享昼夜/日晷/雨雪/洞穴/理智/相机上下文总线（`HS_CTX_TIME/SUN/ENV/CAM`）；
-     - 侧栏 **Tab 8「扩展」自动生成实时滑块**、一键总旁路、单插件异常熔断隔离；
-     - **`dinput8.dll` 4 帧异步 `GL_TIME_ELAPSED` 硬件 GPU 耗时计费（ms，0 管线停顿）** 与 `hypersmooth_presets.json` 自动持久化。
-   - 详见开发者规范 [docs/HS_EXT_V1_SPEC.md](docs/HS_EXT_V1_SPEC.md) 与官方可加载参考插件模组 [sdk/example_hs_crt_vintage/](sdk/example_hs_crt_vintage/)。
+| 版本 | 对应分支 | 适合谁？ | 简单特点 |
+| :--- | :--- | :--- | :--- |
+| **标准纯净版** | 👉 [`main`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/tree/main) | **只想要高帧流畅、完全不想改任何画面**的玩家 | 0 光影改动、不碰游戏渲染管线、最稳最省心 |
+| **光影工坊版（你当前在这里）** | **`studio-edition`** | **想要高帧流畅 + 关预测走路防卡顿 + 双阻尼手感 + 可选光影画风**的玩家 | 内含最新 v3.0.0 全部修复、8 套手绘画风、真实阴影与水面反光 |
+| **专服加速版** | 👉 [`server-hypercore`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/tree/server-hypercore) | **自己租服务器/开联机专服的服主** | 大基地服务端防卡顿，支持和客户端联动真 60Hz |
 
 ---
 
-## 全自动双语支持 / Auto-Locale Bilingual UI
+## 快速直达（最新测试版快照）
 
-- 开机自动识别科雷官方语言（`zh` / `zhr` / `zht` 显示简体中文，英语及其他语言自动显示 English），并兜底兼容第三方汉化包。
-- 局内支持零重启实时中英互切（侧栏语言切换或控制台 `c_hshud("zh" | "en" | "auto")`），同步覆盖简易/专业双模式、6 套预设面板、117 项旋钮、分享与视觉闭环卡片、Tab 8 扩展插件、`设置 -> 控制` 热键页与右上角 HUD。
-
----
-
-## 玩家安装与更新指南 / Player Installation
-
-### 第一步：安装 / 更新客户端 Mod
-- **Steam 创意工坊**：订阅并启用 **HyperShade · 饥荒超帧与视觉引擎（原 HyperSmooth）**（或将压缩包内 `mods/dst_smooth_highfps` 复制至游戏 `mods/dst_smooth_highfps`）。
-
-### 第二步：安装 / 更新 `bin64/dinput8.dll`（工坊不会自动更新 DLL，大版本升级请务必同步；亦可通过 `DNH` 伴侣自动拉取）
-- **方式 A（推荐 · 一键安装/更新）**：
-  1. 下载并解压最新版 `DST_HyperShade_v2.9.7-beta1_Release.zip`；
-  2. 先关闭饥荒游戏，双击根目录的 **`一键安装与更新.bat`**，按提示回车即自动完成路径识别、旧版备份、新版覆盖与 SHA-256 校验（选 `2` 可一键彻底卸载恢复纯净原版）。
-- **方式 B（手动安装）**：
-  1. 将 `bin64/dinput8.dll` 复制到 `<Don't Starve Together>/bin64/`（与 `dontstarve_steam_x64.exe` 同目录）；
-  2. 进图按面板快捷键（或输入 `c_hsmenu()`），看到顶部绿条 `● 原生引擎已连接 v2.9.7（3D 光影可用）` 即全部就绪。
-
-> **兼容提示**：
-> - **`DontStarveLuaJIT2` (工坊 `3444078585`)**：自动识别并避让 `mimalloc lua_newstate`，零冲突开箱即用。
-> - **独立版 `DST-BCAS-Studio`**：自动检测 `BCAS_State` 并优雅让位后处理与原生光影，互不覆盖。
-> - **驱动级安全护盾**：内置 `glShaderSource` 空指针拦截，防止畸形第三方 `.ksh` 触发 OpenGL 驱动闪退。
+- **最新压缩包直接下载**：👉 [`版本快照/DST_HyperShade_v3.0.0_群内测试包.zip`](版本快照/DST_HyperShade_v3.0.0_群内测试包.zip)（仅 `1.01 MB`，内置一键安装/卸载工具，**不含高清材质包**）
+- **这次改了啥 & 后续计划**：👉 [`更新日志与路线.md`](更新日志与路线.md)（英文版：[`CHANGELOG_AND_ROADMAP_EN.md`](CHANGELOG_AND_ROADMAP_EN.md)）
 
 ---
 
-## 局内常用指令 / In-Game Console Commands
+## 装完能明显感受到哪些变化？
 
-- `c_hsmenu()`：打开/关闭实时画质光影工坊侧栏（简易模式 / 专业模式 / 预设面板，亦可在 `设置 -> 控制` 底部录制任意快捷键或鼠标侧键）
-- `c_hspreset()` / `c_hspreset(1..6 | "id")`：查看或一键切换 6 套官方实调预设（`vanilla` / `eyecare_hd` / `storybook` / `crisp_daylight` / `cozy_firelight` / `misty_canopy`）
-- `c_hsshare("方案名")` / `c_hsshare("HS1-...")`：导出并复制带标题的分享码 / 事务校验并安全导入分享码
-- `c_hslook()` / `c_hslook("general"|"exact"|"frame"|"caps"|"undo")`：视觉风格闭环（从剪贴板截图/图片或同帧画面拟合自有管线参数生成 `HS1-` 分享码 / 查看能力白名单 / 一键撤销）
-- `c_hsjson("save"|"load"|"reload"|"list", "名称")`：管理 `hypersmooth_presets.json` 人类可读批量方案库
-- `c_hsext()` / `c_hsext("bypass", true|false)`：查看 `HS_EXT_V1` 第三方扩展插件状态、GPU 耗时与一键总旁路
-- `c_hsclip()` / `c_hsvisual()` / `c_hslatency()` / `c_hsopt("off")` / `c_hshud("simple"|"detail"|"zh"|"en"|"auto")`
+1. **画面真高帧，而且帧率更稳**
+   - 突破饥荒原版 60 帧上限，自动匹配你的显示器刷新率（120 / 144 / 165 / 240Hz 都能跑满），人物动作、影子、火光、粒子、开背包全部一起变顺滑。
+   - 减少跑图和基地里的突然掉帧卡顿，进存档和存档保存也更快。
+2. **关「行为预测」走路也不再一卡一卡，手感带丝滑阻尼**
+   - 打 Boss 关掉「行为预测」时，走路不再一顿一顿、按键更跟手，撞墙不会穿模回弹，人物/影子/光源/镜头严格同步不劈叉。
+   - 走路起步、急停、转向，以及镜头跟随、按 `Q/E` 旋转、滚轮缩放，都自带柔和的阻尼丝滑感。
+   - 自己开**单人无洞穴档**时默认按真 60Hz 运行更跟手；去公共服或带洞穴房间自动保持原版 30Hz，绝不乱改。
+3. **8 套原创手绘画风随时秒切（默认 100% 原版画面）**
+   - 进档默认和没装光影一模一样，不强迫你用滤镜。
+   - 想换口味时点右上角 **`[画质工坊]`**，可在 8 套画风里直接点选、实时看效果，切错了还能一键撤销：
+     - `1. 原版纯净`（0 改动基线）｜`2. 护眼高清`（原版配色，更清晰不累眼）
+     - `3. 官方手绘重制`（去暗提亮、自然长影）｜`4. 清爽晨光`（清晨微风透亮长影）
+     - `5. 明快简雅`（**主力推荐**：干净明亮、零雾零暗角）｜`6. 吉卜力水彩`（治愈绘本、斑驳树影与水面倒影）
+     - `7. 哥特版画`（暗黑童话浓墨风）｜`8. 幻月暖夜`（石墙真正挡火光，夜晚和洞穴更舒服）
+4. **能抄别人作业，也能防切屏失灵**
+   - 支持把你调好的画风生成一串 `HS1-` 分享码发给朋友一键导入；也支持截图吸色自动帮你配一套接近的画风。
+   - 自带中文输入法防抢键（打怪不再按不出 WASD，打字自动恢复）、可选双屏防甩出鼠标锁、以及崩溃自动写中文排查报告。
 
 ---
 
-## 安全性与开源构建 / Safety & Build
+## 30 秒傻瓜安装与卸载
 
-- **零磁盘篡改与严格隔离**：完整无锁透传 `System32\dinput8.dll` 全部 6 个导出函数；严格按进程名隔离，仅在 `dontstarve_steam(_x64).exe` / `dontstarve_rail(_x64).exe` 生效；全部跳板执行 W^X 只读固化 (`PAGE_EXECUTE_READ`)，61/61 AOB 签名具备 Fail-Closed 熔断保护。
-- **纯开源构建与验证**：
-  - 原生 DLL：`tools/build_native.ps1`（Zig `x86_64-windows-gnu`, `-std=c++20 -O3`，纯 UCRT 零外部运行库依赖）+ `python tools/test_redteam_client.py` + `tools/test_redteam_client.exe`（41/41）+ `tools/test_world_shadow_gpu.exe`（13/13 Native OpenGL + ANGLE D3D9 双后端实机 GPU 校验）+ `tools/test_gpu_clarity.exe`（4/4 GPU Compute 清晰度验证）
-  - 着色器包：`python tools/build_shaders.py`（74/74 原版与模组 `.ksh` 二进制逐字节校验 + 实机 OpenGL 编译验证）
-  - Lua 回归：`python tools/test_client_lua_v24.py`（真实 64 位 DST Lua 5.1 虚拟机 35/35 全链路自动化测试，含 3,141 控件压力乱点 0 报错）
+### 安装步骤
+1. 下载 [`版本快照/DST_HyperShade_v3.0.0_群内测试包.zip`](版本快照/DST_HyperShade_v3.0.0_群内测试包.zip)，**先完整解压到一个普通文件夹**（别在压缩软件里直接双击！）。
+2. 完全关闭《饥荒联机版》。
+3. 双击 **`一键安装与更新.bat`** → 输入 **`1`** 按回车，看到绿色成功提示就行。
+4. 打开游戏 →「模组」→「客户端模组」→ 勾选启用本本地模组。
+   - ⚠️ **重要**：如果你之前在 Steam 创意工坊订阅过旧版同款模组，请取消勾选工坊旧版，别同时开两个！
+
+### 一键卸载恢复原版
+随时再双击 **`一键安装与更新.bat`** → 输入 **`2`** 按回车，几秒恢复纯原版，绝不动你的存档和其他模组。
 
 ---
 
-## 技术溯源、独立演进与开源授权 / Provenance & Licensing
+## 几个顺手的局内命令（按 `~` 打开控制台，不敲也完全能用）
 
-本项目公开留存完整的**技术来源文献映射**、**Git 独立演进记录与实机验证套件**，以及**第三方代码/依赖库/素材授权台账**：
+| 命令 | 作用 |
+| :--- | :--- |
+| `c_hsmenu()` | 打开 / 关闭右侧画质光影面板（也可以直接点屏幕右上角 `[画质工坊]`） |
+| `c_hspreset(1)` ~ `c_hspreset(8)` | 一键切换 8 套预设（`1` 立刻变回原版纯净，`5` 切明快简雅） |
+| `c_hsopt('walkdamp', 1)` | 调走路阻尼手感（`0` 关闭，`1` 默认，范围 `0 ~ 1.5`） |
+| `c_hsopt('camdamp', 1)` | 调镜头阻尼手感（`0` 关闭，`1` 默认，范围 `0 ~ 1.5`） |
+| `c_hsopt('predlead', 1)` | 调关预测时的起步跟手微提前量（`0` 关闭，`1` 默认，范围 `0 ~ 1.5`） |
+| `c_hs60()` | 仅单人无洞穴档可用：手动切换 60Hz / 30Hz（进公服自动禁用） |
+| `c_hshud('zh' \| 'en')` | 局内零重启实时切换中文 / 英文界面 |
 
-- **技术来源与独立开发演进白皮书**：[`docs/PROVENANCE_AND_ARCHITECTURE.md`](docs/PROVENANCE_AND_ARCHITECTURE.md)（[English Version](docs/PROVENANCE_AND_ARCHITECTURE_EN.md)）
-  - 完整列出原生世界空间正交 ShadowMask FBO（SIGGRAPH 1978/2005 PCSS + SPIE 1993 蓝噪声）、平面水面倒影、Dual-Kawase/Karis 泛光、ACES/CDL/TPDF、AZDO 合批环、PCHIP 流体骨骼等每一模块对应的公开论文、教材、规范及架构演进决策（ADR），且 v2.9.x 原生投影/倒影零 Lua 实体克隆。
-- **v4.0 架构演进路线图与跨界技术参考卷**：
-  - [`docs/V4_0_ARCHITECTURE_ROADMAP.md`](docs/V4_0_ARCHITECTURE_ROADMAP.md) —— 基于真机实测校准的 v4.0 分阶段演进蓝图（Phase 1 同上下文持久 PBO 上传环与双线程卡顿采样、Phase 2 驱动隐式同步消除与 SIMD 合批、Phase 3+ 保留态场景与次世代光影规划）；
-  - [`docs/research/REF_VOL1_FACTORIO_FFF.md`](docs/research/REF_VOL1_FACTORIO_FFF.md) —— 技术参考卷 Vol.1：《异星工厂》（Factorio FFF）百万实体与 2D 渲染底层架构映射；
-  - [`docs/research/REF_VOL2_4_SODIUM_FOLIA_POE2.md`](docs/research/REF_VOL2_4_SODIUM_FOLIA_POE2.md) —— 技术参考卷 Vol.2–Vol.4：Sodium / Iris / Folia / Minestom / 《流放之路 2》洁净室原理研究与 DST 全栈映射。
-- **第三方依赖、开源适配与素材授权台账**：[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) & [`LICENSE`](LICENSE)
-  - 静态链接库：`libdeflate v1.23`（MIT）、`mimalloc v2.1.7`（MIT）；
-  - MIT 开源项目致谢与引用边界：`DST-BCAS-Studio`（Copyright 2026 Nanmianyi / 楠眠已，MIT License，含独立版自动共存礼让）、`DST-KeyBind-UI`（rtk0c / liolok，MIT License）；
-  - 仓库分发的全部 `.ksh` / `.tex` / `.xml` / 蓝噪声表均由仓内源码脚本 100% 确定性生成，不打包分发任何科雷官方受版权保护资源。
+---
+
+## 常见问题（FAQ）
+
+- **问：进官方公共服、朋友房间安全吗？会被封号吗？**  
+  安全。这是纯客户端优化与画面表现引擎，不修改游戏数值、不作弊，联机公共服完全保持原版 30Hz 同步规则。
+- **问：为什么压缩包里没有高清材质包？**  
+  材质包体积大且独立维护，本仓库只放程序引擎和客户端模组，保持 1MB 轻量下载。
+- **问：和 `LuaJIT2`（工坊 3444078585）冲突吗？**  
+  不冲突，程序会自动识别并避让，可以直接一起开。
+- **问：装完进图觉得太花/掉帧/画面不对劲怎么办？**  
+  先按 `~` 输入 `c_hspreset(1)` 切回「原版纯净」看是不是正常；如果只想纯高帧完全不要任何光影改动，建议直接换用 [`main` 标准纯净版](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/tree/main)。遇到 Bug 欢迎带着 `bin64/dst_fps_plugin.log` 进 QQ 群 `978808336` 反馈！
+
+---
+
+## 仓库目录一览 & 给开发者看的文档
+
+- **`版本快照/`**：面向玩家打包好的最新版测试压缩包（直接下这个就行）
+- **`更新日志与路线.md` / `CHANGELOG_AND_ROADMAP_EN.md`**：人话版更新说明与后续计划
+- **`native_plugin/`**：原生 C++ 引擎源码（`dinput8.dll`，Zig 0.14 零外部运行库依赖编译：`tools/build_native.ps1`）
+- **`workshop_mod/dst_smooth_highfps/`**：客户端模组与着色器（打包脚本：`tools/build_shaders.py`）
+- **`sdk/` & `docs/`**：面向开发者的深度资料
+  - 远期底层架构蓝图：[`docs/V4_0_ARCHITECTURE_ROADMAP.md`](docs/V4_0_ARCHITECTURE_ROADMAP.md)
+  - 第三方着色器扩展规范：[`docs/HS_EXT_V1_SPEC.md`](docs/HS_EXT_V1_SPEC.md) & [`sdk/example_hs_crt_vintage/`](sdk/example_hs_crt_vintage/)
+  - 技术溯源与独立演进记录：[`docs/PROVENANCE_AND_ARCHITECTURE.md`](docs/PROVENANCE_AND_ARCHITECTURE.md)（[English](docs/PROVENANCE_AND_ARCHITECTURE_EN.md)）
+  - 开源授权与第三方致谢：[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) & [`LICENSE`](LICENSE)

@@ -9,9 +9,10 @@
 *.log
 *.ini
 
-# Third-party downloaded source & release archives
+# Third-party downloaded source & local build outputs (repo snapshots live in 版本快照/)
 third_party/
 release/
+release_pure/
 
 # Local scratch scripts & OS junk
 dst_fps_test.py
