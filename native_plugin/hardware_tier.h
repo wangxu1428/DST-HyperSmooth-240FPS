@@ -208,10 +208,12 @@ inline TierBudget ComputeTierBudget(HardwareTier tier, const HardwareCaps& caps)
             break;
 
         case HardwareTier::Unleashed:
-            b.vbPoolMaxBytes         = 256u * 1024u * 1024u;
-            b.vbPoolMaxCount         = 4096u;
-            b.vbPoolIdleEvictFrames  = 7200u;
-            b.spriteShadowCacheBytes = 256u * 1024u * 1024u;
+            // Begin with a modest retained cache; live high-water measurements can
+            // justify raising the elastic cap later without retaining it at startup.
+            b.vbPoolMaxBytes         = 64u * 1024u * 1024u;
+            b.vbPoolMaxCount         = 1024u;
+            b.vbPoolIdleEvictFrames  = 1800u;
+            b.spriteShadowCacheBytes = 64u * 1024u * 1024u;
             b.animShedL1Us           = 6000.0;
             b.animShedL2Us           = 12000.0;
             b.animShedL1Ents         = 3500u;

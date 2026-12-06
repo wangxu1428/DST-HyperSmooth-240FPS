@@ -19,10 +19,11 @@ static constexpr size_t kTableCap  = 16384; // must be power of 2
 static constexpr size_t kMaxPathLen = 512;
 
 struct Entry {
-    uint64_t h1        = 0;
-    uint64_t h2        = 0;
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
     uint64_t expireQpc = 0;
-    uint32_t epoch     = 0;
+    uint64_t epoch = 0;
+    wchar_t path[kMaxPathLen + 1]{};
 };
 
 static inline wchar_t ToLowerNorm(wchar_t c) {
@@ -189,77 +190,124 @@ inline bool IsCacheableReadOnlyAssetPathA(const char* rawPath,
     return IsCacheableReadOnlyAssetPath(wbuf, outH1, outH2);
 }
 
+inline bool NormalizeCachePath(const wchar_t* rawPath, wchar_t out[kMaxPathLen + 1], uint64_t* outH1 = nullptr, uint64_t* outH2 = nullptr) noexcept {
+    uint64_t ignored1 = 0, ignored2 = 0;
+    if (!IsCacheableReadOnlyAssetPath(rawPath, &ignored1, &ignored2)) return false;
+    wchar_t full[kMaxPathLen + 1]{};
+#ifdef _WIN32
+    const DWORD n = GetFullPathNameW(rawPath, static_cast<DWORD>(kMaxPathLen + 1), full, nullptr);
+    if (n == 0 || n > kMaxPathLen) return false;
+#else
+    size_t n = 0;
+    while (rawPath[n] && n < kMaxPathLen) { full[n] = rawPath[n]; ++n; }
+    if (rawPath[n]) return false;
+#endif
+    size_t len = 0;
+    for (; full[len]; ++len) {
+        if (len >= kMaxPathLen) return false;
+        out[len] = ToLowerNorm(full[len]);
+    }
+    if (len == 0) return false;
+    out[len] = L'\0';
+    uint64_t h1 = 14695981039346656037ULL, h2 = 0x9E3779B97F4A7C15ULL;
+    for (size_t i = 0; i < len; ++i) {
+        const uint64_t ch = static_cast<uint16_t>(out[i]);
+        h1 = (h1 ^ ch) * 1099511628211ULL;
+        h2 ^= ch + 0x9E3779B97F4A7C15ULL + (h2 << 6) + (h2 >> 2);
+        h2 *= 0xBF58476D1CE4E5B9ULL;
+    }
+    h1 |= 1ULL;
+    if (outH1) *outH1 = h1;
+    if (outH2) *outH2 = h2;
+    return true;
+}
+
 class NegativeStatCache {
 public:
 #ifdef _WIN32
     SRWLOCK lock = SRWLOCK_INIT;
 #endif
-    std::atomic<uint32_t> epoch{1};
-    Entry* slots = nullptr; // lazily heap-allocated on first Insert so DLL image stays compact & zero non-DST overhead!
-
+    std::atomic<uint64_t> epoch{1};
+    Entry* slots = nullptr;
     NegativeStatCache() = default;
-    ~NegativeStatCache() {
-        std::free(slots);
-        slots = nullptr;
-    }
+    ~NegativeStatCache() { std::free(slots); }
     NegativeStatCache(const NegativeStatCache&) = delete;
     NegativeStatCache& operator=(const NegativeStatCache&) = delete;
-
-    void InvalidateAll() {
+    struct MutationGuard {
+        NegativeStatCache* owner;
+        explicit MutationGuard(NegativeStatCache& c) noexcept : owner(&c) { owner->InvalidateAll(); }
+        MutationGuard(const MutationGuard&) = delete;
+        MutationGuard& operator=(const MutationGuard&) = delete;
+        ~MutationGuard() { if (owner) owner->InvalidateAll(); }
+    };
+    MutationGuard BeginMutation() noexcept { return MutationGuard(*this); }
+    uint64_t CaptureEpoch() const noexcept { return epoch.load(std::memory_order_acquire); }
+    void InvalidateAll() noexcept {
+#ifdef _WIN32
+        AcquireSRWLockExclusive(&lock);
+#endif
         epoch.fetch_add(1, std::memory_order_release);
+#ifdef _WIN32
+        ReleaseSRWLockExclusive(&lock);
+#endif
     }
-
-    bool Lookup(uint64_t h1, uint64_t h2, uint64_t nowTick) {
-        const uint32_t curEp = epoch.load(std::memory_order_acquire);
-        const size_t base = static_cast<size_t>(h1) & (kTableCap - 1);
+    bool Lookup(const wchar_t* path, uint64_t nowTick) noexcept {
+        wchar_t normalized[kMaxPathLen + 1]{}; uint64_t h1 = 0, h2 = 0;
+        if (!NormalizeCachePath(path, normalized, &h1, &h2)) return false;
 #ifdef _WIN32
         AcquireSRWLockShared(&lock);
 #endif
+        const uint64_t ep = epoch.load(std::memory_order_acquire);
+        const size_t base = static_cast<size_t>(h1) & (kTableCap - 1);
         bool hit = false;
-        if (slots) {
-            for (size_t p = 0; p < 4; ++p) {
-                const Entry& e = slots[(base + p) & (kTableCap - 1)];
-                if (e.h1 == 0) break;
-                if (e.h1 == h1 && e.h2 == h2 && e.epoch == curEp && nowTick < e.expireQpc) {
-                    hit = true;
-                    break;
-                }
-            }
+        if (slots) for (size_t p = 0; p < 4; ++p) {
+            const Entry& e = slots[(base + p) & (kTableCap - 1)];
+            if (!e.h1) break;
+            if (e.h1 == h1 && e.h2 == h2 && e.epoch == ep && nowTick < e.expireQpc &&
+                std::wcscmp(e.path, normalized) == 0) { hit = true; break; }
         }
 #ifdef _WIN32
         ReleaseSRWLockShared(&lock);
 #endif
         return hit;
     }
-
-    void Insert(uint64_t h1, uint64_t h2, uint64_t nowTick, uint64_t ttlTicks) {
-        const uint32_t curEp = epoch.load(std::memory_order_acquire);
-        const uint64_t exp = nowTick + ttlTicks;
+    bool InsertIfEpoch(const wchar_t* path, uint64_t capturedEpoch, uint64_t nowTick,
+                       uint64_t ttlTicks = 15000, uint32_t observedError = 2) noexcept {
+        if (observedError != 2 && observedError != 3) return false; // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+        wchar_t normalized[kMaxPathLen + 1]{}; uint64_t h1 = 0, h2 = 0;
+        if (!NormalizeCachePath(path, normalized, &h1, &h2)) return false;
         const size_t base = static_cast<size_t>(h1) & (kTableCap - 1);
 #ifdef _WIN32
         AcquireSRWLockExclusive(&lock);
 #endif
-        if (!slots) {
-            slots = static_cast<Entry*>(std::calloc(kTableCap, sizeof(Entry)));
-        }
-        if (slots) {
-            Entry* target = &slots[base];
-            for (size_t p = 0; p < 4; ++p) {
-                Entry& e = slots[(base + p) & (kTableCap - 1)];
-                if (e.h1 == 0 || (e.h1 == h1 && e.h2 == h2) || e.epoch != curEp || e.expireQpc <= nowTick) {
-                    target = &e;
-                    break;
+        bool inserted = false;
+        if (capturedEpoch == epoch.load(std::memory_order_acquire)) {
+            if (!slots) slots = static_cast<Entry*>(std::calloc(kTableCap, sizeof(Entry)));
+            if (slots) {
+                Entry* target = nullptr;
+                for (size_t p = 0; p < 4; ++p) {
+                    Entry& e = slots[(base + p) & (kTableCap - 1)];
+                    if (!e.h1 || e.epoch != capturedEpoch || e.expireQpc <= nowTick ||
+                        (e.h1 == h1 && e.h2 == h2 && std::wcscmp(e.path, normalized) == 0)) { target = &e; break; }
+                }
+                if (target) {
+                    target->h1 = h1; target->h2 = h2;
+                    target->expireQpc = (UINT64_MAX - nowTick < ttlTicks) ? UINT64_MAX : nowTick + ttlTicks;
+                    target->epoch = capturedEpoch;
+                    std::wmemcpy(target->path, normalized, std::wcslen(normalized) + 1);
+                    inserted = true;
                 }
             }
-            target->h1 = h1;
-            target->h2 = h2;
-            target->expireQpc = exp;
-            target->epoch = curEp;
         }
 #ifdef _WIN32
         ReleaseSRWLockExclusive(&lock);
 #endif
+        return inserted;
     }
+    // Legacy hash-only API remains source-compatible but intentionally cannot hit/write
+    // because it cannot prove path identity or reject a stale observation.
+    bool Lookup(uint64_t, uint64_t, uint64_t) const noexcept { return false; }
+    void Insert(uint64_t, uint64_t, uint64_t, uint64_t) noexcept {}
 };
 
 } // namespace hs_fs_neg

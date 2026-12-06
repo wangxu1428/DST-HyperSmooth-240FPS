@@ -461,12 +461,21 @@ struct PoseCrossfadeSlot {
 
 class PoseCrossfadePool {
 public:
-    PoseCrossfadePool() : slots_(kPosePoolSlots) {
-        for (uint32_t i = 0; i < kPosePoolSlots; ++i) {
-            slots_[i].valid = 0;
-            slots_[i].blending = 0;
-            slots_[i].entity_key = 0;
-            slots_[i].last_ro_frame = nullptr;
+    PoseCrossfadePool() : slots_(kPosePoolSlots) { ResetInPlace(); }
+    ~PoseCrossfadePool() = default;
+
+    void ResetInPlace() noexcept {
+        for (auto& slot : slots_) {
+            slot.entity_key = 0;
+            slot.last_ro_frame = nullptr;
+            slot.seen_qpc = 0;
+            slot.blend_start_qpc = 0;
+            slot.blend_dur_sec = 0.0f;
+            slot.last_count = 0;
+            slot.blend_count = 0;
+            slot.valid = 0;
+            slot.blending = 0;
+            slot.has_axis_x = 0;
         }
     }
 
@@ -529,7 +538,9 @@ public:
                                   int64_t nowQpc,
                                   float durationSec,
                                   double animUnseenSec,
-                                  const float* curAxisX) {
+                                  const float* curAxisX,
+                                  int64_t frameEpochQpc = 0) {
+        if (frameEpochQpc != 0) nowQpc = frameEpochQpc;
         slot.blending = 0;
         if (durationSec < 0.005f || animUnseenSec > 0.10) return false;
         if (IsFacingFlipped(slot, curAxisX)) return false;
@@ -570,7 +581,9 @@ public:
                                    int64_t nowQpc,
                                    double qpcInvFreq,
                                    const float* curAxisX,
-                                   bool fastOnly) {
+                                   bool fastOnly,
+                                   int64_t frameEpochQpc = 0) {
+        if (frameEpochQpc != 0) nowQpc = frameEpochQpc;
         if (!slot.blending) return 0;
         if (fastOnly || !targetElems || nT == 0 || nT > kMaxPoseBones ||
             slot.blend_count == 0 || IsFacingFlipped(slot, curAxisX)) {
@@ -622,7 +635,9 @@ public:
                                 const AnimFrame& renderedFrame,
                                 bool isWritable,
                                 int64_t nowQpc,
-                                const float* curAxisX) {
+                                const float* curAxisX,
+                                int64_t frameEpochQpc = 0) {
+        if (frameEpochQpc != 0) nowQpc = frameEpochQpc;
         slot.seen_qpc = nowQpc;
         if (curAxisX) {
             slot.last_axis_x[0] = curAxisX[0];

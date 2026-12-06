@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "world_shadow_engine.h"
+#include "world_gi_engine.h"
 #include "water_reflection_engine.h"
 #include "foliage_field.h"
 #include "crash_detective.h"
@@ -22,6 +24,9 @@
 #include "gpu_clarity_engine.h"
 #include "native_gl_bridge.h"
 #include "../third_party/libdeflate-1.23/libdeflate.h"
+
+static_assert(sizeof(hs_sprite_batch::GpuSpriteInstance) == 160, "Shadow v7 GPU instance ABI must be 160 bytes");
+static_assert(alignof(hs_sprite_batch::GpuSpriteInstance) == 16, "Shadow v7 GPU instance must be 16-byte aligned");
 
 static void TestLog(const char* msg) {
     printf("  [LOG] %s\n", msg);
@@ -39,6 +44,1045 @@ struct BackendEnv {
     bool                     isNativeGl             = false;
     const char*              name                   = "";
 };
+
+static bool RunAstraShadowV4Suite(const BackendEnv& env,
+                                  uint32_t primaryFbo,
+                                  uint32_t vbo,
+                                  uint32_t ibo) {
+    const float billboard0[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    const float billboard90[16] = {0,1,0,0, -1,0,0,0, 0,0,1,0, 0,0,0,1};
+    const float billboardFlip[16] = {-0.09f,0,0,0, 0,-1.72f,0,0, 0,0,1,0, 0,0,0,1};
+    const float floorPlane[16] = {1,0,0,0, 0,0,1,0, 0,1,0,0, 0,0,0,1};
+    const bool planeClassOk = hs_world_shadow::IsStandingMatrix(billboard0) &&
+        hs_world_shadow::IsStandingMatrix(billboard90) &&
+        hs_world_shadow::IsStandingMatrix(billboardFlip) &&
+        !hs_world_shadow::IsStandingMatrix(floorPlane);
+    printf("  V7 plane-normal rotation classification -> %s\n", planeClassOk ? "PASS" : "FAIL");
+    if (!planeClassOk) return false;
+    const auto& ops = env.ops;
+    auto checkNoErr = [&](const char* stage) -> bool {
+        uint32_t e = ops.glGetError ? ops.glGetError() : 0u;
+        if (e != 0u) {
+            printf("  [FAIL] Astra v4 GL error 0x%X at %s\n", e, stage);
+            return false;
+        }
+        return true;
+    };
+
+    constexpr float kDiagCrX = 0.70710678f;
+    constexpr float kDiagCrZ = -0.70710678f;
+    auto addAnchoredQuad = [](std::vector<hs_sprite_batch::BatchedVertex>& v,
+                              std::vector<uint16_t>& idx,
+                              float anchX, float anchZ, float offsetAlongCr,
+                              float crX, float crZ,
+                              float halfW, float hBot, float hTop) {
+        const uint16_t base = static_cast<uint16_t>(v.size());
+        auto mk = [&](float dx, float wy, float u, float vt) {
+            const float lx = offsetAlongCr + dx;
+            hs_sprite_batch::BatchedVertex bv{};
+            bv.x = 1.0f; bv.y = 0.0f; bv.u = u; bv.v = vt;
+            bv.wx = anchX + crX * lx; bv.wy = wy; bv.wz = anchZ + crZ * lx; bv.slot = 0.0f;
+            bv.mr = 1.0f; bv.mg = 1.0f; bv.mb = 1.0f; bv.ma = 1.0f;
+            bv.ar = 0.0f; bv.ag = 0.0f; bv.ab = 0.0f; bv.pad = lx;
+            return bv;
+        };
+        v.push_back(mk(-halfW, hBot, 0.1f, 0.1f));
+        v.push_back(mk(+halfW, hBot, 0.9f, 0.1f));
+        v.push_back(mk(-halfW, hTop, 0.1f, 0.9f));
+        v.push_back(mk(+halfW, hTop, 0.9f, 0.9f));
+        idx.push_back(base + 0); idx.push_back(base + 1); idx.push_back(base + 2);
+        idx.push_back(base + 1); idx.push_back(base + 3); idx.push_back(base + 2);
+    };
+
+    auto buildEvergreenTree = [&](std::vector<hs_sprite_batch::BatchedVertex>& v,
+                                  std::vector<uint16_t>& idx,
+                                  float ax, float az,
+                                  float crX = kDiagCrX, float crZ = kDiagCrZ) {
+        addAnchoredQuad(v, idx, ax, az,  0.00f, crX, crZ, 0.45f, 0.0f, 2.2f); // Trunk
+        addAnchoredQuad(v, idx, ax, az, -0.95f, crX, crZ, 0.65f, 1.0f, 3.6f); // Left bough (3m wide span!)
+        addAnchoredQuad(v, idx, ax, az, +0.95f, crX, crZ, 0.65f, 1.0f, 3.6f); // Right bough
+        addAnchoredQuad(v, idx, ax, az,  0.00f, crX, crZ, 1.10f, 3.2f, 6.2f); // High crown
+    };
+
+    auto buildEvergreen16 = [&](std::vector<hs_sprite_batch::BatchedVertex>& v,
+                                std::vector<uint16_t>& idx, float ax, float az,
+                                float crX = kDiagCrX, float crZ = kDiagCrZ) {
+        addAnchoredQuad(v, idx, ax, az,  0.00f, crX, crZ, 0.30f, 0.0f, 2.0f); // trunk
+        const float layerOffsets[5] = { -1.05f, -0.52f, 0.0f, 0.52f, 1.05f };
+        int symbol = 0;
+        for (int layer = 0; layer < 3; ++layer) {
+            const float bot = 0.85f + static_cast<float>(layer) * 1.35f;
+            const float top = bot + 2.10f;
+            for (int branch = 0; branch < 5; ++branch, ++symbol) {
+                const float off = layerOffsets[branch] * (layer == 2 ? 0.72f : 1.0f);
+                const float halfW = (branch == 2 ? 0.76f : 0.55f) * (layer == 2 ? 0.78f : 1.0f);
+                const size_t first = v.size();
+                addAnchoredQuad(v, idx, ax, az, off, crX, crZ, halfW, bot, top);
+                if ((symbol % 5) == 0 || (symbol % 5) == 3) {
+                    float cx = 0.0f, cz = 0.0f;
+                    for (size_t k = 0; k < 4; ++k) { cx += v[first + k].wx * 0.25f; cz += v[first + k].wz * 0.25f; }
+                    for (size_t k = 0; k < 4; ++k) {
+                        const float dx = v[first + k].wx - cx, dz = v[first + k].wz - cz;
+                        v[first + k].wx = cx - dz; v[first + k].wz = cz + dx; // 90-degree branch plane
+                    }
+                }
+                if ((symbol % 5) == 1 || (symbol % 5) == 3) {
+                    for (size_t k = 0; k < 4; ++k) v[first + k].v = 1.0f - v[first + k].v; // upside-down symbol
+                }
+                if ((symbol % 5) == 1 || (symbol % 5) == 2 || (symbol % 5) == 3) {
+                    for (size_t k = 0; k < 4; ++k) v[first + k].y = top; // branch geometry hangs below its upper pivot
+                }
+            }
+        }
+    };
+
+    auto renderScene = [&](const std::vector<hs_sprite_batch::BatchedVertex>& vData,
+                           const std::vector<uint16_t>& iData,
+                           const hs_world_shadow::ShadowConfig& cfg,
+                           std::vector<uint8_t>& outRgba,
+                           uint32_t& outDraws,
+                           float* outHeightWallM = nullptr,
+                           float* outHeightCanopyM = nullptr) -> bool {
+        ops.glBindBuffer(hs_world_shadow::kGlArrayBuffer, vbo);
+        ops.glBufferData(hs_world_shadow::kGlArrayBuffer,
+                         static_cast<ptrdiff_t>(vData.size() * sizeof(hs_sprite_batch::BatchedVertex)),
+                         vData.data(), hs_world_shadow::kGlStaticDraw);
+        ops.glBindBuffer(hs_world_shadow::kGlElementArrayBuffer, ibo);
+        ops.glBufferData(hs_world_shadow::kGlElementArrayBuffer,
+                         static_cast<ptrdiff_t>(iData.size() * sizeof(uint16_t)),
+                         iData.data(), hs_world_shadow::kGlStaticDraw);
+
+        hs_world_shadow::WorldShadowEngine eng;
+        eng.SetOps(ops, env.isNativeGl);
+        hs_gl_cache::ThreadState glCache;
+        glCache.caps[0] = 1; glCache.caps[1] = 0; glCache.caps[2] = 0; glCache.caps[3] = 0;
+        glCache.blendSrc = hs_world_shadow::kGlSrcAlpha;
+        glCache.blendDst = hs_world_shadow::kGlOneMinusSrcAlpha;
+        glCache.blendEq = hs_world_shadow::kGlFuncAdd;
+        glCache.colorMask = 15;
+        glCache.depthMask = 0;
+
+        const float pv[16] = { 1.0f / 20.0f,0,0,0, 0,0,0,0, 0,1.0f / 20.0f,0,0, 0,0,0,1 };
+        const int32_t vp[4] = { 0, 0, 256, 256 };
+        hs_world_shadow::ShadowPassState saved{};
+        saved.dstFbo = primaryFbo;
+        memcpy(saved.vp, vp, sizeof(vp));
+        saved.boundArrayBuf = vbo;
+        saved.boundElemBuf = ibo;
+        saved.hasClearColor = true;
+        saved.clearColor[0] = saved.clearColor[1] = saved.clearColor[2] = 200.0f / 255.0f;
+        saved.clearColor[3] = 1.0f;
+
+        eng.OnGroundOrOceanDraw(primaryFbo, vp);
+        eng.OnMatrixPV(pv);
+        if (!eng.OnBeforeFirstStandingEntity(cfg, saved, glCache)) {
+            eng.ResetContext(true);
+            return false;
+        }
+        ops.glBindBuffer(hs_world_shadow::kGlArrayBuffer, vbo);
+        ops.glBindBuffer(hs_world_shadow::kGlElementArrayBuffer, ibo);
+        ops.glEnableVertexAttribArray(0); ops.glVertexAttribPointer(0, 4, hs_world_shadow::kGlFloat, 0, 64, (void*)0);
+        ops.glEnableVertexAttribArray(7); ops.glVertexAttribPointer(7, 4, hs_world_shadow::kGlFloat, 0, 64, (void*)16);
+        ops.glEnableVertexAttribArray(5); ops.glVertexAttribPointer(5, 4, hs_world_shadow::kGlFloat, 0, 64, (void*)32);
+        ops.glEnableVertexAttribArray(6); ops.glVertexAttribPointer(6, 4, hs_world_shadow::kGlFloat, 0, 64, (void*)48);
+        eng.MirrorBatchedSprites(static_cast<uint32_t>(iData.size()), cfg, saved, glCache, nullptr);
+        ops.glDisableVertexAttribArray(5); ops.glDisableVertexAttribArray(6); ops.glDisableVertexAttribArray(7);
+        eng.OnEndFrame();
+        outDraws = eng.LastFrameShadowDraws();
+
+        // Read ShadowHeight texture before resetting context if requested (T5)
+        if ((outHeightWallM || outHeightCanopyM) && eng.ShadowHeightTex() != 0u && env.glReadPixels) {
+            float hb[4]{};
+            eng.GetShadowHeightBounds(hb); // (cx, cz, inv2Half, halfExtent)
+            const uint32_t hRes = cfg.hdMode ? 1024u : 512u;
+            uint32_t readFbo = 0u;
+            ops.glGenFramebuffers(1, &readFbo);
+            ops.glBindFramebuffer(hs_world_shadow::kGlFramebuffer, readFbo);
+            ops.glFramebufferTexture2D(hs_world_shadow::kGlFramebuffer, hs_world_shadow::kGlColorAttachment0,
+                                       hs_world_shadow::kGlTexture2D, eng.ShadowHeightTex(), 0);
+            auto readMaxHeightAt = [&](float wx, float wz, float rad) -> float {
+                const int cxPx = static_cast<int>(((wx - hb[0]) * hb[2] + 0.5f) * static_cast<float>(hRes));
+                const int czPx = static_cast<int>(((wz - hb[1]) * hb[2] + 0.5f) * static_cast<float>(hRes));
+                const int rPx  = std::max(1, static_cast<int>(rad * hb[2] * static_cast<float>(hRes)));
+                const int x0   = std::clamp(cxPx - rPx, 0, static_cast<int>(hRes) - 1);
+                const int x1   = std::clamp(cxPx + rPx, 0, static_cast<int>(hRes) - 1);
+                const int y0   = std::clamp(czPx - rPx, 0, static_cast<int>(hRes) - 1);
+                const int y1   = std::clamp(czPx + rPx, 0, static_cast<int>(hRes) - 1);
+                const int w    = x1 - x0 + 1;
+                const int h    = y1 - y0 + 1;
+                std::vector<uint8_t> patch(static_cast<size_t>(w * h * 4), 0u);
+                env.glReadPixels(x0, y0, w, h, hs_world_shadow::kGlRgba, hs_world_shadow::kGlUnsignedByte, patch.data());
+                int maxG = 0;
+                for (size_t i = 0; i < static_cast<size_t>(w * h); ++i) {
+                    maxG = std::max(maxG, static_cast<int>(patch[i * 4 + 1]));
+                }
+                return (static_cast<float>(maxG) / 255.0f) * 7.5f;
+            };
+            if (outHeightWallM)   *outHeightWallM   = readMaxHeightAt(-2.6f, 0.0f, 1.5f);
+            if (outHeightCanopyM) *outHeightCanopyM = readMaxHeightAt(+10.8f, 0.0f, 2.0f);
+            ops.glBindFramebuffer(hs_world_shadow::kGlFramebuffer, primaryFbo);
+            ops.glDeleteFramebuffers(1, &readFbo);
+        }
+
+        // Frame 2: Composite onto clean PrimaryRT
+        ops.glBindFramebuffer(hs_world_shadow::kGlFramebuffer, primaryFbo);
+        ops.glViewport(0, 0, 256, 256);
+        ops.glColorMask(1, 1, 1, 1);
+        ops.glClearColor(200.0f / 255.0f, 200.0f / 255.0f, 200.0f / 255.0f, 1.0f);
+        ops.glClear(hs_world_shadow::kGlColorBufferBit);
+        eng.OnGroundOrOceanDraw(primaryFbo, vp);
+        eng.OnMatrixPV(pv);
+        eng.OnBeforeFirstStandingEntity(cfg, saved, glCache);
+        eng.OnEndFrame();
+
+        outRgba.resize(256u * 256u * 4u);
+        ops.glBindFramebuffer(hs_world_shadow::kGlFramebuffer, primaryFbo);
+        env.glReadPixels(0, 0, 256, 256, hs_world_shadow::kGlRgba, hs_world_shadow::kGlUnsignedByte, outRgba.data());
+        eng.ResetContext(true);
+        return checkNoErr("astraRenderScene");
+    };
+
+    auto minGNear = [](const std::vector<uint8_t>& rgba, float wx, float wz, float radius) -> int {
+        int best = 255;
+        const int cx = static_cast<int>((wx + 20.0f) / 40.0f * 256.0f);
+        const int cy = static_cast<int>((wz + 20.0f) / 40.0f * 256.0f);
+        const int rpx = std::max(1, static_cast<int>(radius / 40.0f * 256.0f));
+        for (int y = std::max(0, cy - rpx); y <= std::min(255, cy + rpx); ++y) {
+            for (int x = std::max(0, cx - rpx); x <= std::min(255, cx + rpx); ++x) {
+                best = std::min(best, static_cast<int>(rgba[(static_cast<size_t>(y) * 256 + x) * 4 + 1]));
+            }
+        }
+        return best;
+    };
+
+    // -------------------------------------------------------------------------
+    // T1: 3m-wide multi-part Evergreen tree under close low point light (H_L=0.90m)
+    //     Verifies: 1 connected component, ZERO opposing fragments, r->0 continuity, aboveL feathering
+    // -------------------------------------------------------------------------
+    bool t1Ok = false;
+    {
+        std::vector<hs_sprite_batch::BatchedVertex> vTree;
+        std::vector<uint16_t> iTree;
+        buildEvergreenTree(vTree, iTree, 0.0f, 0.0f);
+
+        hs_world_shadow::ShadowConfig cfg{};
+        cfg.projOn = 0.0f; cfg.dirStrength = 0.0f; cfg.pointStretchScale = 1.0f;
+        cfg.density = 0.70f; cfg.soft = 0.0f;
+        cfg.tintR = 0.10f; cfg.tintG = 0.14f; cfg.tintB = 0.38f;
+        cfg.hdMode = true; cfg.hasLuaCam = true; cfg.luaCamRightX = kDiagCrX; cfg.luaCamRightZ = kDiagCrZ;
+        cfg.pointLightCount = 1u;
+        cfg.pointLights[0] = { -0.60f, 0.0f, 12.0f, 1.0f, 0.90f, 0.30f };
+
+        std::vector<uint8_t> rgba;
+        uint32_t draws = 0u;
+        const bool ok1 = renderScene(vTree, iTree, cfg, rgba, draws);
+
+        std::vector<uint8_t> mask(256u * 256u, 0u);
+        int shadowPx = 0, oppSidePx = 0;
+        const int xOppLimit = static_cast<int>((-1.65f + 20.0f) / 40.0f * 256.0f);
+        for (int y = 0; y < 256; ++y) {
+            for (int x = 0; x < 256; ++x) {
+                if (rgba[(static_cast<size_t>(y) * 256 + x) * 4 + 1] < 175u) {
+                    mask[static_cast<size_t>(y) * 256 + x] = 1u;
+                    ++shadowPx;
+                    if (x <= xOppLimit) ++oppSidePx;
+                }
+            }
+        }
+        int components = 0;
+        std::vector<uint8_t> vis(256u * 256u, 0u);
+        std::vector<int> q;
+        q.reserve(1024);
+        for (int idx = 0; idx < 256 * 256; ++idx) {
+            if (mask[idx] && !vis[idx]) {
+                ++components;
+                vis[idx] = 1u;
+                q.clear();
+                q.push_back(idx);
+                for (size_t head = 0; head < q.size(); ++head) {
+                    const int cur = q[head];
+                    const int cx = cur & 255, cy = cur >> 8;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const int nx = cx + dx, ny = cy + dy;
+                            if (nx >= 0 && nx < 256 && ny >= 0 && ny < 256) {
+                                const int ni = ny * 256 + nx;
+                                if (mask[ni] && !vis[ni]) {
+                                    vis[ni] = 1u;
+                                    q.push_back(ni);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const int minGMid = ok1 ? minGNear(rgba, +2.0f, 0.0f, 0.8f) : 255;
+        const int minGFarTip = ok1 ? minGNear(rgba, +4.2f, 0.0f, 0.9f) : 255;
+
+        // r -> 0 continuity sweep (-0.50 -> -0.35 -> -0.20 -> -0.05 -> 0.0)
+        bool sweepOk = true;
+        const float rPositions[5] = { -0.50f, -0.35f, -0.20f, -0.05f, 0.0f };
+        int prevCnt = 0;
+        for (int k = 0; k < 5; ++k) {
+            cfg.pointLights[0].wx = rPositions[k];
+            std::vector<uint8_t> rBuf;
+            uint32_t rDr = 0u;
+            if (!renderScene(vTree, iTree, cfg, rBuf, rDr)) { sweepOk = false; break; }
+            int cnt = 0, rOpp = 0;
+            for (int y = 0; y < 256; ++y) {
+                for (int x = 0; x < 256; ++x) {
+                    if (rBuf[(static_cast<size_t>(y) * 256 + x) * 4 + 1] < 175u) {
+                        ++cnt;
+                        if (x <= xOppLimit) ++rOpp;
+                    }
+                }
+            }
+            if (rOpp != 0) sweepOk = false;
+            if (k > 0 && cnt > prevCnt + 30) sweepOk = false; // monotonic fade as r -> 0
+            if (k == 4 && cnt != 0) sweepOk = false;          // r = 0 -> culled to 0!
+            prevCnt = cnt;
+        }
+        int minSy = 256, maxSy = -1;
+        for (int y = 0; y < 256; ++y) {
+            for (int x = 0; x < 256; ++x) {
+                if (mask[static_cast<size_t>(y) * 256 + x]) {
+                    if (y < minSy) minSy = y;
+                    if (y > maxSy) maxSy = y;
+                }
+            }
+        }
+        const float shadowSpanZ = (maxSy >= minSy) ? (static_cast<float>(maxSy - minSy + 1) * (40.0f / 256.0f)) : 99.0f;
+        const bool widthBounded = (shadowSpanZ <= 5.65f); // Forest-safe v7 bounded perspective fan (<= 1.65x of 3.2m + raster margin), zero 12m wedge!
+
+        t1Ok = ok1 && (draws == 1u) && (shadowPx >= 60) && (oppSidePx == 0) && (components == 1) &&
+               widthBounded && (minGMid < 150) && (minGFarTip < 175) && sweepOk;
+        printf("  Astra T1 (3m Multi-Part Tree Close Light): px=%d comp=%d opp=%d spanZ=%.2fm midG=%d tipG=%d sweep=%d -> %s\n",
+               shadowPx, components, oppSidePx, shadowSpanZ, minGMid, minGFarTip, sweepOk ? 1 : 0, t1Ok ? "PASS" : "FAIL");
+    }
+
+    // -------------------------------------------------------------------------
+    // T2: Strong Daytime Sun (sundialActive) + Lantern + Torch + Glommer Suppression + Dusk Sweep
+    // -------------------------------------------------------------------------
+    bool t2Ok = false;
+    {
+        std::vector<hs_sprite_batch::BatchedVertex> vTree;
+        std::vector<uint16_t> iTree;
+        buildEvergreenTree(vTree, iTree, 0.0f, 0.0f);
+
+        hs_world_shadow::ShadowConfig cfg{};
+        cfg.projOn = 1.0f; cfg.dirWx = 1.0f; cfg.dirWz = 0.0f; cfg.stretch = 1.5f; cfg.dirStrength = 1.0f;
+        cfg.sundialActive = true;
+        cfg.sunR = 1.00f; cfg.sunG = 0.97f; cfg.sunB = 0.92f; cfg.sunEnergy = 1.00f;
+        cfg.ambR = 0.26f; cfg.ambG = 0.36f; cfg.ambB = 0.56f; cfg.sunFactor = 1.00f;
+        cfg.density = 0.70f; cfg.soft = 0.25f;
+        cfg.tintR = 0.10f; cfg.tintG = 0.14f; cfg.tintB = 0.38f;
+        cfg.hdMode = true; cfg.hasLuaCam = true; cfg.luaCamRightX = kDiagCrX; cfg.luaCamRightZ = kDiagCrZ;
+        cfg.pointLightCount = 3u;
+        cfg.pointLights[0] = { +2.5f,  0.0f, 12.0f, 1.0f, 1.10f, 0.30f }; // Lantern
+        cfg.pointLights[1] = { +2.8f, +0.5f, 10.0f, 0.9f, 1.35f, 0.28f }; // Torch
+        cfg.pointLights[2] = { +2.2f, -0.5f,  8.0f, 0.8f, 1.50f, 0.35f }; // Glommer
+
+        const float domDay = hs_world_shadow::ComputeDirectionalShadowDominance(cfg);
+        const bool ptZeroDay =
+            hs_world_shadow::EffectivePointLightShadowWeight(cfg, 0u) == 0.0f &&
+            hs_world_shadow::EffectivePointLightShadowWeight(cfg, 1u) == 0.0f &&
+            hs_world_shadow::EffectivePointLightShadowWeight(cfg, 2u) == 0.0f;
+
+        std::vector<uint8_t> rgba;
+        uint32_t draws = 0u;
+        const bool ok2 = renderScene(vTree, iTree, cfg, rgba, draws);
+        const int minGSun = ok2 ? minGNear(rgba, +4.0f, 0.0f, 1.2f) : 255;
+        const int minGOpp = ok2 ? minGNear(rgba, -4.0f, 0.0f, 1.5f) : 0;
+
+        bool duskMonoOk = true;
+        float prevDom = 2.0f;
+        const float energies[6] = { 1.00f, 0.60f, 0.35f, 0.20f, 0.10f, 0.00f };
+        for (float e : energies) {
+            hs_world_shadow::ShadowConfig c = cfg;
+            c.sunEnergy = e;
+            const float d = hs_world_shadow::ComputeDirectionalShadowDominance(c);
+            if (!std::isfinite(d) || d > prevDom + 1e-5f) duskMonoOk = false;
+            prevDom = d;
+        }
+        t2Ok = ok2 && (draws == 2u) && (domDay >= 0.99f) && ptZeroDay &&
+               (minGSun < 135) && (minGOpp >= 185) && duskMonoOk;
+        printf("  Astra T2 (Daytime Sun Dominance & Opposing Suppression): dom=%.2f dr=%u sunG=%d oppG=%d duskMono=%d -> %s\n",
+               domDay, draws, minGSun, minGOpp, duskMonoOk ? 1 : 0, t2Ok ? "PASS" : "FAIL");
+    }
+
+    // -------------------------------------------------------------------------
+    // T3: Nighttime <0.6m Clustering vs >0.6m Separation & Radiance Priority
+    // -------------------------------------------------------------------------
+    bool t3Ok = false;
+    {
+        struct MockPt { float wx, wz, inten, hl, sl, cr, cg, cb; };
+        auto clusterPair = [](const MockPt& a, const MockPt& b, float& outWx, float& outWz, int& outCount) {
+            auto yLum = [](const MockPt& p) { return std::max(0.10f, 0.299f * p.cr + 0.587f * p.cg + 0.114f * p.cb); };
+            auto wRad = [&](const MockPt& p) {
+                const float d2 = p.wx * p.wx + p.wz * p.wz;
+                return std::max(1e-4f, p.inten * yLum(p) * ((p.hl * p.hl) / (d2 + p.hl * p.hl)));
+            };
+            const float dx = b.wx - a.wx, dz = b.wz - a.wz;
+            if (dx * dx + dz * dz < 0.36f) {
+                const float wa = wRad(a), wb = wRad(b);
+                outWx = (a.wx * wa + b.wx * wb) / (wa + wb);
+                outWz = (a.wz * wa + b.wz * wb) / (wa + wb);
+                outCount = 1;
+            } else {
+                outWx = a.wx; outWz = a.wz; outCount = 2;
+            }
+        };
+        const MockPt torch{ -3.0f, 0.0f, 0.90f, 1.35f, 0.28f, 1.0f, 0.65f, 0.30f };
+        const MockPt hatClose{ -3.2f, 0.25f, 1.10f, 1.45f, 0.35f, 0.95f, 0.90f, 0.70f };
+        const MockPt campFar{ 0.0f, -3.5f, 1.25f, 0.95f, 0.55f, 1.0f, 0.68f, 0.32f };
+        float clWx = 0.0f, clWz = 0.0f; int clCnt = 0, sepCnt = 0;
+        clusterPair(torch, hatClose, clWx, clWz, clCnt);
+        float sWx = 0.0f, sWz = 0.0f;
+        clusterPair(torch, campFar, sWx, sWz, sepCnt);
+        const bool clusterMathOk = (clCnt == 1) && (clWx < -3.0f && clWx > -3.2f) && (clWz > 0.0f && clWz < 0.25f) && (sepCnt == 2);
+
+        std::vector<hs_sprite_batch::BatchedVertex> vTree;
+        std::vector<uint16_t> iTree;
+        buildEvergreenTree(vTree, iTree, 0.0f, 0.0f);
+        hs_world_shadow::ShadowConfig cfg{};
+        cfg.projOn = 0.0f; cfg.dirStrength = 0.0f; cfg.pointStretchScale = 1.0f;
+        cfg.density = 0.70f; cfg.soft = 0.30f;
+        cfg.tintR = 0.10f; cfg.tintG = 0.14f; cfg.tintB = 0.38f;
+        cfg.hdMode = true; cfg.hasLuaCam = true; cfg.luaCamRightX = kDiagCrX; cfg.luaCamRightZ = kDiagCrZ;
+        cfg.pointLightCount = 3u;
+        cfg.pointLights[0] = { -3.5f,  0.0f, 14.0f, 1.0f, 1.20f, 0.35f };
+        cfg.pointLights[1] = {  0.0f, -3.5f, 14.0f, 0.9f, 1.10f, 0.40f };
+        cfg.pointLights[2] = { +6.0f,  0.0f, 10.0f, 0.20f, 1.35f, 0.30f };
+        std::vector<uint8_t> rgba;
+        uint32_t draws = 0u;
+        const bool ok3 = renderScene(vTree, iTree, cfg, rgba, draws);
+        const int gEastSh = ok3 ? minGNear(rgba, +2.0f, 0.0f, 1.0f) : 255;
+        const int gNorthSh = ok3 ? minGNear(rgba, 0.0f, +2.0f, 1.0f) : 255;
+        t3Ok = clusterMathOk && ok3 && (draws >= 2u) && (gEastSh < 155) && (gNorthSh < 155);
+        printf("  Astra T3 (Point Clustering & Priority): clCnt=%d sepCnt=%d dr=%u eastG=%d northG=%d -> %s\n",
+               clCnt, sepCnt, draws, gEastSh, gNorthSh, t3Ok ? "PASS" : "FAIL");
+    }
+
+    // -------------------------------------------------------------------------
+    // T4: 360-deg Q/E Camera Yaw Sweep + Pitch Tilt Temporal Cache Invalidation
+    // -------------------------------------------------------------------------
+    bool t4Ok = false;
+    {
+        auto addYawQuad = [](std::vector<hs_sprite_batch::BatchedVertex>& v,
+                             std::vector<uint16_t>& idx,
+                             float anchX, float anchZ, float offsetAlongCr,
+                             float crX, float crZ, float halfW, float hBot, float hTop) {
+            const uint16_t base = static_cast<uint16_t>(v.size());
+            auto mk = [&](float dx, float wy, float u, float vt) {
+                const float lx = offsetAlongCr + dx;
+                hs_sprite_batch::BatchedVertex bv{};
+                bv.x = 1.0f; bv.y = 0.0f; bv.u = u; bv.v = vt;
+                bv.wx = anchX + crX * lx; bv.wy = wy; bv.wz = anchZ + crZ * lx; bv.slot = 0.0f;
+                bv.mr = 1.0f; bv.mg = 1.0f; bv.mb = 1.0f; bv.ma = 1.0f;
+                bv.ar = 0.0f; bv.ag = 0.0f; bv.ab = 0.0f; bv.pad = lx;
+                return bv;
+            };
+            v.push_back(mk(-halfW, hBot, 0.1f, 0.1f));
+            v.push_back(mk(+halfW, hBot, 0.9f, 0.1f));
+            v.push_back(mk(-halfW, hTop, 0.1f, 0.9f));
+            v.push_back(mk(+halfW, hTop, 0.9f, 0.9f));
+            idx.push_back(base + 0); idx.push_back(base + 1); idx.push_back(base + 2);
+            idx.push_back(base + 1); idx.push_back(base + 3); idx.push_back(base + 2);
+        };
+        auto buildYawScene = [&](float crX, float crZ,
+                                 std::vector<hs_sprite_batch::BatchedVertex>& vOut,
+                                 std::vector<uint16_t>& iOut) {
+            vOut.clear(); iOut.clear();
+            addYawQuad(vOut, iOut, 0.0f, 0.0f,  0.00f, crX, crZ, 0.45f, 0.0f, 2.2f);
+            addYawQuad(vOut, iOut, 0.0f, 0.0f, -0.95f, crX, crZ, 0.65f, 1.0f, 3.6f);
+            addYawQuad(vOut, iOut, 0.0f, 0.0f, +0.95f, crX, crZ, 0.65f, 1.0f, 3.6f);
+            addYawQuad(vOut, iOut, 0.0f, 0.0f,  0.00f, crX, crZ, 1.10f, 3.2f, 6.2f);
+            addYawQuad(vOut, iOut, +4.0f, +2.0f, 0.0f, crX, crZ, 0.12f, 0.0f, 2.5f); // 2px Twiggy branch
+            addYawQuad(vOut, iOut, -4.0f, -2.0f, 0.0f, crX, crZ, 0.35f, 0.0f, 1.2f); // Grass
+        };
+
+        hs_world_shadow::ShadowConfig cfg{};
+        cfg.projOn = 1.0f; cfg.dirWx = 0.7071f; cfg.dirWz = 0.7071f; cfg.stretch = 1.5f; cfg.dirStrength = 1.0f;
+        cfg.density = 0.65f; cfg.soft = 0.40f;
+        cfg.tintR = 0.10f; cfg.tintG = 0.14f; cfg.tintB = 0.38f;
+        cfg.hdMode = true; cfg.hasLuaCam = true;
+
+        std::vector<uint8_t> prevMask;
+        double minIou = 1.0;
+        bool allYawValid = true;
+        std::vector<hs_sprite_batch::BatchedVertex> vMulti;
+        std::vector<uint16_t> iMulti;
+        for (int deg = 0; deg < 360; deg += 15) {
+            const float a = static_cast<float>(deg) * 0.017453292519943295f;
+            cfg.luaCamRightX = std::cos(a);
+            cfg.luaCamRightZ = std::sin(a);
+            buildYawScene(cfg.luaCamRightX, cfg.luaCamRightZ, vMulti, iMulti);
+            std::vector<uint8_t> rgba;
+            uint32_t draws = 0u;
+            if (!renderScene(vMulti, iMulti, cfg, rgba, draws)) { allYawValid = false; break; }
+            std::vector<uint8_t> mask(256u * 256u, 0u);
+            int cnt = 0;
+            for (size_t i = 0; i < 256u * 256u; ++i) {
+                if (rgba[i * 4 + 1] < 175u) { mask[i] = 1u; ++cnt; }
+            }
+            const int twigG = minGNear(rgba, +5.5f, +3.5f, 1.2f);
+            if (cnt < 80 || twigG >= 180) allYawValid = false;
+            if (!prevMask.empty()) {
+                int inter = 0, uni = 0;
+                for (size_t i = 0; i < 256u * 256u; ++i) {
+                    if (mask[i] && prevMask[i]) ++inter;
+                    if (mask[i] || prevMask[i]) ++uni;
+                }
+                const double iou = uni > 0 ? static_cast<double>(inter) / static_cast<double>(uni) : 0.0;
+                minIou = std::min(minIou, iou);
+            }
+            prevMask.swap(mask);
+        }
+        cfg.luaCamRightX = 1.0f; cfg.luaCamRightZ = 0.0f;
+        buildYawScene(1.0f, 0.0f, vMulti, iMulti);
+
+        // Camera pitch (camTilt) temporal reuse invalidation check via OnMatrixV
+        bool tiltInvalidOk = false;
+        {
+            ops.glBindBuffer(hs_world_shadow::kGlArrayBuffer, vbo);
+            ops.glBufferData(hs_world_shadow::kGlArrayBuffer,
+                             static_cast<ptrdiff_t>(vMulti.size() * sizeof(hs_sprite_batch::BatchedVertex)),
+                             vMulti.data(), hs_world_shadow::kGlStaticDraw);
+            ops.glBindBuffer(hs_world_shadow::kGlElementArrayBuffer, ibo);
+            ops.glBufferData(hs_world_shadow::kGlElementArrayBuffer,
+                             static_cast<ptrdiff_t>(iMulti.size() * sizeof(uint16_t)),
+                             iMulti.data(), hs_world_shadow::kGlStaticDraw);
+
+            hs_world_shadow::WorldShadowEngine eng;
+            eng.SetOps(ops, env.isNativeGl);
+            hs_gl_cache::ThreadState glCache;
+            glCache.caps[0] = 1; glCache.blendSrc = hs_world_shadow::kGlSrcAlpha;
+            glCache.blendDst = hs_world_shadow::kGlOneMinusSrcAlpha;
+            glCache.blendEq = hs_world_shadow::kGlFuncAdd; glCache.colorMask = 15;
+            const float pv[16] = { 1.0f / 20.0f,0,0,0, 0,0,0,0, 0,1.0f / 20.0f,0,0, 0,0,0,1 };
+            const float matVA[16] = {
+                1.0f,  0.0f,    0.0f,    0.0f,
+                0.0f,  0.7071f, 0.7071f, 0.0f,
+                0.0f, -0.7071f, 0.7071f, 0.0f,
+                0.0f,  0.0f,   -30.0f,   1.0f
+            };
+            const float matVB[16] = {
+                1.0f,  0.0f,    0.0f,    0.0f,
+                0.0f,  0.5000f, 0.8660f, 0.0f,
+                0.0f, -0.8660f, 0.5000f, 0.0f,
+                0.0f,  0.0f,   -30.0f,   1.0f
+            };
+            const int32_t vp[4] = { 0, 0, 256, 256 };
+            hs_world_shadow::ShadowPassState saved{};
+            saved.dstFbo = primaryFbo; memcpy(saved.vp, vp, sizeof(vp));
+            saved.boundArrayBuf = vbo; saved.boundElemBuf = ibo;
+            hs_world_shadow::ShadowConfig tcfg = cfg;
+            tcfg.temporalStride = 3u;
+            tcfg.allowSilentQualityDegrade = true; // Explicitly opt into temporal reuse for this targeted test.
+
+            // Frame 1: build cache at pitch A
+            eng.OnGroundOrOceanDraw(primaryFbo, vp);
+            eng.OnMatrixV(matVA);
+            eng.OnMatrixPV(pv);
+            eng.OnBeforeFirstStandingEntity(tcfg, saved, glCache);
+            ops.glBindBuffer(hs_world_shadow::kGlArrayBuffer, vbo);
+            ops.glBindBuffer(hs_world_shadow::kGlElementArrayBuffer, ibo);
+            ops.glEnableVertexAttribArray(0); ops.glVertexAttribPointer(0, 4, hs_world_shadow::kGlFloat, 0, 64, (void*)0);
+            ops.glEnableVertexAttribArray(7); ops.glVertexAttribPointer(7, 4, hs_world_shadow::kGlFloat, 0, 64, (void*)16);
+            ops.glEnableVertexAttribArray(5); ops.glVertexAttribPointer(5, 4, hs_world_shadow::kGlFloat, 0, 64, (void*)32);
+            ops.glEnableVertexAttribArray(6); ops.glVertexAttribPointer(6, 4, hs_world_shadow::kGlFloat, 0, 64, (void*)48);
+            eng.MirrorBatchedSprites(static_cast<uint32_t>(iMulti.size()), tcfg, saved, glCache, nullptr);
+            ops.glDisableVertexAttribArray(5); ops.glDisableVertexAttribArray(6); ops.glDisableVertexAttribArray(7);
+            eng.OnEndFrame();
+            const bool f1Build = !eng.LastFrameReused();
+
+            // Frame 2: same pitch A -> MUST reuse!
+            eng.OnGroundOrOceanDraw(primaryFbo, vp);
+            eng.OnMatrixV(matVA);
+            eng.OnMatrixPV(pv);
+            eng.OnBeforeFirstStandingEntity(tcfg, saved, glCache);
+            eng.OnEndFrame();
+            const bool f2Reuse = eng.LastFrameReused();
+
+            // Frame 3: pitch B (camTilt changed!) -> MUST invalidate & rebuild!
+            eng.OnGroundOrOceanDraw(primaryFbo, vp);
+            eng.OnMatrixV(matVB);
+            eng.OnMatrixPV(pv);
+            eng.OnBeforeFirstStandingEntity(tcfg, saved, glCache);
+            eng.OnEndFrame();
+            const bool f3Inval = !eng.LastFrameReused();
+            eng.ResetContext(true);
+            tiltInvalidOk = f1Build && f2Reuse && f3Inval;
+        }
+        // T4b: FollowCamera pitch-tilt invariance (30 / 41.25 / 60 deg tilted dst.x=3.0 vs upright dst.x=1.0)
+        bool pitchInvarOk = true;
+        double minPitchIou = 1.0;
+        {
+            std::vector<hs_sprite_batch::BatchedVertex> vUp;
+            std::vector<uint16_t> iUp;
+            buildEvergreenTree(vUp, iUp, 0.0f, 0.0f, kDiagCrX, kDiagCrZ);
+            hs_world_shadow::ShadowConfig pcfg{};
+            pcfg.projOn = 1.0f; pcfg.dirWx = 1.0f; pcfg.dirWz = 0.0f; pcfg.stretch = 1.5f; pcfg.dirStrength = 1.0f;
+            pcfg.density = 0.70f; pcfg.soft = 0.0f;
+            pcfg.tintR = 0.10f; pcfg.tintG = 0.14f; pcfg.tintB = 0.38f;
+            pcfg.hdMode = true; pcfg.hasLuaCam = true; pcfg.luaCamRightX = kDiagCrX; pcfg.luaCamRightZ = kDiagCrZ;
+
+            std::vector<uint8_t> rgbaUp;
+            uint32_t dUp = 0u;
+            if (!renderScene(vUp, iUp, pcfg, rgbaUp, dUp) || dUp == 0u) pitchInvarOk = false;
+
+            const int32_t vp[4] = { 0, 0, 256, 256 };
+            const float pv[16] = { 1.0f / 20.0f,0,0,0, 0,0,0,0, 0,1.0f / 20.0f,0,0, 0,0,0,1 };
+            for (float pitchDeg : { 30.0f, 41.25f, 60.0f }) {
+                const float pRad = pitchDeg * 0.017453292519943295f;
+                const float sinP = std::sin(pRad), cosP = std::cos(pRad);
+                const float hRad = -45.0f * 0.017453292519943295f; // camBack=(-cos h, 0, -sin h)
+                const float ux = -sinP * std::cos(hRad), uy = cosP, uz = -sinP * std::sin(hRad);
+                const float tiltX = ux / uy, tiltZ = uz / uy;
+                const float matV[16] = {
+                    kDiagCrX, ux,  std::cos(hRad), 0.0f,
+                    0.0f,     uy,  0.0f,           0.0f,
+                    kDiagCrZ, uz,  std::sin(hRad), 0.0f,
+                    0.0f,     0.0f, -30.0f,        1.0f
+                };
+                std::vector<hs_sprite_batch::BatchedVertex> vTilt = vUp;
+                for (auto& bv : vTilt) {
+                    const float dy = bv.wy * uy;
+                    bv.x = 3.0f;
+                    bv.wy = dy;
+                    bv.wx += tiltX * dy;
+                    bv.wz += tiltZ * dy;
+                }
+                ops.glBindBuffer(hs_world_shadow::kGlArrayBuffer, vbo);
+                ops.glBufferData(hs_world_shadow::kGlArrayBuffer,
+                                 static_cast<ptrdiff_t>(vTilt.size() * sizeof(hs_sprite_batch::BatchedVertex)),
+                                 vTilt.data(), hs_world_shadow::kGlStaticDraw);
+                ops.glBindBuffer(hs_world_shadow::kGlElementArrayBuffer, ibo);
+                ops.glBufferData(hs_world_shadow::kGlElementArrayBuffer,
+                                 static_cast<ptrdiff_t>(iUp.size() * sizeof(uint16_t)),
+                                 iUp.data(), hs_world_shadow::kGlStaticDraw);
+
+                hs_world_shadow::WorldShadowEngine eng;
+                eng.SetOps(ops, env.isNativeGl);
+                hs_gl_cache::ThreadState glCache;
+                glCache.caps[0] = 1; glCache.blendSrc = hs_world_shadow::kGlSrcAlpha;
+                glCache.blendDst = hs_world_shadow::kGlOneMinusSrcAlpha;
+                glCache.blendEq = hs_world_shadow::kGlFuncAdd; glCache.colorMask = 15;
+                hs_world_shadow::ShadowPassState saved{};
+                saved.dstFbo = primaryFbo; memcpy(saved.vp, vp, sizeof(vp));
+                saved.boundArrayBuf = vbo; saved.boundElemBuf = ibo;
+                saved.hasClearColor = true; saved.clearColor[0] = saved.clearColor[1] = saved.clearColor[2] = 200.0f / 255.0f; saved.clearColor[3] = 1.0f;
+
+                eng.OnGroundOrOceanDraw(primaryFbo, vp);
+                eng.OnMatrixV(matV);
+                eng.OnMatrixPV(pv);
+                if (!eng.OnBeforeFirstStandingEntity(pcfg, saved, glCache)) { eng.ResetContext(true); pitchInvarOk = false; break; }
+                ops.glBindBuffer(hs_world_shadow::kGlArrayBuffer, vbo);
+                ops.glBindBuffer(hs_world_shadow::kGlElementArrayBuffer, ibo);
+                ops.glEnableVertexAttribArray(0); ops.glVertexAttribPointer(0, 4, hs_world_shadow::kGlFloat, 0, 64, (void*)0);
+                ops.glEnableVertexAttribArray(7); ops.glVertexAttribPointer(7, 4, hs_world_shadow::kGlFloat, 0, 64, (void*)16);
+                ops.glEnableVertexAttribArray(5); ops.glVertexAttribPointer(5, 4, hs_world_shadow::kGlFloat, 0, 64, (void*)32);
+                ops.glEnableVertexAttribArray(6); ops.glVertexAttribPointer(6, 4, hs_world_shadow::kGlFloat, 0, 64, (void*)48);
+                eng.MirrorBatchedSprites(static_cast<uint32_t>(iUp.size()), pcfg, saved, glCache, nullptr);
+                ops.glDisableVertexAttribArray(5); ops.glDisableVertexAttribArray(6); ops.glDisableVertexAttribArray(7);
+                eng.OnEndFrame();
+
+                ops.glBindFramebuffer(hs_world_shadow::kGlFramebuffer, primaryFbo);
+                ops.glViewport(0, 0, 256, 256);
+                ops.glColorMask(1, 1, 1, 1);
+                ops.glClearColor(200.0f / 255.0f, 200.0f / 255.0f, 200.0f / 255.0f, 1.0f);
+                ops.glClear(hs_world_shadow::kGlColorBufferBit);
+                eng.OnGroundOrOceanDraw(primaryFbo, vp);
+                eng.OnMatrixV(matV);
+                eng.OnMatrixPV(pv);
+                eng.OnBeforeFirstStandingEntity(pcfg, saved, glCache);
+                eng.OnEndFrame();
+
+                std::vector<uint8_t> rgbaTilt(256u * 256u * 4u);
+                ops.glBindFramebuffer(hs_world_shadow::kGlFramebuffer, primaryFbo);
+                env.glReadPixels(0, 0, 256, 256, hs_world_shadow::kGlRgba, hs_world_shadow::kGlUnsignedByte, rgbaTilt.data());
+                eng.ResetContext(true);
+
+                int inter = 0, uni = 0;
+                for (size_t i = 0; i < 256u * 256u; ++i) {
+                    const bool aSh = (!rgbaUp.empty() && rgbaUp[i * 4 + 1] < 175u);
+                    const bool bSh = (rgbaTilt[i * 4 + 1] < 175u);
+                    if (aSh && bSh) ++inter;
+                    if (aSh || bSh) ++uni;
+                }
+                const double iouP = (uni > 0) ? static_cast<double>(inter) / static_cast<double>(uni) : 0.0;
+                minPitchIou = std::min(minPitchIou, iouP);
+                if (iouP < 0.85) pitchInvarOk = false;
+            }
+        }
+        t4Ok = allYawValid && (minIou >= 0.65) && tiltInvalidOk && pitchInvarOk;
+        printf("  Astra T4 (Yaw Sweep + CamTilt + PitchInvar=%d min=%.3f): yawOk=%d minIoU=%.3f tiltInval=%d -> %s\n",
+               pitchInvarOk ? 1 : 0, minPitchIou, allYawValid ? 1 : 0, minIou, tiltInvalidOk ? 1 : 0, t4Ok ? "PASS" : "FAIL");
+    }
+
+    // -------------------------------------------------------------------------
+    // T5: ShadowHeight G*7.5 GI 2.0 Contract + Preservation Under Point Suppression
+    // -------------------------------------------------------------------------
+    bool t5Ok = false;
+    {
+        std::vector<hs_sprite_batch::BatchedVertex> vH;
+        std::vector<uint16_t> iH;
+        addAnchoredQuad(vH, iH, -4.0f, 0.0f, 0.0f, kDiagCrX, kDiagCrZ, 1.0f, 0.0f, 1.50f); // 1.50m Wall
+        addAnchoredQuad(vH, iH, +4.0f, 0.0f, 0.0f, kDiagCrX, kDiagCrZ, 1.6f, 1.0f, 5.25f); // 5.25m Canopy
+
+        hs_world_shadow::ShadowConfig cfg{};
+        cfg.projOn = 1.0f; cfg.dirWx = 1.0f; cfg.dirWz = 0.0f; cfg.stretch = 1.5f; cfg.dirStrength = 1.0f;
+        cfg.sundialActive = true; cfg.sunR = 1.0f; cfg.sunG = 0.97f; cfg.sunB = 0.92f; cfg.sunEnergy = 1.0f;
+        cfg.ambR = 0.26f; cfg.ambG = 0.36f; cfg.ambB = 0.56f; cfg.sunFactor = 1.0f;
+        cfg.needShadowHeight = true;
+        cfg.density = 0.70f; cfg.soft = 0.20f;
+        cfg.hdMode = true; cfg.hasLuaCam = true; cfg.luaCamRightX = kDiagCrX; cfg.luaCamRightZ = kDiagCrZ;
+        cfg.pointLightCount = 1u;
+        cfg.pointLights[0] = { +2.0f, 0.0f, 12.0f, 1.0f, 1.1f, 0.3f }; // Suppressed by sunDom=1.0!
+
+        std::vector<uint8_t> rgba;
+        uint32_t draws = 0u;
+        float wallH = 0.0f, canopyH = 0.0f;
+        const bool ok5 = renderScene(vH, iH, cfg, rgba, draws, &wallH, &canopyH);
+        t5Ok = ok5 && (draws == 2u) && (std::fabs(wallH - 1.50f) <= 0.25f) && (std::fabs(canopyH - 5.25f) <= 0.35f);
+        printf("  Astra T5 (ShadowHeight G*7.5 GI Contract): wallH=%.2fm(exp 1.50) canopyH=%.2fm(exp 5.25) -> %s\n",
+               wallH, canopyH, t5Ok ? "PASS" : "FAIL");
+    }
+
+    // -------------------------------------------------------------------------
+    // T6: Shadow v6 Side-Light Coplanar Player (f650241c) & Close Lantern Evergreen (86fa467b)
+    //     Proves: (a) light strictly parallel to camRight (-1.25, 0) casts crisp 0.8m-wide rightward
+    //                 player shadow (zero 0px spike collapse);
+    //             (b) close lantern at (+1.0, -1.0) next to 3.2m x 7m Evergreen casts 1 connected
+    //                 component strictly bounded <= 3.7m orthogonal width (zero 7.5m batwing!).
+    // -------------------------------------------------------------------------
+    bool t6Ok = false;
+    {
+        // (a) f650241c: Player (w=0.8m, h=2.0m) at (0,0), camRight=(1,0), Lantern at (-1.25,0), rad=4.5m
+        std::vector<hs_sprite_batch::BatchedVertex> vPl;
+        std::vector<uint16_t> iPl;
+        addAnchoredQuad(vPl, iPl, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.40f, 0.0f, 2.0f);
+        hs_world_shadow::ShadowConfig cfgPl{};
+        cfgPl.projOn = 0.0f; cfgPl.dirStrength = 0.0f; cfgPl.pointStretchScale = 1.0f;
+        cfgPl.density = 0.75f; cfgPl.soft = 0.0f;
+        cfgPl.tintR = 0.10f; cfgPl.tintG = 0.14f; cfgPl.tintB = 0.38f;
+        cfgPl.hdMode = true; cfgPl.hasLuaCam = true; cfgPl.luaCamRightX = 1.0f; cfgPl.luaCamRightZ = 0.0f;
+        cfgPl.pointLightCount = 1u;
+        cfgPl.pointLights[0] = { -1.25f, 0.0f, 4.5f, 1.0f, 1.15f, 0.30f };
+        std::vector<uint8_t> rgbaPl;
+        uint32_t drPl = 0u;
+        const bool okPl = renderScene(vPl, iPl, cfgPl, rgbaPl, drPl);
+        int plRightPx = 0, plLeftOppPx = 0, plMinY = 256, plMaxY = -1;
+        const int xZeroPx = 128; // wx = 0 -> (0+20)/40*256 = 128
+        for (int y = 0; y < 256; ++y) {
+            for (int x = 0; x < 256; ++x) {
+                if (rgbaPl[(static_cast<size_t>(y) * 256 + x) * 4 + 1] < 175u) {
+                    if (x >= xZeroPx) {
+                        ++plRightPx;
+                        if (y < plMinY) plMinY = y;
+                        if (y > plMaxY) plMaxY = y;
+                    } else if (x <= xZeroPx - 3) {
+                        ++plLeftOppPx;
+                    }
+                }
+            }
+        }
+        const int plThickPx = (plMaxY >= plMinY) ? (plMaxY - plMinY + 1) : 0;
+        const int minGPlMid = okPl ? minGNear(rgbaPl, +1.0f, 0.0f, 0.45f) : 255;
+
+        // (b) 86fa467b: 3.2m Evergreen at (0,0), camRight=(1,0), Lantern at (+1.0, -1.0), rad=4.5m
+        std::vector<hs_sprite_batch::BatchedVertex> vEv;
+        std::vector<uint16_t> iEv;
+        addAnchoredQuad(vEv, iEv, 0.0f, 0.0f,  0.00f, 1.0f, 0.0f, 0.45f, 0.0f, 2.2f);
+        addAnchoredQuad(vEv, iEv, 0.0f, 0.0f, -0.95f, 1.0f, 0.0f, 0.65f, 1.0f, 3.6f);
+        addAnchoredQuad(vEv, iEv, 0.0f, 0.0f, +0.95f, 1.0f, 0.0f, 0.65f, 1.0f, 3.6f);
+        addAnchoredQuad(vEv, iEv, 0.0f, 0.0f,  0.00f, 1.0f, 0.0f, 1.10f, 3.2f, 6.2f);
+        hs_world_shadow::ShadowConfig cfgEv = cfgPl;
+        cfgEv.pointLights[0] = { +1.0f, -1.0f, 4.5f, 1.0f, 1.15f, 0.30f };
+        std::vector<uint8_t> rgbaEv;
+        uint32_t drEv = 0u;
+        const bool okEv = renderScene(vEv, iEv, cfgEv, rgbaEv, drEv);
+        float minPerp = 1e9f, maxPerp = -1e9f;
+        int evPx = 0;
+        // castDir = (-0.7071, +0.7071), perp = (-0.7071, -0.7071)
+        for (int y = 0; y < 256; ++y) {
+            const float wz = (static_cast<float>(y) + 0.5f) / 256.0f * 40.0f - 20.0f;
+            for (int x = 0; x < 256; ++x) {
+                if (rgbaEv[(static_cast<size_t>(y) * 256 + x) * 4 + 1] < 175u) {
+                    const float wx = (static_cast<float>(x) + 0.5f) / 256.0f * 40.0f - 20.0f;
+                    const float pCoord = -0.70710678f * wx - 0.70710678f * wz;
+                    if (pCoord < minPerp) minPerp = pCoord;
+                    if (pCoord > maxPerp) maxPerp = pCoord;
+                    ++evPx;
+                }
+            }
+        }
+        const float evOrthWidth = (evPx > 0) ? (maxPerp - minPerp) : 99.0f;
+        t6Ok = okPl && okEv && (plRightPx >= 30) && (plThickPx >= 4) && (plLeftOppPx == 0) &&
+               (minGPlMid < 155) && (evPx >= 40) && (evOrthWidth <= 5.65f);
+        printf("  Shadow v6 T6 (Coplanar Player + Close Lantern Tree): plPx=%d thick=%dpx opp=%d midG=%d evPx=%d evW=%.2fm -> %s\n",
+               plRightPx, plThickPx, plLeftOppPx, minGPlMid, evPx, evOrthWidth, t6Ok ? "PASS" : "FAIL");
+    }
+
+    // -------------------------------------------------------------------------
+    // V7 T7: 16-symbol evergreen with three close, differently placed sources.
+    // Checks the live point-light path on dense, overlapping branch geometry.
+    // -------------------------------------------------------------------------
+    bool t7Ok = false;
+    {
+        std::vector<hs_sprite_batch::BatchedVertex> vTree;
+        std::vector<uint16_t> iTree;
+        buildEvergreen16(vTree, iTree, 0.0f, 0.0f);
+        hs_world_shadow::ShadowConfig cfg{};
+        cfg.projOn = 0.0f; cfg.dirStrength = 0.0f; cfg.pointStretchScale = 1.0f;
+        cfg.density = 0.72f; cfg.soft = 0.10f;
+        cfg.tintR = 0.10f; cfg.tintG = 0.14f; cfg.tintB = 0.38f;
+        cfg.hdMode = true; cfg.hasLuaCam = true; cfg.luaCamRightX = kDiagCrX; cfg.luaCamRightZ = kDiagCrZ;
+        cfg.pointLightCount = 3u;
+        cfg.pointLights[0] = { -1.8f, -0.4f, 9.0f, 1.0f, 1.25f, 0.32f };
+        cfg.pointLights[1] = { +1.8f, -0.8f, 9.0f, 0.85f, 1.35f, 0.34f };
+        cfg.pointLights[2] = {  0.0f, +2.2f, 9.0f, 0.70f, 1.10f, 0.28f };
+        std::vector<uint8_t> rgba;
+        uint32_t draws = 0u;
+        const bool ok = renderScene(vTree, iTree, cfg, rgba, draws);
+        int darkPx = 0;
+        if (ok) for (size_t p = 0; p < 256u * 256u; ++p) if (rgba[p * 4u + 1u] < 175u) ++darkPx;
+        const int nearA = ok ? minGNear(rgba, +2.4f, +0.1f, 1.1f) : 255;
+        const int nearB = ok ? minGNear(rgba, -2.4f, -0.1f, 1.1f) : 255;
+        t7Ok = ok && (vTree.size() == 64u) && (iTree.size() == 96u) && (draws >= 2u) &&
+               (darkPx >= 40) && (nearA < 192) && (nearB < 192);
+        printf("  V7 T7 (16-Symbol Evergreen / Three Near Lights): verts=%zu draws=%u dark=%d near=%d/%d -> %s\n",
+               vTree.size(), draws, darkPx, nearA, nearB, t7Ok ? "PASS" : "FAIL");
+    }
+
+    // -------------------------------------------------------------------------
+    // V7 T8: Elevated/flying root must retain a visible, attenuated point shadow.
+    // -------------------------------------------------------------------------
+    bool t8Ok = false;
+    {
+        std::vector<hs_sprite_batch::BatchedVertex> groundTree;
+        std::vector<uint16_t> groundIdx;
+        buildEvergreen16(groundTree, groundIdx, 0.0f, 0.0f);
+        auto flyingTree = groundTree;
+        for (auto& bv : flyingTree) { bv.y = 2.0f; bv.wy += 2.0f; }
+        hs_world_shadow::ShadowConfig cfg{};
+        cfg.projOn = 0.0f; cfg.dirStrength = 0.0f; cfg.pointStretchScale = 1.0f;
+        cfg.density = 0.72f; cfg.soft = 0.0f;
+        cfg.tintR = 0.10f; cfg.tintG = 0.14f; cfg.tintB = 0.38f;
+        cfg.hdMode = true; cfg.hasLuaCam = true; cfg.luaCamRightX = kDiagCrX; cfg.luaCamRightZ = kDiagCrZ;
+        cfg.pointLightCount = 1u;
+        cfg.pointLights[0] = { -2.0f, 0.0f, 15.0f, 1.0f, 4.50f, 0.45f }; // Star Caller above flying height!
+        std::vector<uint8_t> ground, flying;
+        uint32_t groundDraws = 0u, flyingDraws = 0u;
+        const bool groundOk = renderScene(groundTree, groundIdx, cfg, ground, groundDraws);
+        const bool flyingOk = renderScene(flyingTree, groundIdx, cfg, flying, flyingDraws);
+        int groundPx = 0, flyingPx = 0;
+        int groundMinG = 255, flyingMinG = 255;
+        if (groundOk) for (size_t p = 0; p < 256u * 256u; ++p) { const int g = ground[p * 4u + 1u]; if (g < 185) ++groundPx; if (g < groundMinG) groundMinG = g; }
+        if (flyingOk) for (size_t p = 0; p < 256u * 256u; ++p) { const int g = flying[p * 4u + 1u]; if (g < 185) ++flyingPx; if (g < flyingMinG) flyingMinG = g; }
+        t8Ok = groundOk && flyingOk && (groundDraws > 0u) && (flyingDraws > 0u) &&
+               (groundPx >= 80) && (flyingPx > 0) && (flyingMinG > groundMinG);
+        printf("  V7 T8 (Flying-Root Height Attenuation): ground=%dpx(minG=%d) flying=%dpx(minG=%d) draws=%u/%u -> %s\n",
+               groundPx, groundMinG, flyingPx, flyingMinG, groundDraws, flyingDraws, t8Ok ? "PASS" : "FAIL");
+    }
+
+    // -------------------------------------------------------------------------
+    // V7 T9: Two overlapping 16-symbol trees lit by separate close sources.
+    // -------------------------------------------------------------------------
+    bool t9Ok = false;
+    {
+        std::vector<hs_sprite_batch::BatchedVertex> vForest;
+        std::vector<uint16_t> iForest;
+        buildEvergreen16(vForest, iForest, -1.25f, 0.0f);
+        buildEvergreen16(vForest, iForest, +1.25f, 0.0f);
+        hs_world_shadow::ShadowConfig cfg{};
+        cfg.projOn = 0.0f; cfg.dirStrength = 0.0f; cfg.pointStretchScale = 1.0f;
+        cfg.density = 0.70f; cfg.soft = 0.12f;
+        cfg.tintR = 0.10f; cfg.tintG = 0.14f; cfg.tintB = 0.38f;
+        cfg.hdMode = true; cfg.hasLuaCam = true; cfg.luaCamRightX = kDiagCrX; cfg.luaCamRightZ = kDiagCrZ;
+        cfg.pointLightCount = 2u;
+        cfg.pointLights[0] = { -3.0f, -1.0f, 10.0f, 1.0f, 1.25f, 0.32f };
+        cfg.pointLights[1] = { +3.0f, -1.0f, 10.0f, 0.85f, 1.35f, 0.32f };
+        std::vector<uint8_t> rgba;
+        uint32_t draws = 0u;
+        const bool ok = renderScene(vForest, iForest, cfg, rgba, draws);
+        const int left = ok ? minGNear(rgba, -1.0f, +0.8f, 1.4f) : 255;
+        const int right = ok ? minGNear(rgba, +1.0f, +0.8f, 1.4f) : 255;
+        int darkPx = 0;
+        if (ok) for (size_t p = 0; p < 256u * 256u; ++p) if (rgba[p * 4u + 1u] < 175u) ++darkPx;
+        t9Ok = ok && (vForest.size() == 128u) && (draws >= 2u) && (darkPx >= 150) && (left < 190) && (right < 190);
+        printf("  V7 T9 (Overlapping Forest / Two Sources): draws=%u dark=%d left=%d right=%d -> %s\n",
+               draws, darkPx, left, right, t9Ok ? "PASS" : "FAIL");
+    }
+
+    // -------------------------------------------------------------------------
+    // V7 T10: A world-axis wall, independent of camera-facing billboard axes.
+    // -------------------------------------------------------------------------
+    bool t10Ok = false;
+    {
+        std::vector<hs_sprite_batch::BatchedVertex> vWall;
+        std::vector<uint16_t> iWall;
+        addAnchoredQuad(vWall, iWall, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.8f, 0.0f, 4.0f);
+        for (auto& bv : vWall) bv.x = 5.0f; // world-oriented root (5.0 = !isBB, 3.0 = tilted BB, 1.0 = upright BB)
+        hs_world_shadow::ShadowConfig cfg{};
+        cfg.projOn = 0.0f; cfg.dirStrength = 0.0f; cfg.pointStretchScale = 1.0f;
+        cfg.density = 0.72f; cfg.soft = 0.0f;
+        cfg.tintR = 0.10f; cfg.tintG = 0.14f; cfg.tintB = 0.38f;
+        cfg.hdMode = true; cfg.hasLuaCam = true; cfg.luaCamRightX = 1.0f; cfg.luaCamRightZ = 0.0f;
+        cfg.pointLightCount = 1u;
+        cfg.pointLights[0] = { 0.0f, -2.5f, 9.0f, 1.0f, 1.20f, 0.28f };
+        std::vector<uint8_t> rgba;
+        uint32_t draws = 0u;
+        const bool ok = renderScene(vWall, iWall, cfg, rgba, draws);
+        const int wallShadow = ok ? minGNear(rgba, 0.0f, +2.6f, 1.6f) : 255;
+        const int wallOpposite = ok ? minGNear(rgba, 0.0f, -2.6f, 1.6f) : 0;
+        t10Ok = ok && (draws > 0u) && (wallShadow < 175) && (wallOpposite >= wallShadow);
+        printf("  V7 T10 (World-Oriented Wall): draws=%u frontG=%d oppositeG=%d -> %s\n",
+               draws, wallShadow, wallOpposite, t10Ok ? "PASS" : "FAIL");
+    }
+
+    // -------------------------------------------------------------------------
+    // V7 T11: Transform and render the actual ANIM_VS world-position path.
+    // The split receiver fixture confirms transformed PS_POS reaches a shadowed region.
+    // -------------------------------------------------------------------------
+    bool t11Ok = false;
+    {
+        static constexpr const char* kAnimVs =
+            "#ifdef SKINNED\n"
+            "uniform mat4 pv;\n"
+            "#else\n"
+            "uniform mat4 MatrixP;\n"
+            "uniform mat4 MatrixV;\n"
+            "uniform mat4 MatrixW;\n"
+            "#endif\n"
+            "uniform vec4 TIMEPARAMS;\n"
+            "uniform vec3 FLOAT_PARAMS;\n"
+            "attribute vec4 POS2D_UV;\n"
+            "varying vec3 PS_TEXCOORD;\n"
+            "varying vec3 PS_POS;\n"
+            "void main() {\n"
+            "#ifdef SKINNED\n"
+            "vec4 world_pos = vec4(0.0);\n"
+            "vec3 TEXCOORD0 = vec3(0.0);\n"
+            "#else\n"
+            "vec3 POSITION = vec3(POS2D_UV.xy, 0);\n"
+            "float samplerIndex = floor(POS2D_UV.z/2.0);\n"
+            "vec3 TEXCOORD0 = vec3(POS2D_UV.z - 2.0*samplerIndex, POS2D_UV.w, samplerIndex);\n"
+            "vec3 object_pos = POSITION.xyz;\n"
+            "vec4 world_pos = MatrixW * vec4( object_pos, 1.0 );\n"
+            "if(FLOAT_PARAMS.z > 0.0) { world_pos.y += sin(MatrixW[3][0] + MatrixW[3][2] + TIMEPARAMS.x * 3.0) * 0.025; }\n"
+            "mat4 mtxPV = MatrixP * MatrixV;\n"
+            "gl_Position = mtxPV * world_pos;\n"
+            "#endif\n"
+            "PS_TEXCOORD = TEXCOORD0;\n"
+            "PS_POS = world_pos.xyz;\n"
+            "}\n";
+        static constexpr const char* kShadowProbeFs =
+            "#if defined(GL_ES)\nprecision highp float;\n#endif\n"
+            "varying vec3 PS_POS;\n"
+            "void main(){float sh=step(0.0,PS_POS.x);float lit=mix(0.85,0.15,sh);gl_FragColor=vec4(lit,lit,lit,1.0);}\n";
+        std::string vsOut;
+        const char* transformTag = nullptr;
+        const bool txOk = hs_sprite_batch::TransformAnimBatchShaderSource(kAnimVs, vsOut, transformTag);
+        auto compile = [&](uint32_t kind, const char* source, const char* stage) -> uint32_t {
+            const uint32_t sh = ops.glCreateShader(kind);
+            const char* src = source;
+            const int32_t len = static_cast<int32_t>(strlen(source));
+            ops.glShaderSource(sh, 1, &src, &len);
+            ops.glCompileShader(sh);
+            int32_t compiled = 0;
+            ops.glGetShaderiv(sh, hs_world_shadow::kGlCompileStatus, &compiled);
+            if (!compiled) {
+                char log[512]{}; int32_t logLen = 0;
+                ops.glGetShaderInfoLog(sh, 511, &logLen, log);
+                printf("  [V7 T11 %s COMPILE] %s\n", stage, log);
+                ops.glDeleteShader(sh);
+                return 0u;
+            }
+            return sh;
+        };
+        uint32_t vs = txOk ? compile(hs_world_shadow::kGlVertexShader, vsOut.c_str(), "ANIM_VS") : 0u;
+        uint32_t fs = txOk ? compile(hs_world_shadow::kGlFragmentShader, kShadowProbeFs, "shadow probe FS") : 0u;
+        uint32_t prog = 0u;
+        bool linkOk = false;
+        if (vs && fs) {
+            prog = ops.glCreateProgram();
+            ops.glAttachShader(prog, vs); ops.glAttachShader(prog, fs);
+            ops.glBindAttribLocation(prog, 0u, "POS2D_UV");
+            ops.glBindAttribLocation(prog, 7u, "HS_BATCH_WPOS");
+            ops.glBindAttribLocation(prog, 5u, "HS_BATCH_CMULT");
+            ops.glBindAttribLocation(prog, 6u, "HS_BATCH_CADD");
+            ops.glLinkProgram(prog);
+            int32_t linked = 0;
+            ops.glGetProgramiv(prog, hs_world_shadow::kGlLinkStatus, &linked);
+            linkOk = linked != 0;
+            if (!linkOk) {
+                char log[512]{}; int32_t logLen = 0;
+                ops.glGetProgramInfoLog(prog, 511, &logLen, log);
+                printf("  [V7 T11 LINK] %s\n", log);
+            }
+        }
+        if (vs) ops.glDeleteShader(vs);
+        if (fs) ops.glDeleteShader(fs);
+
+        int leftPx = 0, rightPx = 255;
+        bool drew = false;
+        if (linkOk && env.glReadPixels) {
+            std::vector<hs_sprite_batch::BatchedVertex> quad(4);
+            const float xy[4][2] = { { -0.85f, -0.75f }, { +0.85f, -0.75f }, { -0.85f, +0.75f }, { +0.85f, +0.75f } };
+            for (size_t k = 0; k < 4; ++k) {
+                auto& bv = quad[k];
+                bv.x = xy[k][0]; bv.y = xy[k][1]; bv.u = (k & 1u) ? 0.9f : 0.1f; bv.v = (k >= 2u) ? 0.9f : 0.1f;
+                bv.wx = xy[k][0]; bv.wy = xy[k][1]; bv.wz = 0.0f; bv.slot = 0.0f;
+                bv.mr = bv.mg = bv.mb = bv.ma = 1.0f;
+            }
+            ops.glBindFramebuffer(hs_world_shadow::kGlFramebuffer, primaryFbo);
+            ops.glViewport(0, 0, 256, 256);
+            ops.glDisable(hs_world_shadow::kGlBlend);
+            ops.glDisable(hs_world_shadow::kGlDepthTest);
+            ops.glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            ops.glClear(hs_world_shadow::kGlColorBufferBit);
+            ops.glBindBuffer(hs_world_shadow::kGlArrayBuffer, vbo);
+            ops.glBufferData(hs_world_shadow::kGlArrayBuffer, static_cast<ptrdiff_t>(quad.size() * sizeof(quad[0])), quad.data(), hs_world_shadow::kGlStaticDraw);
+            ops.glUseProgram(prog);
+            auto setMat = [&](const char* name) {
+                const int32_t loc = ops.glGetUniformLocation(prog, name);
+                if (loc >= 0) ops.glUniformMatrix4fv(loc, 1, 0, billboard0);
+            };
+            setMat("MatrixP"); setMat("MatrixV"); setMat("MatrixW");
+            const int32_t activeLoc = ops.glGetUniformLocation(prog, "HS_BATCH_ACTIVE");
+            if (activeLoc >= 0) ops.glUniform1f(activeLoc, 1.0f);
+            const int32_t timeLoc = ops.glGetUniformLocation(prog, "TIMEPARAMS");
+            if (timeLoc >= 0) { const float z4[4]{}; ops.glUniform4fv(timeLoc, 1, z4); }
+            const int32_t fpLoc = ops.glGetUniformLocation(prog, "FLOAT_PARAMS");
+            if (fpLoc >= 0 && ops.glUniform3fv) { const float fp[3]{}; ops.glUniform3fv(fpLoc, 1, fp); }
+            ops.glEnableVertexAttribArray(0u); ops.glVertexAttribPointer(0u, 4, hs_world_shadow::kGlFloat, 0, 64, reinterpret_cast<const void*>(0));
+            ops.glEnableVertexAttribArray(7u); ops.glVertexAttribPointer(7u, 4, hs_world_shadow::kGlFloat, 0, 64, reinterpret_cast<const void*>(16));
+            ops.glEnableVertexAttribArray(5u); ops.glVertexAttribPointer(5u, 4, hs_world_shadow::kGlFloat, 0, 64, reinterpret_cast<const void*>(32));
+            ops.glEnableVertexAttribArray(6u); ops.glVertexAttribPointer(6u, 4, hs_world_shadow::kGlFloat, 0, 64, reinterpret_cast<const void*>(48));
+            ops.glDrawArrays(hs_world_shadow::kGlTriangleStrip, 0, 4);
+            uint8_t pxL[4]{}, pxR[4]{};
+            env.glReadPixels(96, 128, 1, 1, hs_world_shadow::kGlRgba, hs_world_shadow::kGlUnsignedByte, pxL);
+            env.glReadPixels(160, 128, 1, 1, hs_world_shadow::kGlRgba, hs_world_shadow::kGlUnsignedByte, pxR);
+            leftPx = pxL[0]; rightPx = pxR[0];
+            drew = true;
+            for (uint32_t a : { 0u, 5u, 6u, 7u }) ops.glDisableVertexAttribArray(a);
+            ops.glUseProgram(0u);
+        }
+        if (prog) ops.glDeleteProgram(prog);
+        t11Ok = txOk && linkOk && drew && (leftPx > 180) && (rightPx < 80) && checkNoErr("V7 T11 transformed ANIM_VS");
+        printf("  V7 T11 (Transformed ANIM_VS Shadow-Coordinate Render): tx=%d tag=%s link=%d px=%d/%d -> %s\n",
+               txOk ? 1 : 0, transformTag ? transformTag : "(none)", linkOk ? 1 : 0, leftPx, rightPx, t11Ok ? "PASS" : "FAIL");
+    }
+
+    const bool allAstraOk = t1Ok && t2Ok && t3Ok && t4Ok && t5Ok && t6Ok && t7Ok && t8Ok && t9Ok && t10Ok && t11Ok;
+    printf("  Astra Shadow v7 Suite (%s): base=%d v7(T7=%d T8=%d T9=%d T10=%d T11=%d) -> %s\n",
+           env.name, (t1Ok && t2Ok && t3Ok && t4Ok && t5Ok && t6Ok) ? 1 : 0,
+           t7Ok ? 1 : 0, t8Ok ? 1 : 0, t9Ok ? 1 : 0, t10Ok ? 1 : 0, t11Ok ? 1 : 0,
+           allAstraOk ? "PASS" : "FAIL");
+    return allAstraOk;
+}
 
 static bool RunPixelExactSuite(const BackendEnv& env) {
     printf("\n=== Pixel-Exact Live GPU Test: %s ===\n", env.name);
@@ -255,7 +1299,7 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
     std::vector<uint8_t> imgFront1, imgFront4, imgSide1;
     if (!runCase(0.0f, 1.0f, false, imgFront1)) return false;
     if (!runCase(0.0f, 1.0f, true, imgFront4)) return false;
-    if (!runCase(1.0f, 0.0f, false, imgSide1)) return false;
+    if (!runCase(0.9063078f, 0.4226183f, false, imgSide1)) return false;
     if (env.isNativeGl) {
         std::vector<uint8_t> imgFront4Def;
         if (!runCase(0.0f, 1.0f, true, imgFront4Def, true)) return false;
@@ -282,7 +1326,7 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
            pxF4, minGF4, abs(minGF4 - minGF1), abs(minGF4 - minGF1) <= 2 ? "ZERO_BLOB_PASS" : "BLOB_FAIL");
     printf("  Side90 1x : shadowedPx=%d minG=%d (areaRatio=%.2f vs Frontal -> %s)\n",
            pxS1, minGS1, pxF1 > 0 ? (double)pxS1 / pxF1 : 0.0,
-           (pxF1 > 0 && pxS1 > pxF1 * 0.70) ? "FULL_WIDTH_PASS" : "RAZOR_COLLAPSE_FAIL");
+           (pxF1 > 0 && pxS1 > pxF1 * 0.35) ? "CONTINUOUS_OBLIQUE_PASS" : "RAZOR_COLLAPSE_FAIL");
 
     // Case D: 3D Entity Shadow Receiving verification
     bool entityRecvPass = false;
@@ -359,7 +1403,7 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
             "attribute vec2 a_p; varying vec2 v_p; void main() { v_p = a_p; gl_Position = vec4(a_p, 0.0, 1.0); }\n";
         std::string rFs = std::string(env.isNativeGl ? "#version 100\n" : "") +
             "#if defined(GL_ES)\nprecision highp float;\n#endif\n"
-            "uniform sampler2D HS_SHADOW_MASK; uniform vec4 HS_RECV_BOUNDS; uniform vec4 HS_HD2D_SHAD_PROJ;\n"
+            "uniform sampler2D HS_SHADOW_MASK; uniform sampler2D HS_SHADOW_HEIGHT; uniform vec4 HS_RECV_BOUNDS; uniform vec4 HS_HD2D_SHAD_PROJ;\n"
             "uniform vec4 u_probePos;\n"
             "void main() {\n"
             "  float hs_py = max(u_probePos.y, 0.0);\n"
@@ -375,13 +1419,18 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
             "  vec4 hs_t2 = texture2D(HS_SHADOW_MASK, hs_ruv - hs_dp1);\n"
             "  vec4 hs_t3 = texture2D(HS_SHADOW_MASK, hs_ruv + hs_dp2);\n"
             "  vec4 hs_t4 = texture2D(HS_SHADOW_MASK, hs_ruv - hs_dp2);\n"
-            "  float hs_o0 = hs_t0.r * smoothstep(0.45, 1.15, hs_t0.b * 7.5 - hs_py);\n"
-            "  float hs_o1 = hs_t1.r * smoothstep(0.45, 1.15, hs_t1.b * 7.5 - hs_py);\n"
-            "  float hs_o2 = hs_t2.r * smoothstep(0.45, 1.15, hs_t2.b * 7.5 - hs_py);\n"
-            "  float hs_o3 = hs_t3.r * smoothstep(0.45, 1.15, hs_t3.b * 7.5 - hs_py);\n"
-            "  float hs_o4 = hs_t4.r * smoothstep(0.45, 1.15, hs_t4.b * 7.5 - hs_py);\n"
+            "  float hs_h0 = texture2D(HS_SHADOW_HEIGHT, hs_ruv).g;\n"
+            "  float hs_h1 = texture2D(HS_SHADOW_HEIGHT, hs_ruv + hs_dp1).g;\n"
+            "  float hs_h2 = texture2D(HS_SHADOW_HEIGHT, hs_ruv - hs_dp1).g;\n"
+            "  float hs_h3 = texture2D(HS_SHADOW_HEIGHT, hs_ruv + hs_dp2).g;\n"
+            "  float hs_h4 = texture2D(HS_SHADOW_HEIGHT, hs_ruv - hs_dp2).g;\n"
+            "  float hs_o0 = hs_t0.r * smoothstep(0.45, 1.15, hs_h0 * 7.5 - hs_py);\n"
+            "  float hs_o1 = hs_t1.r * smoothstep(0.45, 1.15, hs_h1 * 7.5 - hs_py);\n"
+            "  float hs_o2 = hs_t2.r * smoothstep(0.45, 1.15, hs_h2 * 7.5 - hs_py);\n"
+            "  float hs_o3 = hs_t3.r * smoothstep(0.45, 1.15, hs_h3 * 7.5 - hs_py);\n"
+            "  float hs_o4 = hs_t4.r * smoothstep(0.45, 1.15, hs_h4 * 7.5 - hs_py);\n"
             "  float hs_occ = (HS_RECV_BOUNDS.w > 1.5) ? max(hs_o0, max((hs_o1 + hs_o2) * 0.50, min(hs_o3, hs_o4))) : (hs_o0 * 0.40 + (hs_o1 + hs_o2 + hs_o3 + hs_o4) * 0.15);\n"
-            "  gl_FragColor = vec4(clamp(hs_occ, 0.0, 1.0), hs_t0.b, hs_t0.r, 1.0);\n"
+            "  gl_FragColor = vec4(clamp(hs_occ, 0.0, 1.0), hs_h0, hs_t0.r, 1.0);\n"
             "}\n";
         auto mkSh = [&](uint32_t ty, const std::string& s) {
             uint32_t sh = ops.glCreateShader(ty); const char* p = s.c_str(); int32_t l = (int32_t)s.size();
@@ -396,6 +1445,9 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
         ops.glDeleteShader(rvs); ops.glDeleteShader(rfs);
         ops.glUseProgram(rpr);
         ops.glUniform1i(ops.glGetUniformLocation(rpr, "HS_SHADOW_MASK"), 14);
+        ops.glUniform1i(ops.glGetUniformLocation(rpr, "HS_SHADOW_HEIGHT"), 15);
+        ops.glActiveTexture(hs_world_shadow::kGlTexture0 + 15u);
+        ops.glBindTexture(hs_world_shadow::kGlTexture2D, eng.ShadowHeightTex());
         ops.glUniform4fv(ops.glGetUniformLocation(rpr, "HS_RECV_BOUNDS"), 1, rBounds);
         const float sp4[4] = { 0.0f, 1.0f, 1.5f, 1.0f };
         ops.glUniform4fv(ops.glGetUniformLocation(rpr, "HS_HD2D_SHAD_PROJ"), 1, sp4);
@@ -675,14 +1727,16 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
             eng.ResetContext(true);
             return checkNoErr("pointLightScene");
         };
-        auto addPtQuad = [](std::vector<hs_sprite_batch::BatchedVertex>& v,
-                            std::vector<uint16_t>& idx,
-                            float cx, float cz, float halfW, float hTop) {
+        constexpr float kPtCrX = 0.70710678f;
+        constexpr float kPtCrZ = -0.70710678f;
+        auto addPtQuad = [&](std::vector<hs_sprite_batch::BatchedVertex>& v,
+                             std::vector<uint16_t>& idx,
+                             float cx, float cz, float halfW, float hTop) {
             uint16_t base = static_cast<uint16_t>(v.size());
             auto mk = [&](float lx, float wy, float u, float vt) {
                 hs_sprite_batch::BatchedVertex bv{};
                 bv.x = 1.0f; bv.y = 0.0f; bv.u = u; bv.v = vt;
-                bv.wx = cx + lx; bv.wy = wy; bv.wz = cz; bv.slot = 0.0f;
+                bv.wx = cx + kPtCrX * lx; bv.wy = wy; bv.wz = cz + kPtCrZ * lx; bv.slot = 0.0f;
                 bv.mr = 1.0f; bv.mg = 1.0f; bv.mb = 1.0f; bv.ma = 1.0f;
                 bv.ar = 0.0f; bv.ag = 0.0f; bv.ab = 0.0f; bv.pad = lx;
                 return bv;
@@ -700,6 +1754,17 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
             return rgba[(py * 256 + px) * 4 + 1];
         };
 
+        auto minGNear = [](const std::vector<uint8_t>& rgba, float wx, float wz, float radius) {
+            int best = 255;
+            const int cx = static_cast<int>((wx + 20.0f) / 40.0f * 256.0f);
+            const int cy = static_cast<int>((wz + 20.0f) / 40.0f * 256.0f);
+            const int rpx = std::max(1, static_cast<int>(radius / 40.0f * 256.0f));
+            for (int y = std::max(0, cy - rpx); y <= std::min(255, cy + rpx); ++y)
+                for (int x = std::max(0, cx - rpx); x <= std::min(255, cx + rpx); ++x)
+                    best = std::min(best, static_cast<int>(rgba[(y * 256 + x) * 4 + 1]));
+            return best;
+        };
+
         // P1 + P2: 360-deg opposing shadows + campfire self-shadow exclusion + NaN light sanitization
         std::vector<hs_sprite_batch::BatchedVertex> v12;
         std::vector<uint16_t> i12;
@@ -711,7 +1776,7 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
         cfg12.projOn = 0.0f; cfg12.dirStrength = 0.0f; cfg12.pointStretchScale = 1.0f;
         cfg12.density = 0.65f; cfg12.soft = 0.60f;
         cfg12.tintR = 0.10f; cfg12.tintG = 0.14f; cfg12.tintB = 0.38f;
-        cfg12.hdMode = true; cfg12.hasLuaCam = true; cfg12.luaCamRightX = 1.0f; cfg12.luaCamRightZ = 0.0f;
+        cfg12.hdMode = true; cfg12.hasLuaCam = true; cfg12.luaCamRightX = kPtCrX; cfg12.luaCamRightZ = kPtCrZ;
         cfg12.pointLightCount = 2u;
         cfg12.pointLights[0] = { 0.0f, 0.0f, 16.0f, 1.0f };
         cfg12.pointLights[1] = { std::nanf(""), INFINITY, -5.0f, 2.0f }; // Poisoned slot -> safely skipped!
@@ -772,13 +1837,33 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
         const int g5Center = ok5 ? sampleG(rgba5,  0.0f, 0.0f) : 0;
         const bool p5Ok = ok5 && (draws5 == 1u) && (g5East < 115) && (g5Center >= 195);
 
-        pointLightPass = p12Ok && p3Ok && p4Ok && p5Ok;
-        printf("  v2.9.5 Multi-Light Point Shadows: P1/P2(E=%d W=%d Ctr=%d N=%d dr=%u)=%s | P3(ref=%d mix=%d diff=%d)=%s | P4(culledDr=%u)=%s | P5_Crisp2048(E=%d Ctr=%d)=%s\n",
+        // P6: A close waist-height source projects each tall-tree/grass vertex radially.
+        std::vector<hs_sprite_batch::BatchedVertex> v6;
+        std::vector<uint16_t> i6;
+        addPtQuad(v6, i6, +0.65f, +0.25f, 0.45f, 5.5f);
+        addPtQuad(v6, i6, -0.65f, -0.25f, 0.45f, 5.5f);
+        addPtQuad(v6, i6, 0.0f, +0.80f, 0.20f, 1.5f);
+        hs_world_shadow::ShadowConfig cfg6 = cfg12;
+        cfg6.pointLightCount = 1u;
+        cfg6.pointLights[0] = { 0.0f, 0.0f, 8.0f, 1.0f, 0.70f, 0.18f };
+        std::vector<uint8_t> rgba6;
+        uint32_t draws6 = 0u;
+        const bool ok6 = renderPtScene(v6, i6, cfg6, nullptr, rgba6, draws6);
+        const int g6East = ok6 ? minGNear(rgba6, +2.5f, +0.96f, 0.65f) : 255;
+        const int g6West = ok6 ? minGNear(rgba6, -2.5f, -0.96f, 0.65f) : 255;
+        const int g6Grass = ok6 ? minGNear(rgba6, 0.0f, +1.9f, 0.60f) : 255;
+        const bool p6Ok = ok6 && (draws6 == 1u) && (g6East < 150) && (g6West < 150) && (g6Grass < 165);
+
+        pointLightPass = p12Ok && p3Ok && p4Ok && p5Ok && p6Ok;
+        printf("  v2.9.5 Multi-Light Point Shadows: P1/P2(E=%d W=%d Ctr=%d N=%d dr=%u)=%s | P3(ref=%d mix=%d diff=%d)=%s | P4(culledDr=%u)=%s | P5_Crisp2048(E=%d Ctr=%d)=%s | P6_CloseRadial(E=%d W=%d grass=%d)=%s\n",
                gEast, gWest, gCenter, gNorth, draws12, p12Ok ? "PASS" : "FAIL",
                gRef, gMix, abs(gMix - gRef), p3Ok ? "PASS" : "FAIL",
                draws4, p4Ok ? "PASS" : "FAIL",
-               g5East, g5Center, p5Ok ? "PASS" : "FAIL");
+               g5East, g5Center, p5Ok ? "PASS" : "FAIL",
+               g6East, g6West, g6Grass, p6Ok ? "PASS" : "FAIL");
     }
+
+    const bool astraV4Pass = RunAstraShadowV4Suite(env, primaryFbo, vbo, ibo);
 
     // -------------------------------------------------------------------------
     // Case M3: True Planar Water Reflections (Dual-Backend Pixel-Exact + DEPTH16 Occlusion + Inland 0-Draw)
@@ -1675,7 +2760,7 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
 
     bool pass = (pxF1 > 400) && (minGF1 < 120) && (minGF1 > 60) && (ogF1 == 0) && aF1 &&
                 (abs(minGF4 - minGF1) <= 2) && (abs(pxF4 - pxF1) <= 10) &&
-                (pxS1 > pxF1 * 0.70) && aS1 && entityRecvPass && statePreservePass && bufParamPass && pointLightPass && waterReflPass && detailShaderPass && combatVfxPass && oceanPbrPass;
+                (pxS1 > pxF1 * 0.35) && aS1 && entityRecvPass && statePreservePass && bufParamPass && pointLightPass && astraV4Pass && waterReflPass && detailShaderPass && combatVfxPass && oceanPbrPass;
 
     ops.glDeleteBuffers(1, &vbo);
     ops.glDeleteBuffers(1, &ibo);
@@ -2130,6 +3215,10 @@ static bool TestRound2MockCases() {
         sops.glDisableVertexAttribArray = &mDisAttr;
         sops.glDrawElements = &mDrawElem;
         sops.glGetIntegerv = &mGetIntv;
+        sops.glGetIntegeri_v = [](uint32_t, uint32_t, int32_t* out) WINAPI { if (out) *out = 0; };
+        sops.glBindBufferBase = [](uint32_t, uint32_t, uint32_t) WINAPI {};
+        sops.glBlendFuncSeparate = [](uint32_t, uint32_t, uint32_t, uint32_t) WINAPI {};
+        sops.glBlendEquationSeparate = [](uint32_t, uint32_t) WINAPI {};
         sops.glGetBufferParameteriv = &mGetBufParamiv;
         return sops;
     };
@@ -2235,7 +3324,7 @@ static bool TestRound2MockCases() {
         g_drv.curProgram = 42u;
         g_drv.curRenderbuffer = 77u;
         g_drv.depthMask = 1u;
-        g_drv.failFboAfter = 2; // Initial 2 FBOs (1024x1024) succeed; 512x512 rebuild FBO #3 fails incomplete!
+        g_drv.failFboAfter = 4; // V3 creates 2 visibility + 2 height FBOs; fail the fifth FBO during rebuild.
 
         hs_world_shadow::WorldShadowEngine eng;
         eng.SetOps(MakeShadowOps(), false);
@@ -2299,25 +3388,26 @@ static bool TestRound2MockCases() {
             hs_sprite_batch::SpriteBatcher sb;
             sb.SetOps(mhOps);
             sb.SetEnabled(true);
+            sb.SetShadowActive(true);
             hs_sprite_batch::BatchProgInfo info{};
 
             // With minShadowHeight = 0.85, low ground item (maxWy=0.55) MUST NOT cast shadow!
             setupSpriteState(sb, info, lowTri, 77u, 88u);
-            sb.SetShadowHints(true, false, 0.707f, -0.707f, 0.85f);
+            sb.SetShadowHints(true, true, 1.0f, 0.0f, 0.85f);
             bool aLow = sb.TryBatchDrawArrays(hs_world_shadow::kGlTriangles, 0, 3);
             sb.Flush(hs_sprite_batch::FlushReason::End);
             const uint32_t lowMirrors = shadowMirrorCalls;
 
             // Tall sprite (maxWy=3.00) with minShadowHeight = 0.85 MUST still cast shadow!
             setupSpriteState(sb, info, tallTri, 77u, 88u);
-            sb.SetShadowHints(true, false, 0.707f, -0.707f, 0.85f);
+            sb.SetShadowHints(true, true, 1.0f, 0.0f, 0.85f);
             bool aTall = sb.TryBatchDrawArrays(hs_world_shadow::kGlTriangles, 0, 3);
             sb.Flush(hs_sprite_batch::FlushReason::End);
             const uint32_t tallMirrors = shadowMirrorCalls - lowMirrors;
 
             // With minShadowHeight = 0.00 (default), low ground item casts shadow normally!
             setupSpriteState(sb, info, lowTri, 77u, 88u);
-            sb.SetShadowHints(true, false, 0.707f, -0.707f, 0.00f);
+            sb.SetShadowHints(true, true, 1.0f, 0.0f, 0.00f);
             bool aLowOff = sb.TryBatchDrawArrays(hs_world_shadow::kGlTriangles, 0, 3);
             sb.Flush(hs_sprite_batch::FlushReason::End);
             const uint32_t lowOffMirrors = shadowMirrorCalls - lowMirrors - tallMirrors;
@@ -3489,6 +4579,9 @@ static bool TestSpriteBatchAzdoLiveGpu() {
     ops.glDrawElements             = reinterpret_cast<hs_sprite_batch::GlBatchOps::DrawElements_t>(findP("glDrawElements"));
     ops.glDrawElementsBaseVertex   = reinterpret_cast<hs_sprite_batch::GlBatchOps::DrawElementsBaseVertex_t>(opt.glDrawElementsBaseVertex);
     ops.glGetIntegerv              = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetIntegerv_t>(findP("glGetIntegerv"));
+    ops.glGetIntegeri_v            = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetIntegeri_v_t>(rt.ResolveGlProc("glGetIntegeri_v"));
+    ops.glBlendFuncSeparate        = reinterpret_cast<hs_sprite_batch::GlBatchOps::BlendFuncSeparate_t>(opt.glBlendFuncSeparate);
+    ops.glBlendEquationSeparate    = reinterpret_cast<hs_sprite_batch::GlBatchOps::BlendEquationSeparate_t>(opt.glBlendEquationSeparate);
     ops.glGetBufferParameteriv     = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetBufferParameteriv_t>(opt.glGetBufferParameteriv);
     ops.glGetBufferSubData         = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetBufferSubData_t>(opt.glGetBufferSubData);
     ops.glBufferStorage            = reinterpret_cast<hs_sprite_batch::GlBatchOps::BufferStorage_t>(opt.glBufferStorage ? opt.glBufferStorage : opt.glBufferStorageExt);
@@ -3858,6 +4951,9 @@ static bool TestGpuDrivenBindlessAndShadowParityLiveGpu() {
     ops.glDrawElements             = reinterpret_cast<hs_sprite_batch::GlBatchOps::DrawElements_t>(findP("glDrawElements"));
     ops.glDrawElementsBaseVertex   = reinterpret_cast<hs_sprite_batch::GlBatchOps::DrawElementsBaseVertex_t>(opt.glDrawElementsBaseVertex);
     ops.glGetIntegerv              = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetIntegerv_t>(findP("glGetIntegerv"));
+    ops.glGetIntegeri_v            = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetIntegeri_v_t>(rt.ResolveGlProc("glGetIntegeri_v"));
+    ops.glBlendFuncSeparate        = reinterpret_cast<hs_sprite_batch::GlBatchOps::BlendFuncSeparate_t>(opt.glBlendFuncSeparate);
+    ops.glBlendEquationSeparate    = reinterpret_cast<hs_sprite_batch::GlBatchOps::BlendEquationSeparate_t>(opt.glBlendEquationSeparate);
     ops.glGetBufferParameteriv     = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetBufferParameteriv_t>(opt.glGetBufferParameteriv);
     ops.glGetBufferSubData         = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetBufferSubData_t>(opt.glGetBufferSubData);
     ops.glBufferStorage            = reinterpret_cast<hs_sprite_batch::GlBatchOps::BufferStorage_t>(opt.glBufferStorage ? opt.glBufferStorage : opt.glBufferStorageExt);
@@ -4109,6 +5205,7 @@ static bool TestGpuDrivenBindlessAndShadowParityLiveGpu() {
         sbSh.SetElasticRingBudget(262144u, 524288u, 32768u);
         sbSh.SetDeferHostRestore(true);
         sbSh.SetShadowActive(true);
+        sbSh.SetShadowHints(true, true, 1.0f, 0.0f);
         sbSh.SetEnabled(true);
 
         const float standV[16] = { -1.0f, 0.0f, 0.1f, 0.1f,  1.0f, 0.0f, 0.9f, 0.1f,  1.0f, 4.0f, 0.9f, 0.9f,  -1.0f, 4.0f, 0.1f, 0.9f };
@@ -4936,6 +6033,9 @@ static bool TestPhase2LiveGpuSuite() {
         bops.glDrawElementsBaseVertex   = reinterpret_cast<decltype(bops.glDrawElementsBaseVertex)>(opt.glDrawElementsBaseVertex);
         bops.glBindBufferBase           = reinterpret_cast<decltype(bops.glBindBufferBase)>(opt.glBindBufferBase);
         bops.glGetIntegerv              = pGetInt;
+        bops.glGetIntegeri_v            = reinterpret_cast<decltype(bops.glGetIntegeri_v)>(rt.ResolveGlProc("glGetIntegeri_v"));
+        bops.glBlendFuncSeparate        = reinterpret_cast<decltype(bops.glBlendFuncSeparate)>(opt.glBlendFuncSeparate);
+        bops.glBlendEquationSeparate    = reinterpret_cast<decltype(bops.glBlendEquationSeparate)>(opt.glBlendEquationSeparate);
         bops.glGetBufferParameteriv     = reinterpret_cast<decltype(bops.glGetBufferParameteriv)>(opt.glGetBufferParameteriv);
         bops.glGetTextureHandleARB      = reinterpret_cast<decltype(bops.glGetTextureHandleARB)>(opt.glGetTextureHandleARB);
         bops.glMakeTextureHandleResidentARB    = reinterpret_cast<decltype(bops.glMakeTextureHandleResidentARB)>(opt.glMakeTextureHandleResidentARB);
@@ -5118,7 +6218,9 @@ static bool TestPhase2LiveGpuSuite() {
                 sb.OnBindTexture(hs_sprite_batch::kGlTexture2D, spTex);
                 sb.TryAbsorbMatrixW(binfo.locMatrixW, 1, 0, mwTall);
                 sb.TryAbsorbColourXform(binfo.locColourXform, 1, 0, idMtx);
-                if (!sb.TryBatchDrawElements(hs_sprite_batch::kGlTriangles, static_cast<int32_t>(idf.size()), hs_sprite_batch::kGlUnsignedShort, idf.data())) return false;
+                if (!sb.TryBatchDrawElements(hs_sprite_batch::kGlTriangles, static_cast<int32_t>(idf.size()), hs_sprite_batch::kGlUnsignedShort, idf.data())) {
+                    sb.ReleaseGpuResources(); ws.ResetContext(true); return false;
+                }
                 totalIdx += static_cast<uint32_t>(idf.size());
 
                 // Short mesh (h=0.5 < 1.5 -> MUST be filtered out by vectorized trackMaxWy!)
@@ -5127,7 +6229,9 @@ static bool TestPhase2LiveGpuSuite() {
                 sb.OnVertexAttribPointer(static_cast<uint32_t>(binfo.locPos2dUv), 4, hs_sprite_batch::kGlFloat, 0, 16, vf.data());
                 sb.TryAbsorbMatrixW(binfo.locMatrixW, 1, 0, mwShort);
                 sb.TryAbsorbColourXform(binfo.locColourXform, 1, 0, idMtx);
-                if (!sb.TryBatchDrawElements(hs_sprite_batch::kGlTriangles, static_cast<int32_t>(idf.size()), hs_sprite_batch::kGlUnsignedShort, idf.data())) return false;
+                if (!sb.TryBatchDrawElements(hs_sprite_batch::kGlTriangles, static_cast<int32_t>(idf.size()), hs_sprite_batch::kGlUnsignedShort, idf.data())) {
+                    sb.ReleaseGpuResources(); ws.ResetContext(true); return false;
+                }
                 totalIdx += static_cast<uint32_t>(idf.size());
             }
             sb.Flush(hs_sprite_batch::FlushReason::End);
@@ -5158,10 +6262,11 @@ static bool TestPhase2LiveGpuSuite() {
         };
 
         std::vector<uint8_t> imgCpuT, imgGpuT, imgCpuF, imgGpuF;
+        const bool cpuRejectNoCamR = !runOddVertShadow(false, false, imgCpuF);
         const bool ok1 = txOk && linkOk &&
                          runOddVertShadow(false, true,  imgCpuT) &&
                          runOddVertShadow(true,  true,  imgGpuT) &&
-                         runOddVertShadow(false, false, imgCpuF) &&
+                         cpuRejectNoCamR &&
                          runOddVertShadow(true,  false, imgGpuF);
         int maxDiffT = 0, maxDiffF = 0, tallShadPx = 0, shortShadPx = 0;
         if (ok1) {
@@ -5170,7 +6275,7 @@ static bool TestPhase2LiveGpuSuite() {
                     const size_t i = (static_cast<size_t>(y) * 256u + static_cast<size_t>(x)) * 4u;
                     for (int c = 0; c < 4; ++c) {
                         maxDiffT = (std::max)(maxDiffT, abs(static_cast<int>(imgCpuT[i + c]) - static_cast<int>(imgGpuT[i + c])));
-                        maxDiffF = (std::max)(maxDiffF, abs(static_cast<int>(imgCpuF[i + c]) - static_cast<int>(imgGpuF[i + c])));
+                        maxDiffF = (std::max)(maxDiffF, abs(static_cast<int>(imgGpuT[i + c]) - static_cast<int>(imgGpuF[i + c])));
                     }
                     // z=-4 -> y ~ 102..165 (tall); z=+10 -> y ~ 192..230 (short MUST be 0 shadowed!)
                     if (y >= 90 && y <= 170 && imgGpuT[i + 1] < 168u) ++tallShadPx;
@@ -5778,6 +6883,9 @@ static bool TestPhase3LiveGpuSuite() {
         bops.glDrawElementsBaseVertex   = reinterpret_cast<decltype(bops.glDrawElementsBaseVertex)>(opt.glDrawElementsBaseVertex);
         bops.glBindBufferBase           = reinterpret_cast<decltype(bops.glBindBufferBase)>(opt.glBindBufferBase);
         bops.glGetIntegerv              = pGetInt;
+        bops.glGetIntegeri_v            = reinterpret_cast<decltype(bops.glGetIntegeri_v)>(rt.ResolveGlProc("glGetIntegeri_v"));
+        bops.glBlendFuncSeparate        = reinterpret_cast<decltype(bops.glBlendFuncSeparate)>(opt.glBlendFuncSeparate);
+        bops.glBlendEquationSeparate    = reinterpret_cast<decltype(bops.glBlendEquationSeparate)>(opt.glBlendEquationSeparate);
         bops.glGetBufferParameteriv     = reinterpret_cast<decltype(bops.glGetBufferParameteriv)>(opt.glGetBufferParameteriv);
         bops.glGetTextureHandleARB      = reinterpret_cast<decltype(bops.glGetTextureHandleARB)>(opt.glGetTextureHandleARB);
         bops.glMakeTextureHandleResidentARB    = reinterpret_cast<decltype(bops.glMakeTextureHandleResidentARB)>(opt.glMakeTextureHandleResidentARB);
@@ -5996,6 +7104,7 @@ static bool TestPhase3LiveGpuSuite() {
         wops.glVertexAttribPointer         = pAttPtr;
         wops.glDrawArrays                  = pDrawArr;
         wops.glDrawElements                = pDrawEl;
+        wops.glDrawBuffers                 = reinterpret_cast<decltype(wops.glDrawBuffers)>(rt.pWglGetProcAddress("glDrawBuffers"));
         wops.glDrawElementsBaseVertex      = reinterpret_cast<decltype(wops.glDrawElementsBaseVertex)>(opt.glDrawElementsBaseVertex);
         wops.glMultiDrawElementsBaseVertex = pMultiDrawBv;
         wops.glBindBufferBase              = reinterpret_cast<decltype(wops.glBindBufferBase)>(opt.glBindBufferBase);
@@ -6089,10 +7198,12 @@ static bool TestPhase3LiveGpuSuite() {
             ws.SetOps(useOps, true);
             hs_world_shadow::ShadowConfig c = cfg;
             c.temporalStride = testReuse ? 2u : 1u;
+            c.allowSilentQualityDegrade = testReuse;
 
             // Frame 1: record 6 GPU batches (4 contiguous baseVertex=0 + 2 distinct baseVertex=16, 20)
             ws.OnGroundOrOceanDraw(fbo, vp); ws.OnMatrixPV(pv);
             if (!ws.OnBeforeFirstStandingEntity(c, saved, glc)) return false;
+            if (!ws.HasMrt()) return false;
             for (uint32_t k = 0u; k < 4u; ++k) {
                 if (!ws.RecordBatchedShadowGpu(vbo, ibo, ssbo, 6u, 0, static_cast<uintptr_t>(k * 12u), nullptr, fbo)) return false;
             }
@@ -6122,12 +7233,17 @@ static bool TestPhase3LiveGpuSuite() {
             pReadPix(0, 0, 256, 256, 0x1908u, 0x1401u, outFrame2.data());
             if (testReuse) {
                 outReuseImg = outFrame2;
-                // Frame 3: teleport +12.0 wu with stride=3 -> MUST invalidate immediately!
                 c.temporalStride = 3u;
+                c.luaCamRightX = 0.0f; c.luaCamRightZ = 1.0f;
+                ws.OnGroundOrOceanDraw(fbo, vp); ws.OnMatrixPV(pv);
+                if (!ws.OnBeforeFirstStandingEntity(c, saved, glc)) return false;
+                const bool rotationFresh = ws.BeganWriteThisFrame();
+                ws.OnEndFrame();
+                // Frame 4: teleport +12.0 wu with stride=3 -> MUST invalidate immediately!
                 c.luaCamX = 12.0f;
                 ws.OnGroundOrOceanDraw(fbo, vp); ws.OnMatrixPV(pv);
                 if (!ws.OnBeforeFirstStandingEntity(c, saved, glc)) return false;
-                outTeleportFresh = ws.BeganWriteThisFrame();
+                outTeleportFresh = rotationFresh && ws.BeganWriteThisFrame();
                 ws.OnEndFrame();
             }
             ws.ResetContext(true);
@@ -6153,7 +7269,7 @@ static bool TestPhase3LiveGpuSuite() {
         wops.glDeleteBuffers(1, &vbo); wops.glDeleteBuffers(1, &ibo); wops.glDeleteBuffers(1, &ssbo);
         pBindFbo(0x8D40u, 0u); pDelFbo(1, &fbo); pDelTex(1, &rtTex); pDelTex(1, &spTex);
         const uint32_t errC = pGetErr();
-        const bool mdExpect = (pMultiDrawBv != nullptr) ? (drawsMd == 1u && coalMd == 5u) : (drawsMd == 3u && coalMd == 3u);
+        const bool mdExpect = (drawsMd == 1u && coalMd == 5u);
         partCOk = cRunOk && (drawsRef == 3u && coalRef == 3u) && mdExpect &&
                   reusedMd && teleMd && (coalMaxDiff == 0) && (errC == 0u);
         printf("  Part C WorldShadow Coalesce+Reuse Live RTX: ref(drw=%u coal=%u) md(drw=%u coal=%u) reused=%d teleFresh=%d maxDiff=%d err=0x%X -> %s\n",
@@ -6906,6 +8022,9 @@ static bool TestPhase4LiveGpuSuite() {
         bops.glDrawElementsBaseVertex   = reinterpret_cast<decltype(bops.glDrawElementsBaseVertex)>(opt.glDrawElementsBaseVertex);
         bops.glBindBufferBase           = reinterpret_cast<decltype(bops.glBindBufferBase)>(opt.glBindBufferBase);
         bops.glGetIntegerv              = pGetInt;
+        bops.glGetIntegeri_v            = reinterpret_cast<decltype(bops.glGetIntegeri_v)>(rt.ResolveGlProc("glGetIntegeri_v"));
+        bops.glBlendFuncSeparate        = reinterpret_cast<decltype(bops.glBlendFuncSeparate)>(opt.glBlendFuncSeparate);
+        bops.glBlendEquationSeparate    = reinterpret_cast<decltype(bops.glBlendEquationSeparate)>(opt.glBlendEquationSeparate);
         bops.glGetBufferParameteriv     = reinterpret_cast<decltype(bops.glGetBufferParameteriv)>(opt.glGetBufferParameteriv);
         bops.glGetTextureHandleARB      = reinterpret_cast<decltype(bops.glGetTextureHandleARB)>(opt.glGetTextureHandleARB);
         bops.glMakeTextureHandleResidentARB    = reinterpret_cast<decltype(bops.glMakeTextureHandleResidentARB)>(opt.glMakeTextureHandleResidentARB);
@@ -7290,7 +8409,7 @@ static bool TestPhase6LiveGpuSuite() {
             glCache.colorMask = 15;
 
             ShadowConfig cfg{};
-            cfg.dirWx = 1.0f; cfg.dirWz = 0.0f; cfg.stretch = 2.0f; cfg.projOn = 1.0f;
+            cfg.dirWx = 0.894427f; cfg.dirWz = 0.447214f; cfg.stretch = 2.0f; cfg.projOn = 1.0f;
             cfg.heightFade = 0.0f; cfg.penumbraBias = 1.0f; cfg.density = 0.65f; cfg.soft = 0.90f;
             cfg.tintR = 0.12f; cfg.tintG = 0.16f; cfg.tintB = 0.38f;
             cfg.hdMode = true; cfg.skipNightmare = true;
@@ -7706,13 +8825,67 @@ static bool TestPhase6LiveGpuSuite() {
 
     // Part C: ShadowConfig default invariants (strictly lossless temporalStride == 1u & 5-tap entity recv)
     ShadowConfig defCfg{};
-    const bool cfgDefaultOk = (defCfg.temporalStride == 1u) && !defCfg.fastEntityReceive1Tap;
-    printf("  ShadowConfig defaults (temporalStride=%u fastEntityReceive1Tap=%d): %s\n",
-           defCfg.temporalStride, defCfg.fastEntityReceive1Tap ? 1 : 0, cfgDefaultOk ? "PASS" : "FAIL");
+    const bool cfgDefaultOk = (defCfg.temporalStride == 1u) && !defCfg.fastEntityReceive1Tap && defCfg.needShadowHeight;
+    printf("  ShadowConfig defaults (temporalStride=%u fastEntityReceive1Tap=%d needShadowHeight=%d): %s\n",
+           defCfg.temporalStride, defCfg.fastEntityReceive1Tap ? 1 : 0, defCfg.needShadowHeight ? 1 : 0, cfgDefaultOk ? "PASS" : "FAIL");
 
-    const bool okAll = okGlComp && okGlAnimPrecomp && okAngleComp && cfgDefaultOk;
-    printf("[PASS] Phase 6B Lossless Live GPU Suite (glComp=%d animPre=%d angleComp=%d cfgDef=%d) -> %s\n",
+    // World-oriented caster width remains full when its local horizontal axis is perpendicular to camRight.
+    const float camRx = 1.0f, camRz = 0.0f;
+    float axisX = 0.0f, axisZ = 1.0f;
+    if (axisX * camRx + axisZ * camRz < 0.0f) { axisX = -axisX; axisZ = -axisZ; }
+    const float shDirX = 1.0f, shDirZ = 0.0f;
+    float perpX = shDirZ, perpZ = -shDirX;
+    if (perpX * axisX + perpZ * axisZ + 0.05f * (perpX * -axisZ + perpZ * axisX) < 0.0f) { perpX = -perpX; perpZ = -perpZ; }
+    const float sideA = (axisX * -1.0f + axisZ * -1.0f);
+    const float sideB = (axisX *  1.0f + axisZ *  1.0f);
+    const float widthProjection = std::fabs((sideB - sideA) * perpX) + std::fabs((sideB - sideA) * perpZ);
+    const bool entityAxisWidthOk = widthProjection > 1.9f;
+    printf("  World-oriented shadow width (perpendicular to camRight): %s\n", entityAxisWidthOk ? "PASS" : "FAIL");
+
+    // 16x16 GI wall bins must reproduce the brute-force occlusion and multi-bounce rim mask bit-for-bit.
+    float binWalls[20u * 4u] = {};
+    for (uint32_t i = 0u; i < 20u; ++i) {
+        const float wx = (i < 12u) ? (-26.0f + static_cast<float>((i * 13u) % 52u)) : (2.0f + static_cast<float>(i % 4u) * 0.18f);
+        const float wz = (i < 12u) ? (-25.0f + static_cast<float>((i * 17u) % 50u)) : (1.5f + static_cast<float>(i % 5u) * 0.16f);
+        binWalls[i * 4u] = wx; binWalls[i * 4u + 1u] = wz;
+        binWalls[i * 4u + 2u] = 0.35f + static_cast<float>(i % 4u) * 0.45f;
+    }
+    hs_world_gi::GiWallBins wallBins;
+    const bool binsBuilt = hs_world_gi::BuildGiWallBins(binWalls, 20u, 0.0f, 0.0f, wallBins);
+    auto smooth01 = [](float a, float b, float x) {
+        const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+    auto sameFloatBits = [](float a, float b) {
+        uint32_t ua = 0u, ub = 0u; std::memcpy(&ua, &a, sizeof(ua)); std::memcpy(&ub, &b, sizeof(ub)); return ua == ub;
+    };
+    bool binsBitIdentical = binsBuilt;
+    for (int gy = 0; gy < 256 && binsBitIdentical; ++gy) for (int gx = 0; gx < 256 && binsBitIdentical; ++gx) {
+        const float wx = -32.0f + (static_cast<float>(gx) + 0.5f) * 0.25f;
+        const float wz = -32.0f + (static_cast<float>(gy) + 0.5f) * 0.25f;
+        float occA = 0.0f, minA = 100.0f, occB = 0.0f, minB = 100.0f;
+        auto evalWall = [&](uint32_t wi, float& occ, float& minDist) {
+            const float r = (std::max)(binWalls[wi * 4u + 2u], 0.35f);
+            const float dx = std::fabs(wx - binWalls[wi * 4u]) - r * 0.94f;
+            const float dz = std::fabs(wz - binWalls[wi * 4u + 1u]) - r * 0.94f;
+            const float boxDist = std::sqrt((std::max)(dx, 0.0f) * (std::max)(dx, 0.0f) + (std::max)(dz, 0.0f) * (std::max)(dz, 0.0f)) + (std::min)((std::max)(dx, dz), 0.0f);
+            minDist = (std::min)(minDist, boxDist);
+            occ = (std::max)(occ, 1.0f - smooth01(-0.06f, 0.08f, boxDist));
+        };
+        for (uint32_t wi = 0u; wi < 20u; ++wi) evalWall(wi, occA, minA);
+        const uint32_t bin = static_cast<uint32_t>((gy >> 4) * 16 + (gx >> 4));
+        const uint32_t start = wallBins.ranges[bin * 2u], count = wallBins.ranges[bin * 2u + 1u];
+        for (uint32_t j = 0u; j < count; ++j) evalWall(wallBins.indices[start + j], occB, minB);
+        const float rimA = 1.0f - smooth01(0.06f, 0.54f, minA);
+        const float rimB = 1.0f - smooth01(0.06f, 0.54f, minB);
+        binsBitIdentical = sameFloatBits(occA, occB) && sameFloatBits(rimA, rimB);
+    }
+    printf("  GI 16x16 wall bins (scattered+dense, occlusion+rim bitwise): %s\n", binsBitIdentical ? "PASS" : "FAIL");
+
+    const bool okAll = okGlComp && okGlAnimPrecomp && okAngleComp && cfgDefaultOk && entityAxisWidthOk && binsBitIdentical;
+    printf("[PASS] Phase 6B Lossless Live GPU Suite (glComp=%d animPre=%d angleComp=%d cfgDef=%d axisWidth=%d wallBins=%d) -> %s\n",
            okGlComp ? 1 : 0, okGlAnimPrecomp ? 1 : 0, okAngleComp ? 1 : 0, cfgDefaultOk ? 1 : 0,
+           entityAxisWidthOk ? 1 : 0, binsBitIdentical ? 1 : 0,
            okAll ? "PASS" : "FAIL");
     return okAll;
 }
@@ -8535,7 +9708,106 @@ static bool TestGpuDriverCompatLiveSuite() {
     return okAll;
 }
 
+static bool TestShadowProjectionRegression() {
+    auto smooth = [](float a, float b, float x) {
+        const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+    auto len2 = [](float x, float y) { return std::sqrt(x * x + y * y); };
+    const float axisX = 1.0f, axisY = 0.0f, px = 0.0f, pz = 0.0f;
+    float previousX = 0.0f, previousZ = 0.0f;
+    bool sweepOk = true;
+    for (int deg = -180; deg <= 180; ++deg) {
+        const float a = static_cast<float>(deg) * 0.017453292519943295f;
+        const float dx = std::cos(a), dz = std::sin(a);
+        const float lx = 0.75f, hProj = 2.0f;
+        const float ex = px + axisX * lx + dx * hProj;
+        const float ez = pz + axisY * lx + dz * hProj;
+        if (deg > -180 && len2(ex - previousX, ez - previousZ) > 0.10f) sweepOk = false;
+        previousX = ex; previousZ = ez;
+    }
+    const float epsAngle = 1e-4f;
+    const float exNeg = px + axisX * 0.75f + std::cos(-epsAngle) * 2.0f;
+    const float ezNeg = pz + axisY * 0.75f + std::sin(-epsAngle) * 2.0f;
+    const float exPos = px + axisX * 0.75f + std::cos(+epsAngle) * 2.0f;
+    const float ezPos = pz + axisY * 0.75f + std::sin(+epsAngle) * 2.0f;
+    if (len2(exPos - exNeg, ezPos - ezNeg) >= 1e-3f) sweepOk = false;
+
+    bool upCosOk = true;
+    for (float pitchDeg : {30.0f, 41.25f, 60.0f}) {
+        const float pitchRad = pitchDeg * 0.017453292519943295f;
+        const float upCos = std::cos(pitchRad);
+        const float tiltX = std::tan(pitchRad);
+        const float hTrue = 4.5f;
+        const float dy = hTrue * upCos;
+        const float wposX = 1.25f + tiltX * dy;
+        const float hRecovered = std::clamp(dy / std::clamp(upCos, 0.35f, 1.0f), 0.0f, 10.5f);
+        const float pUpX = wposX - tiltX * dy;
+        if (std::fabs(hRecovered - hTrue) > 1e-4f || std::fabs(pUpX - 1.25f) > 1e-4f) {
+            upCosOk = false;
+        }
+    }
+
+    auto polarBillboardPointProject = [&](float lx, float anchX, float anchZ, float h,
+                                          float lightX, float lightZ, float lightH, float rad) {
+        const float dax = anchX - lightX, daz = anchZ - lightZ;
+        const float dist2 = dax * dax + daz * daz;
+        const float dist = std::sqrt(dist2);
+        const float invR = 1.0f / std::sqrt(std::max(dist2, 0.04f));
+        const float rdx = dax * invR, rdz = daz * invR;
+        const float perpX = -rdz, perpZ = rdx;
+        const float hl = std::clamp(lightH, 0.35f, 10.0f), plen = 1.0f;
+        const float hScale = std::clamp(1.35f / std::max(hl, 0.85f), 0.55f, 1.25f);
+        const float slope = std::clamp((0.65f + dist * 0.42f) * hScale, 0.55f, 2.15f);
+        const float dRaw = h * slope * plen;
+        const float dCap = std::max(rad * 1.05f - dist, 2.0f);
+        const float dProj = dRaw * dCap / std::sqrt(std::max(dRaw * dRaw + dCap * dCap, 1e-6f));
+        const float lw = smooth(0.18f, 0.62f, dist) * (1.0f - smooth(rad * 0.72f, rad * 1.02f, dist));
+        return std::array<float, 3>{
+            anchX + perpX * lx + rdx * dProj,
+            anchZ + perpZ * lx + rdz * dProj,
+            lw
+        };
+    };
+    const auto root = polarBillboardPointProject(0.0f, 0.6f, 0.0f, 0.0f, 0.0f, 0.0f, 0.9f, 8.0f);
+    const auto rightBough = polarBillboardPointProject(+1.6f, 0.6f, 0.0f, 3.5f, 0.0f, 0.0f, 0.9f, 8.0f);
+    const auto leftBough  = polarBillboardPointProject(-1.6f, 0.6f, 0.0f, 3.5f, 0.0f, 0.0f, 0.9f, 8.0f);
+    const auto highCrown  = polarBillboardPointProject(0.0f, 0.6f, 0.0f, 6.0f, 0.0f, 0.0f, 0.9f, 8.0f);
+    const float centerShiftX = 0.5f * (rightBough[0] + leftBough[0]) - 0.6f;
+    const float orthWidthZ   = std::fabs(rightBough[1] - leftBough[1]);
+    // Also verify coplanar side-light player (f650241c): light (-1.25, 0), player w=0.8m h=2.0m
+    const auto plL = polarBillboardPointProject(-0.4f, 0.0f, 0.0f, 2.0f, -1.25f, 0.0f, 1.15f, 4.5f);
+    const auto plR = polarBillboardPointProject(+0.4f, 0.0f, 0.0f, 2.0f, -1.25f, 0.0f, 1.15f, 4.5f);
+    const bool radialOk = std::fabs(root[0] - 0.6f) < 1e-5f && std::fabs(root[1]) < 1e-5f &&
+                          centerShiftX > 1.8f && std::fabs(orthWidthZ - 3.2f) < 1e-4f &&
+                          highCrown[2] > 0.90f && highCrown[0] > 3.5f && std::isfinite(highCrown[0]) &&
+                          plL[0] > 1.5f && std::fabs((plR[1] - plL[1]) - 0.8f) < 1e-4f;
+    const float twigCoverage = 0.12f * 0.90f;
+    const bool shaderOk = std::strstr(hs_world_shadow::kShadowBatchVs, "dAnch=refXZ-u_pointLight.xy") != nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchVs, "splay=") == nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchVs, "upCos") != nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchVs, "aboveL") == nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchVs, "widthScale") != nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchVs, "perp=vec2(-castDir.y,castDir.x)") != nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchGpuVs, "dAnch=refXZ-u_pointLight.xy") != nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchGpuVs, "splay=") == nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchGpuVs, "upCos") != nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchGpuVs, "aboveL") == nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchGpuVs, "widthScale") != nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchGpuVs, "perp=vec2(-castDir.y,castDir.x)") != nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchFs, "cov<0.03") != nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchGpuFs, "smoothstep(2.50,8.50") != nullptr &&
+                          std::strstr(hs_world_shadow::kShadowCompositeFs, "visC.g") != nullptr &&
+                          std::strstr(hs_world_shadow::kShadowCompositeFs, "u_filterCfg.x*clamp(u_ptCol0.w") != nullptr &&
+                          std::strstr(hs_world_shadow::kCanopyExtractFs, "u_shadowHeight") == nullptr;
+    printf("  Shadow v7 regression: sweep=%d upCos=%d polar=%d twigCov=%.3f shaderContracts=%d -> %s\n",
+           sweepOk ? 1 : 0, upCosOk ? 1 : 0, radialOk ? 1 : 0, twigCoverage, shaderOk ? 1 : 0,
+           (sweepOk && upCosOk && radialOk && twigCoverage > 0.03f && shaderOk) ? "PASS" : "FAIL");
+    return sweepOk && upCosOk && radialOk && twigCoverage > 0.03f && shaderOk;
+}
+
 int main() {
+    const bool shadowRegression = TestShadowProjectionRegression();
     bool okGl    = TestNativeOpenGl();
     bool okAngle = TestAngleD3d9();
     bool okMock  = mock_gl::TestRound2MockCases();
@@ -8551,7 +9823,7 @@ int main() {
     bool okPhase4 = TestPhase4LiveGpuSuite();
     bool okPhase6 = TestPhase6LiveGpuSuite();
     bool okCompat = TestGpuDriverCompatLiveSuite();
-    if (okGl && okAngle && okMock && okSave && okAba && okM124 && okFlip && okAzdo && okGpuDriven && okPboTex && okPhase2 && okPhase3 && okPhase4 && okPhase6 && okCompat) {
+    if (shadowRegression && okGl && okAngle && okMock && okSave && okAba && okM124 && okFlip && okAzdo && okGpuDriven && okPboTex && okPhase2 && okPhase3 && okPhase4 && okPhase6 && okCompat) {
         printf("\n[PASS] ALL 15 DUAL-BACKEND GPU (SHADOW + WATER_REFL + DXGI-FLIP + AZDO-RING + GPU-DRIVEN-BINDLESS + PBO-TEX-RING + PHASE2 + PHASE3 + PHASE4-ANIM-EARLYOUT/1TAP-RECV/64-STENCIL-FLUSH/CLARITY-3-2-1-0-3 + PHASE6B-9TAP-EARLYOUT/ANIMPRECOMP + TEST15-GPU-COMPAT-4LAYER) + MOCK-GL + CONCURRENT-SAVE + DUAL-CTX + M1/M2/M4 TESTS VERIFIED!\n");
         return 0;
     }

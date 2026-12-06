@@ -11,7 +11,9 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 
 #include "hardware_tier.h"
 
@@ -20,6 +22,13 @@ namespace hs_elastic_pool {
 inline constexpr uint8_t kPressureAbundant = 0u;
 inline constexpr uint8_t kPressureModerate = 1u;
 inline constexpr uint8_t kPressureTight    = 2u;
+
+inline bool SafeComputeAllocationBytes(size_t count, size_t stride, size_t& outBytes) noexcept {
+    outBytes = 0u;
+    if (count != 0u && stride > std::numeric_limits<size_t>::max() / count) return false;
+    outBytes = count * stride;
+    return true;
+}
 
 struct ElasticHostSnapshot {
     hs_hw_tier::HardwareTier tier               = hs_hw_tier::HardwareTier::Unleashed;
@@ -51,6 +60,135 @@ struct ElasticPoolPlan {
     bool     enableGpuDrivenBindless   = false;
 };
 
+// POD snapshot for logs/telemetry. Caps are policy limits; the other fields are
+// independently measured quantities and must not be inferred from a cap.
+struct ElasticPoolTelemetry {
+    uint64_t capBytes               = 0u;
+    uint64_t requestedBytes         = 0u;
+    uint64_t allocatedBytes         = 0u;
+    uint64_t activeBytes            = 0u;
+    uint64_t retainedBytes          = 0u;
+    uint64_t driverCurrentUsageBytes= 0u;
+    uint64_t highWaterBytes         = 0u;
+    uint64_t capObjects             = 0u;
+    uint64_t requestedObjects       = 0u;
+    uint64_t allocatedObjects      = 0u;
+    uint64_t activeObjects         = 0u;
+    uint64_t retainedObjects       = 0u;
+    uint64_t highWaterObjects      = 0u;
+};
+
+enum class ElasticControllerPhase : uint8_t {
+    Stable = 0u,
+    GrowPending,
+    ShrinkPending,
+    SafeTrim,
+};
+
+struct ElasticControllerConfig {
+    uint8_t  shrinkConfirmWindows = 3u;
+    uint8_t  cooldownWindows      = 8u;
+};
+
+struct ElasticControllerState {
+    uint8_t                pressureLevel = kPressureAbundant;
+    uint8_t                candidateLevel = kPressureAbundant;
+    uint8_t                candidateWindows = 0u;
+    uint8_t                cooldownRemaining = 0u;
+    ElasticControllerPhase phase = ElasticControllerPhase::Stable;
+    uint64_t               transitions = 0u;
+    ElasticPoolTelemetry   telemetry{};
+};
+
+inline void SetElasticTelemetry(ElasticControllerState& state,
+                                const ElasticPoolTelemetry& telemetry) noexcept {
+    state.telemetry = telemetry;
+}
+
+// Samples pressure with separate entry/exit thresholds. `state.pressureLevel`
+// selects the hysteresis band; callers can pass the result to AdvanceElasticController.
+inline uint8_t SampleElasticPressure(const ElasticControllerState& state,
+                                     const ElasticHostSnapshot& snap) noexcept {
+    const uint8_t current = std::min<uint8_t>(state.pressureLevel, kPressureTight);
+    uint8_t ramLevel = kPressureAbundant;
+    if (snap.availRamMb > 0u) {
+        if (current == kPressureTight) {
+            if (snap.availRamMb < 5120u) ramLevel = kPressureTight;
+            else if (snap.availRamMb < 9216u) ramLevel = kPressureModerate;
+        } else if (current == kPressureModerate) {
+            if (snap.availRamMb < 4096u) ramLevel = kPressureTight;
+            else if (snap.availRamMb < 9216u) ramLevel = kPressureModerate;
+        } else {
+            if (snap.availRamMb < 4096u) ramLevel = kPressureTight;
+            else if (snap.availRamMb < 8192u) ramLevel = kPressureModerate;
+        }
+    }
+
+    uint8_t vramLevel = kPressureAbundant;
+    const bool validVram = std::isfinite(snap.vramBudgetMb) && std::isfinite(snap.vramUsedMb) &&
+                           snap.vramBudgetMb > 256.0f && snap.vramUsedMb >= 0.0f;
+    if (validVram) {
+        const float ratio = snap.vramUsedMb / snap.vramBudgetMb;
+        if (current == kPressureTight) {
+            if (ratio > 0.72f) vramLevel = kPressureTight;
+            else if (ratio > 0.58f) vramLevel = kPressureModerate;
+        } else if (current == kPressureModerate) {
+            if (ratio > 0.78f) vramLevel = kPressureTight;
+            else if (ratio > 0.58f) vramLevel = kPressureModerate;
+        } else {
+            if (ratio > 0.78f) vramLevel = kPressureTight;
+            else if (ratio > 0.62f) vramLevel = kPressureModerate;
+        }
+    }
+    return std::max(ramLevel, vramLevel);
+}
+
+// Pressure increases take effect immediately. Pressure decreases need multiple
+// consecutive windows plus a cooldown, and return true only at a safe trim point.
+inline bool AdvanceElasticController(ElasticControllerState& state,
+                                     uint8_t sampledPressure,
+                                     bool safeToTrim,
+                                     const ElasticControllerConfig& config = {}) noexcept {
+    sampledPressure = std::min<uint8_t>(sampledPressure, kPressureTight);
+    if (state.cooldownRemaining > 0u) --state.cooldownRemaining;
+
+    if (sampledPressure > state.pressureLevel) {
+        state.pressureLevel = sampledPressure;
+        state.candidateLevel = sampledPressure;
+        state.candidateWindows = 0u;
+        state.cooldownRemaining = config.cooldownWindows;
+        state.phase = ElasticControllerPhase::GrowPending;
+        if (state.transitions != UINT64_MAX) ++state.transitions;
+        return false;
+    }
+
+    if (sampledPressure >= state.pressureLevel) {
+        state.candidateLevel = state.pressureLevel;
+        state.candidateWindows = 0u;
+        state.phase = ElasticControllerPhase::Stable;
+        return false;
+    }
+
+    if (state.candidateLevel != sampledPressure) {
+        state.candidateLevel = sampledPressure;
+        state.candidateWindows = 1u;
+    } else if (state.candidateWindows < UINT8_MAX) {
+        ++state.candidateWindows;
+    }
+    state.phase = ElasticControllerPhase::ShrinkPending;
+    const uint8_t needed = std::max<uint8_t>(1u, config.shrinkConfirmWindows);
+    if (state.candidateWindows < needed || state.cooldownRemaining > 0u || !safeToTrim) {
+        return false;
+    }
+
+    state.pressureLevel = state.candidateLevel;
+    state.candidateWindows = 0u;
+    state.cooldownRemaining = config.cooldownWindows;
+    state.phase = ElasticControllerPhase::SafeTrim;
+    if (state.transitions != UINT64_MAX) ++state.transitions;
+    return true;
+}
+
 inline uint64_t QueryLiveAvailRamMb() noexcept {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
@@ -58,13 +196,17 @@ inline uint64_t QueryLiveAvailRamMb() noexcept {
     return static_cast<uint64_t>(ms.ullAvailPhys / (1024ULL * 1024ULL));
 }
 
-inline ElasticPoolPlan ComputeElasticPlan(const ElasticHostSnapshot& snap) noexcept {
+inline ElasticPoolPlan ComputeElasticPlan(const ElasticHostSnapshot& snap,
+                                          uint8_t pressureOverride = UINT8_MAX) noexcept {
     ElasticPoolPlan p{};
 
+    const bool validVram = std::isfinite(snap.vramBudgetMb) && std::isfinite(snap.vramUsedMb) &&
+                           snap.vramBudgetMb > 256.0f && snap.vramUsedMb >= 0.0f;
+    const float vramUseRatio = validVram ? (snap.vramUsedMb / snap.vramBudgetMb) : 0.0f;
     const bool ramTight    = (snap.availRamMb > 0ULL && snap.availRamMb < 4096ULL);
-    const bool vramTight   = (snap.vramBudgetMb > 256.0f && snap.vramUsedMb > snap.vramBudgetMb * 0.78f);
+    const bool vramTight   = validVram && vramUseRatio > 0.78f;
     const bool ramMod      = (snap.availRamMb > 0ULL && snap.availRamMb < 8192ULL);
-    const bool vramMod     = (snap.vramBudgetMb > 256.0f && snap.vramUsedMb > snap.vramBudgetMb * 0.62f);
+    const bool vramMod     = validVram && vramUseRatio > 0.62f;
 
     if (ramTight || vramTight) {
         p.pressureLevel = kPressureTight;
@@ -72,6 +214,10 @@ inline ElasticPoolPlan ComputeElasticPlan(const ElasticHostSnapshot& snap) noexc
         p.pressureLevel = kPressureModerate;
     } else {
         p.pressureLevel = kPressureAbundant;
+    }
+
+    if (pressureOverride <= kPressureTight) {
+        p.pressureLevel = pressureOverride;
     }
 
     // CPU elastic worker ceiling

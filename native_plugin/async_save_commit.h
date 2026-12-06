@@ -42,6 +42,7 @@ public:
     explicit AsyncSaveQueue(size_t maxQueueBytes = kDefaultMaxQueueBytes)
         : maxQueueBytes_(maxQueueBytes > 0 ? maxQueueBytes : kDefaultMaxQueueBytes) {
         InitializeCriticalSection(&cs_);
+        InitializeCriticalSection(&shutdownCs_);
         InitializeConditionVariable(&cvWork_);
         InitializeConditionVariable(&cvDone_);
         InitializeConditionVariable(&cvSpace_);
@@ -51,7 +52,8 @@ public:
     }
 
     ~AsyncSaveQueue() {
-        ShutdownAndFlush();
+        if (!ShutdownAndFlushResult(30000)) ShutdownAndFlushResult(INFINITE);
+        DeleteCriticalSection(&shutdownCs_);
         DeleteCriticalSection(&cs_);
     }
 
@@ -382,26 +384,47 @@ public:
         LeaveCriticalSection(&cs_);
     }
 
-    // Idempotent drain & clean join of writer thread (never call inside DllMain detach!).
-    void ShutdownAndFlush() {
+    using WaitForSingleObjectFn_t = DWORD (WINAPI*)(HANDLE, DWORD);
+    void SetWaitForSingleObjectFnForTest(WaitForSingleObjectFn_t fn) noexcept {
+        waitFn_ = fn ? fn : &WaitForSingleObject;
+    }
+    bool ShutdownFailed() const noexcept { return shutdownFailed_.load(std::memory_order_acquire); }
+
+    bool ShutdownAndFlushResult(DWORD timeoutMs = 30000) {
+        EnterCriticalSection(&shutdownCs_);
         EnterCriticalSection(&cs_);
         shuttingDown_ = true;
         stopRequested_ = true;
         WakeAllConditionVariable(&cvWork_);
         WakeAllConditionVariable(&cvSpace_);
         HANDLE th = workerThread_;
-        workerThread_ = nullptr;
         LeaveCriticalSection(&cs_);
-
-        if (th) {
-            WaitForSingleObject(th, 30000);
-            CloseHandle(th);
+        if (!th) {
+            shutdownFailed_.store(false, std::memory_order_release);
+            LeaveCriticalSection(&shutdownCs_);
+            return true;
         }
-
+        const DWORD waitResult = (waitFn_ ? waitFn_ : &WaitForSingleObject)(th, timeoutMs);
+        if (waitResult != WAIT_OBJECT_0) {
+            shutdownFailed_.store(true, std::memory_order_release);
+            LeaveCriticalSection(&shutdownCs_);
+            return false; // retain the live handle/state; a later call may join it
+        }
+        bool ownsHandle = false;
         EnterCriticalSection(&cs_);
-        workerStarted_ = false;
+        if (workerThread_ == th) {
+            workerThread_ = nullptr;
+            workerStarted_ = false;
+            ownsHandle = true;
+        }
         LeaveCriticalSection(&cs_);
+        if (ownsHandle) CloseHandle(th);
+        shutdownFailed_.store(false, std::memory_order_release);
+        LeaveCriticalSection(&shutdownCs_);
+        return true;
     }
+
+    void ShutdownAndFlush() { (void)ShutdownAndFlushResult(30000); }
 
     uint64_t EnqueuedCount() const noexcept { return enqueuedCount_.load(std::memory_order_relaxed); }
     uint64_t CommittedCount() const noexcept { return committedCount_.load(std::memory_order_relaxed); }
@@ -737,6 +760,7 @@ private:
     size_t                           maxQueueBytes_;
     double                           qpcToUs_ = 0.1;
     CRITICAL_SECTION                 cs_{};
+    CRITICAL_SECTION                 shutdownCs_{};
     CONDITION_VARIABLE               cvWork_{};
     CONDITION_VARIABLE               cvDone_{};
     CONDITION_VARIABLE               cvSpace_{};
@@ -752,6 +776,8 @@ private:
     uint64_t                         completedSeq_  = 0;
     size_t                           pendingBytes_  = 0;
     HANDLE                           workerThread_  = nullptr;
+    WaitForSingleObjectFn_t           waitFn_         = &WaitForSingleObject;
+    std::atomic<bool>                 shutdownFailed_{false};
     SeqResult                        resultRing_[kResultRingSize]{};
     FlushFileBuffersFn_t             flushFn_       = &FlushFileBuffers;
 

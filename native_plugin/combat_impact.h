@@ -33,6 +33,7 @@ inline constexpr uint32_t kMaxSparks      = 192u;
 inline constexpr uint32_t kMaxShockRings  = 16u;
 inline constexpr uint32_t kMaxImpactGlows = 16u;
 inline constexpr uint32_t kGlDynamicDraw  = 0x88E8u;
+inline constexpr uint32_t kVfxVertexCapacity = 6144u;
 
 enum class ImpactStyle : uint8_t {
     Physical = 0, // Spear, Ham Bat, Fists, Boomerang (crisp white-silver)
@@ -285,6 +286,7 @@ public:
     bool BindAndApplyOnMainThread(uint8_t* cmd, uintptr_t entityKey,
                                   float rawX, float rawY, float rawZ,
                                   int64_t nowQpc, double qpcInvFreq) noexcept {
+        (void)rawY;
         if (!cmd || entityKey == 0 || activeCount_.load(std::memory_order_relaxed) == 0u) return false;
         if (!enabled_.load(std::memory_order_relaxed)) return false;
 
@@ -619,6 +621,7 @@ public:
     bool IsFailed() const noexcept { return failed_; }
     uint32_t LastDrawVerts() const noexcept { return lastDrawVerts_; }
     uint32_t TotalDraws() const noexcept { return totalDraws_; }
+    uint32_t GeometryOverflowCount() const noexcept { return geometryOverflowCount_.load(std::memory_order_relaxed); }
 
     // Synchronizes bursts from engine, builds 240Hz geometry, and draws into currently-bound PrimaryRT!
     bool RenderIntoPrimaryRt(CombatImpactEngine& engine,
@@ -642,6 +645,9 @@ public:
 
         // 2. Build 240Hz triangles; fast-exit with 0 GL calls when no active particles!
         verts_.clear();
+        if (verts_.capacity() < kVfxVertexCapacity) {
+            verts_.reserve(kVfxVertexCapacity);
+        }
         BuildGeometry(nowQpc, qpcInvFreq);
         if (verts_.empty()) return true;
 
@@ -873,16 +879,27 @@ private:
         }
     }
 
-    void PushTri(const VfxVertex& a, const VfxVertex& b, const VfxVertex& c) {
-        if (verts_.size() + 3u > 4096u) return;
+    void PushTri(const VfxVertex& a, const VfxVertex& b, const VfxVertex& c) noexcept {
+        if (verts_.size() > verts_.capacity() || verts_.capacity() - verts_.size() < 3u) {
+            geometryOverflowCount_.fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
         verts_.push_back(a);
         verts_.push_back(b);
         verts_.push_back(c);
     }
 
-    void PushQuad(const VfxVertex& p0, const VfxVertex& p1, const VfxVertex& p2, const VfxVertex& p3) {
-        PushTri(p0, p1, p2);
-        PushTri(p1, p3, p2);
+    void PushQuad(const VfxVertex& p0, const VfxVertex& p1, const VfxVertex& p2, const VfxVertex& p3) noexcept {
+        if (verts_.size() > verts_.capacity() || verts_.capacity() - verts_.size() < 6u) {
+            geometryOverflowCount_.fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
+        verts_.push_back(p0);
+        verts_.push_back(p1);
+        verts_.push_back(p2);
+        verts_.push_back(p1);
+        verts_.push_back(p3);
+        verts_.push_back(p2);
     }
 
     void BuildGeometry(int64_t nowQpc, double qpcInvFreq) {
@@ -1196,6 +1213,7 @@ private:
     uint32_t rngState_ = 0xA341316Cu;
     uint32_t lastDrawVerts_ = 0u;
     uint32_t totalDraws_ = 0u;
+    std::atomic<uint32_t> geometryOverflowCount_{0u};
 
     ActiveSlash slashes_[kMaxSlashArcs]{};
     ActiveSpark sparks_[kMaxSparks]{};

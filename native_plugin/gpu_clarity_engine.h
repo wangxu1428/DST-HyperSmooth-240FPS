@@ -187,6 +187,12 @@ struct KnownGlState {
     int32_t curProgram     = -1;   // >= 0: valid GL_CURRENT_PROGRAM
     int32_t activeTexEnum  = -1;   // >= kGlTexture0 (0x84C0): valid GL_ACTIVE_TEXTURE
     int32_t boundTex0      = -1;   // >= 0: valid GL_TEXTURE_BINDING_2D on GL_TEXTURE0
+    int32_t image0Binding  = -1;   // >= 0: valid GL_IMAGE_BINDING_NAME for image unit 0
+    int32_t image0Level    = -1;
+    int32_t image0Layered  = -1;
+    int32_t image0Layer    = -1;
+    int32_t image0Access   = -1;
+    int32_t image0Format   = -1;
     int8_t  scissorEnabled = -1;   // 0=OFF, 1=ON, -1=unknown (query glIsEnabled)
     bool    sampleTimer    = true; // false: skip GL_TIME_ELAPSED Begin/End & Harvest (avoids nesting & query stalls)
 };
@@ -1250,7 +1256,17 @@ private:
         }
 
         // 2. Write enhanced result back into srcFbo STRICTLY BEFORE UI draws!
-        ops_.glBindImageTexture(0u, 0u, 0, 0, 0, kGlWriteOnly, kGlRgba8);
+        if (knownState && knownState->image0Binding >= 0 && knownState->image0Level >= 0 &&
+            knownState->image0Layered >= 0 && knownState->image0Layer >= 0 &&
+            knownState->image0Access >= 0 && knownState->image0Format >= 0) {
+            ops_.glBindImageTexture(0u, static_cast<uint32_t>(knownState->image0Binding),
+                knownState->image0Level, static_cast<uint8_t>(knownState->image0Layered),
+                knownState->image0Layer, static_cast<uint32_t>(knownState->image0Access),
+                static_cast<uint32_t>(knownState->image0Format));
+        } else {
+            // Do not leave texOut_ bound as WRITE_ONLY while the following blit reads it.
+            ops_.glBindImageTexture(0u, 0u, 0, 0, 0, kGlWriteOnly, kGlRgba8);
+        }
         ops_.glBindFramebuffer(kGlReadFramebuffer, fboOut_);
         ops_.glBindFramebuffer(kGlDrawFramebuffer, srcFbo);
         ops_.glBlitFramebuffer(0, 0, vpW, vpH, 0, 0, vpW, vpH, kGlColorBufferBit, kGlNearest);

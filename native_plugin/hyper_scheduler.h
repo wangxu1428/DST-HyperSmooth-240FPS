@@ -28,6 +28,35 @@ inline double FrameWorkDeadlineUs(uint32_t targetFps) noexcept {
     return 800000.0 / static_cast<double>(fps); // Reserve 20% for remaining frame work.
 }
 
+struct UsefulWorkEstimate {
+    uint32_t usefulJobs = 0u;
+    uint32_t nonEmptyBuckets = 0u;
+    uint32_t maxBucketJobs = 0u;
+    uint32_t totalJobs = 0u;
+};
+
+// Conservatively discount duplicate entity jobs: dispatch overhead is rarely
+// repaid when a small number of entities fan out into many staged commands.
+inline UsefulWorkEstimate EstimateUsefulWork(const uint32_t* bucketJobs, uint32_t bucketCount) noexcept {
+    UsefulWorkEstimate e{};
+    if (!bucketJobs) return e;
+    for (uint32_t i = 0u; i < bucketCount; ++i) {
+        const uint32_t n = bucketJobs[i];
+        e.totalJobs += n;
+        if (n != 0u) ++e.nonEmptyBuckets;
+        e.maxBucketJobs = std::max(e.maxBucketJobs, n);
+        // Up to four useful units per bucket job; cap skew's contribution so a
+        // single long bucket cannot make an otherwise tiny batch look parallel.
+        e.usefulJobs += std::min(n, 4u);
+    }
+    return e;
+}
+
+inline bool ShouldDispatchMt(const UsefulWorkEstimate& e, uint32_t workers) noexcept {
+    if (workers <= 1u || e.totalJobs < 32u || e.usefulJobs < 32u || e.nonEmptyBuckets < 2u) return false;
+    return e.maxBucketJobs * 4u <= e.totalJobs * 3u;
+}
+
 class ShadowUpdateCadence {
 public:
     uint32_t Stride() const noexcept { return stride_; }

@@ -1535,19 +1535,54 @@ inline float OptimizeParamSubset(ParamVector& best, const int* indices, int coun
     return bestLoss;
 }
 
-// Re-center CDL triplets strictly around neutral mean so CDL never duplicates
-// global exposure / lightness / gamma.
+// Project each CDL triplet onto the intersection of its value bounds and
+// zero-mean plane. The bounded multiplier search is the Euclidean projection
+// onto sum(clamp(value - lambda)) == target.
 inline void EnforceZeroMeanCdl(ParamVector& p) noexcept {
-    auto recenter = [&](int r, int g, int b, float target) {
-        const float m = (p.v[r] + p.v[g] + p.v[b]) / 3.0f;
-        const float d = m - target;
-        p.v[r] = ClampF(p.v[r] - d, kCapabilityWhitelist[r].minVal, kCapabilityWhitelist[r].maxVal);
-        p.v[g] = ClampF(p.v[g] - d, kCapabilityWhitelist[g].minVal, kCapabilityWhitelist[g].maxVal);
-        p.v[b] = ClampF(p.v[b] - d, kCapabilityWhitelist[b].minVal, kCapabilityWhitelist[b].maxVal);
+    auto project = [&](int r, int g, int b, float target) {
+        const int idx[3] = { r, g, b };
+        float lo = 0.0f;
+        float hi = 0.0f;
+        for (int c = 0; c < 3; ++c) {
+            const auto& spec = kCapabilityWhitelist[idx[c]];
+            lo = (c == 0) ? p.v[idx[c]] - spec.maxVal
+                          : std::min(lo, p.v[idx[c]] - spec.maxVal);
+            hi = (c == 0) ? p.v[idx[c]] - spec.minVal
+                          : std::max(hi, p.v[idx[c]] - spec.minVal);
+        }
+        for (int iter = 0; iter < 32; ++iter) {
+            const float mid = (lo + hi) * 0.5f;
+            float sum = 0.0f;
+            for (int c = 0; c < 3; ++c) {
+                const auto& spec = kCapabilityWhitelist[idx[c]];
+                sum += ClampF(p.v[idx[c]] - mid, spec.minVal, spec.maxVal);
+            }
+            if (sum > target) lo = mid;
+            else hi = mid;
+        }
+        const float lambda = (lo + hi) * 0.5f;
+        for (int c = 0; c < 3; ++c) {
+            const auto& spec = kCapabilityWhitelist[idx[c]];
+            p.v[idx[c]] = ClampF(p.v[idx[c]] - lambda, spec.minVal, spec.maxVal);
+        }
+        // Remove the tiny bisection residual while respecting each channel's bounds.
+        for (int iter = 0; iter < 3; ++iter) {
+            float residual = target - (p.v[r] + p.v[g] + p.v[b]);
+            if (std::fabs(residual) <= 1e-6f) break;
+            for (int c = 0; c < 3 && std::fabs(residual) > 1e-6f; ++c) {
+                const auto& spec = kCapabilityWhitelist[idx[c]];
+                const float room = residual > 0.0f ? spec.maxVal - p.v[idx[c]]
+                                                   : p.v[idx[c]] - spec.minVal;
+                const float adjust = residual > 0.0f ? std::min(residual, room)
+                                                     : std::max(residual, -room);
+                p.v[idx[c]] += adjust;
+                residual -= adjust;
+            }
+        }
     };
-    recenter(kP_SlopeR,  kP_SlopeG,  kP_SlopeB,  1.0f);
-    recenter(kP_OffsetR, kP_OffsetG, kP_OffsetB, 0.0f);
-    recenter(kP_PowerR,  kP_PowerG,  kP_PowerB,  1.0f);
+    project(kP_SlopeR,  kP_SlopeG,  kP_SlopeB,  3.0f);
+    project(kP_OffsetR, kP_OffsetG, kP_OffsetB, 0.0f);
+    project(kP_PowerR,  kP_PowerG,  kP_PowerB,  3.0f);
 }
 
 // Main Pure-CPU Dual-Mode Solver (runs on background worker thread; zero GL/UI deps!)

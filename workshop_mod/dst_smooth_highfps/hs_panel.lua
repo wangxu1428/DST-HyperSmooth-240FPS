@@ -82,10 +82,17 @@ local function CreateLiveCustomizerPanel(hud)
     -- Position inner child container inside SCALEMODE_PROPORTIONAL anchor so offsets use
     -- resolution-independent virtual 720p units instead of unscaled raw screen pixels.
     local panel = root:AddChild(Widget("HyperSmoothLivePanelBody"))
-    panel:SetPosition(-244, -4, 0)
+    local function ApplyPanelScale(user_scale)
+        local sc = tonumber(user_scale) or 1.00
+        if sc < 0.75 then sc = 0.75 elseif sc > 1.50 then sc = 1.50 end
+        panel:SetScale(sc, sc, 1)
+        panel:SetPosition(-((W * 0.5 + 26) * sc), -4, 0)
+    end
+    ApplyPanelScale(type(api.GetPanelScale) == "function" and api.GetPanelScale() or 1.00)
 
     -- All shared widget registries live in tables to stay far below Lua 5.1's 200-local / 60-upvalue limits.
-    local UI = { zh_now = is_zh, info = nil, pro_chrome = {} }
+    local UI = { zh_now = is_zh, info = nil, pro_chrome = {}, sw_anim = {} }
+    UI.ApplyPanelScale = ApplyPanelScale
     local pages = {}
     local ApplyMode = nil
     UI.panel = panel
@@ -117,8 +124,27 @@ local function CreateLiveCustomizerPanel(hud)
     }
 
     -- ------------------------------------------------------------------------
-    -- Tiny widget factory helpers (only methods present on every DST widget build)
     -- ------------------------------------------------------------------------
+    -- Obsidian & Warm Brass Atelier UI Primitive Engine (100% Fail-Closed!)
+    --   * Loads 4x-supersampled custom sprites from images/hs_ui_atlas.xml
+    --   * Gracefully falls back to images/global.xml square.tex if unavailable
+    -- ------------------------------------------------------------------------
+    local HS_UI_ATLAS = "images/hs_ui_atlas.xml"
+    local function NewAtlasImg(parent, tex, x, y, w, h, r, g, b, a, clickable)
+        local ok, im = pcall(Image, HS_UI_ATLAS, tex)
+        if not (ok and im) then
+            im = Image("images/global.xml", "square.tex")
+        end
+        im = parent:AddChild(im)
+        if w and h then im:ScaleToSize(w, h) end
+        im:SetPosition(x, y, 0)
+        if r then im:SetTint(r, g, b, a or 1.0) end
+        if not clickable and type(im.SetClickable) == "function" then
+            im:SetClickable(false)
+        end
+        return im
+    end
+
     local function NewImage(parent, x, y, w, h, r, g, b, a, clickable)
         local im = parent:AddChild(Image("images/global.xml", "square.tex"))
         im:ScaleToSize(w, h)
@@ -129,6 +155,80 @@ local function CreateLiveCustomizerPanel(hud)
             im:SetClickable(false)
         end
         return im
+    end
+
+    local function NewNineSlice(parent, prefix, c, x, y, w, h, r, g, b, a, clickable)
+        local root_n = parent:AddChild(Widget("HS_9S_" .. prefix))
+        root_n:SetPosition(x, y, 0)
+        local mw = math.max(1, w - 2 * c)
+        local mh = math.max(1, h - 2 * c)
+        local hw, hh = w * 0.5, h * 0.5
+        local parts = {
+            NewAtlasImg(root_n, prefix .. "_tl.tex", -hw + c * 0.5,  hh - c * 0.5, c,  c,  r, g, b, a, clickable),
+            NewAtlasImg(root_n, prefix .. "_t.tex",  0,              hh - c * 0.5, mw, c,  r, g, b, a, clickable),
+            NewAtlasImg(root_n, prefix .. "_tr.tex",  hw - c * 0.5,  hh - c * 0.5, c,  c,  r, g, b, a, clickable),
+            NewAtlasImg(root_n, prefix .. "_l.tex",  -hw + c * 0.5,  0,            c,  mh, r, g, b, a, clickable),
+            NewAtlasImg(root_n, prefix .. "_c.tex",  0,              0,            mw, mh, r, g, b, a, clickable),
+            NewAtlasImg(root_n, prefix .. "_r.tex",   hw - c * 0.5,  0,            c,  mh, r, g, b, a, clickable),
+            NewAtlasImg(root_n, prefix .. "_bl.tex", -hw + c * 0.5, -hh + c * 0.5, c,  c,  r, g, b, a, clickable),
+            NewAtlasImg(root_n, prefix .. "_b.tex",  0,             -hh + c * 0.5, mw, c,  r, g, b, a, clickable),
+            NewAtlasImg(root_n, prefix .. "_br.tex",  hw - c * 0.5, -hh + c * 0.5, c,  c,  r, g, b, a, clickable),
+        }
+        return {
+            root = root_n, parts = parts,
+            SetTint = function(self, tr, tg, tb, ta)
+                for i = 1, 9 do self.parts[i]:SetTint(tr, tg, tb, ta) end
+            end,
+            Show = function(self) self.root:Show() end,
+            Hide = function(self) self.root:Hide() end,
+            SetPosition = function(self, px, py, pz) self.root:SetPosition(px, py, pz or 0) end,
+        }
+    end
+
+    local function NewPill(parent, x, y, w, h, r, g, b, a, clickable, small)
+        local root_p = parent:AddChild(Widget("HS_Pill"))
+        root_p:SetPosition(x, y, 0)
+        local prefix = small and "pill_sm" or "pill"
+        local cap = math.min(w * 0.45, math.max(5, h * (small and 0.36 or 0.38)))
+        local cw = math.max(1, w - 2 * cap)
+        local lx = -(cw * 0.5 + cap * 0.5)
+        local rx =  (cw * 0.5 + cap * 0.5)
+        local pl = NewAtlasImg(root_p, prefix .. "_l.tex", lx, 0, cap, h, r, g, b, a, clickable)
+        local pc = NewAtlasImg(root_p, prefix .. "_c.tex", 0,  0, cw,  h, r, g, b, a, clickable)
+        local pr = NewAtlasImg(root_p, prefix .. "_r.tex", rx, 0, cap, h, r, g, b, a, clickable)
+        return {
+            root = root_p, l = pl, c = pc, r = pr,
+            SetTint = function(self, tr, tg, tb, ta)
+                self.l:SetTint(tr, tg, tb, ta)
+                self.c:SetTint(tr, tg, tb, ta)
+                self.r:SetTint(tr, tg, tb, ta)
+            end,
+            Show = function(self) self.root:Show() end,
+            Hide = function(self) self.root:Hide() end,
+            SetPosition = function(self, px, py, pz) self.root:SetPosition(px, py, pz or 0) end,
+        }
+    end
+
+    local function NewPillRim(parent, x, y, w, h, r, g, b, a)
+        local root_p = parent:AddChild(Widget("HS_PillRim"))
+        root_p:SetPosition(x, y, 0)
+        local cap = math.min(w * 0.45, math.max(6, h * 0.38))
+        local cw = math.max(1, w - 2 * cap)
+        local lx = -(cw * 0.5 + cap * 0.5)
+        local rx =  (cw * 0.5 + cap * 0.5)
+        local pl = NewAtlasImg(root_p, "pill_rim_l.tex", lx, 0, cap, h, r, g, b, a, false)
+        local pc = NewAtlasImg(root_p, "pill_rim_c.tex", 0,  0, cw,  h, r, g, b, a, false)
+        local pr = NewAtlasImg(root_p, "pill_rim_r.tex", rx, 0, cap, h, r, g, b, a, false)
+        return {
+            root = root_p, l = pl, c = pc, r = pr,
+            SetTint = function(self, tr, tg, tb, ta)
+                self.l:SetTint(tr, tg, tb, ta)
+                self.c:SetTint(tr, tg, tb, ta)
+                self.r:SetTint(tr, tg, tb, ta)
+            end,
+            Show = function(self) self.root:Show() end,
+            Hide = function(self) self.root:Hide() end,
+        }
     end
 
     local function NewText(parent, size, str, x, y, w, h, align, r, g, b, a, font)
@@ -176,7 +276,7 @@ local function CreateLiveCustomizerPanel(hud)
         local fx = nil
         if not nofx then
             fx = { hover = 0.0, hover_t = 0.0, press = 0.0 }
-            fx.img = NewImage(parent, x, y, w, h, 1.0, 0.95, 0.80, 0.0)
+            fx.img = NewPill(parent, x, y, w, h, 0.96, 0.86, 0.62, 0.0, false, h <= 22)
         end
         local btn = parent:AddChild(ImageButton("images/global_redux.xml", "blank.tex", "spinner_focus.tex"))
         btn.scale_on_focus = false
@@ -249,40 +349,61 @@ local function CreateLiveCustomizerPanel(hud)
     end
     UI.WrapText = WrapText
 
-    -- Sliding pill switch (replaces ugly [ON]/[OFF] text)
+    -- True rounded capsule switch with 240Hz smooth ease-out sliding & Slate<->Jade color blend
+    local function PaintSwitchVisual(sw, p)
+        local tr = 0.18 + (0.12 - 0.18) * p
+        local tg = 0.21 + (0.68 - 0.21) * p
+        local tb = 0.28 + (0.56 - 0.28) * p
+        sw.track:SetTint(tr, tg, tb, 0.96)
+        local kr = 0.72 + (1.00 - 0.72) * p
+        local kg = 0.76 + (1.00 - 0.76) * p
+        local kb = 0.82 + (1.00 - 0.82) * p
+        sw.knob:SetTint(kr, kg, kb, 1.0)
+        sw.knob:SetPosition(sw.x - 9 + 18 * p, sw.y, 0)
+    end
     local function MakeSwitch(parent, x, y)
-        local sw = { x = x, y = y }
-        sw.track = NewImage(parent, x, y, 36, 16, 0.22, 0.24, 0.30, 0.95)
-        sw.knob = NewImage(parent, x - 9, y, 12, 12, 0.66, 0.69, 0.75, 1.0)
+        local sw = { x = x, y = y, pos = 0.0, target = 0.0, inited = false }
+        sw.track = NewAtlasImg(parent, "pill_track.tex", x, y, 38, 18, 0.18, 0.21, 0.28, 0.96)
+        sw.knob  = NewAtlasImg(parent, "pill_knob.tex",  x - 9, y, 16, 16, 0.74, 0.78, 0.84, 1.0)
         return sw
     end
     local function SetSwitch(sw, on)
         if not sw then return end
-        if on then
-            sw.track:SetTint(0.14, 0.64, 0.56, 0.98)
-            sw.knob:SetTint(1.0, 1.0, 1.0, 1.0)
-            sw.knob:SetPosition(sw.x + 9, sw.y, 0)
+        local tgt = on and 1.0 or 0.0
+        sw.target = tgt
+        if not sw.inited then
+            sw.inited = true
+            sw.pos = tgt
+            PaintSwitchVisual(sw, tgt)
+            return
+        end
+        if math.abs(sw.pos - tgt) > 0.005 then
+            UI.sw_anim[sw] = true
         else
-            sw.track:SetTint(0.22, 0.24, 0.30, 0.95)
-            sw.knob:SetTint(0.66, 0.69, 0.75, 1.0)
-            sw.knob:SetPosition(sw.x - 9, sw.y, 0)
+            sw.pos = tgt
+            PaintSwitchVisual(sw, tgt)
         end
     end
 
     -- ------------------------------------------------------------------------
-    -- Frame: deep-navy glass body, amber hairline, header band
+    -- Frame: Obsidian & Warm Brass Atelier shell (soft 9-slice shadow, 12px rounded obsidian glass,
+    --        subtle top header sheen, crisp 1px warm-brass rim, tapered gold hairline)
     -- ------------------------------------------------------------------------
-    NewImage(panel, 0, 0, W + 4, H + 4, 0.95, 0.74, 0.36, 0.50)
-    UI.panel_bg = NewImage(panel, 0, 0, W, H, 0.046, 0.054, 0.074, 0.95, true)
-    NewImage(panel, 0, H * 0.5 - 23, W, 46, 0.078, 0.092, 0.130, 0.99)
-    NewImage(panel, 0, H * 0.5 - 46, W, 2, 0.95, 0.74, 0.36, 0.85)
+    NewNineSlice(panel, "sh9", 18, 0, -2, W + 30, H + 30, 0.0, 0.0, 0.0, 0.62, false)
+    UI.panel_bg = NewNineSlice(panel, "r12", 12, 0, 0, W, H, 0.052, 0.064, 0.088, 0.96, true)
+    NewAtlasImg(panel, "grad_v.tex", 0, H * 0.5 - 28, W - 12, 54, 0.26, 0.34, 0.48, 0.14, false)
+    NewNineSlice(panel, "rim12", 12, 0, 0, W, H, 0.90, 0.72, 0.36, 0.42, false)
+    NewAtlasImg(panel, "divider_fade.tex", 0, H * 0.5 - 46, W - 20, 2, 0.92, 0.74, 0.38, 0.78, false)
 
-    UI.title = NewText(panel, 22, "HyperShade", -W * 0.5 + 114, H * 0.5 - 16, 206, 28, G.ANCHOR_LEFT, 0.98, 0.80, 0.42, 1.0)
-    UI.subtitle = NewText(panel, 12, "", -W * 0.5 + 114, H * 0.5 - 35, 206, 16, G.ANCHOR_LEFT, 0.62, 0.70, 0.80, 0.95)
+    NewAtlasImg(panel, "ico_spark.tex", -W * 0.5 + 22, H * 0.5 - 17, 16, 16, 0.95, 0.76, 0.38, 0.96, false)
+    UI.title = NewText(panel, 21, is_zh and "HyperSmooth 专业版" or "HyperSmooth Pro", -W * 0.5 + 144, H * 0.5 - 16, 220, 28, G.ANCHOR_LEFT, 0.97, 0.82, 0.48, 1.0)
+    UI.subtitle = NewText(panel, 13, "", -W * 0.5 + 122, H * 0.5 - 35, 214, 18, G.ANCHOR_LEFT, 0.62, 0.70, 0.82, 0.94)
 
-    -- Feedback QQ group (always visible in both modes); click = copy group number to clipboard
+    -- Feedback QQ group pill (always visible in both modes); click = copy group number to clipboard
     UI.QQ_GROUP = "978808336"
-    UI.qq_btn = NewButton(panel, W * 0.5 - 106, H * 0.5 - 35, 200, 18, "", 13, function()
+    NewPill(panel, W * 0.5 - 104, H * 0.5 - 35, 186, 18, 0.10, 0.13, 0.18, 0.78, false, true)
+    NewAtlasImg(panel, "ico_copy.tex", W * 0.5 - 187, H * 0.5 - 35, 11, 11, 0.78, 0.84, 0.92, 0.85, false)
+    UI.qq_btn = NewButton(panel, W * 0.5 - 97, H * 0.5 - 35, 174, 18, "", 13, function()
         local fnClip = rawget(G, "HyperSmooth_SetClipboard")
         local copied = false
         if type(fnClip) == "function" then
@@ -296,25 +417,26 @@ local function CreateLiveCustomizerPanel(hud)
     end)
     UI.qq_btn:SetTextFocusColour(1.0, 0.96, 0.74, 1.0)
 
-    local close_btn = NewButton(panel, W * 0.5 - 22, H * 0.5 - 17, 32, 22, "X", 18, function()
+    NewPill(panel, W * 0.5 - 24, H * 0.5 - 17, 26, 24, 0.14, 0.12, 0.16, 0.85, false, true)
+    NewAtlasImg(panel, "ico_close.tex", W * 0.5 - 24, H * 0.5 - 17, 13, 13, 0.92, 0.56, 0.56, 0.96, false)
+    local close_btn = NewButton(panel, W * 0.5 - 24, H * 0.5 - 17, 26, 24, nil, 16, function()
         if type(HS_TogglePanel) == "function" then
             HS_TogglePanel(false)
         end
     end, FONT_NUM)
-    close_btn:SetTextColour(0.95, 0.55, 0.55, 1.0)
-    close_btn:SetTextFocusColour(1.0, 0.78, 0.78, 1.0)
 
     -- ------------------------------------------------------------------------
-    -- Mode switch: [Simple] [Pro] [Preset Gallery]
+    -- Segmented Mode Switcher Tray: [Simple] [Pro] [Presets]
     -- ------------------------------------------------------------------------
+    NewPill(panel, 0, H * 0.5 - 61, UI.L.full_w, 26, 0.032, 0.040, 0.058, 0.94, false, true)
     local mode_defs = {
-        { id = "simple", x = -140, zh = "简易模式", en = "Simple" },
+        { id = "simple", x = -136, zh = "简易模式", en = "Simple" },
         { id = "pro",    x =    0, zh = "专业模式", en = "Pro" },
     }
     UI.mode_btns = {}
     for i = 1, #mode_defs do
         local md = mode_defs[i]
-        local mbg = NewImage(panel, md.x, H * 0.5 - 61, 132, 22, 0.12, 0.14, 0.19, 0.95)
+        local mbg = NewPill(panel, md.x, H * 0.5 - 61, 132, 22, 0.12, 0.14, 0.19, 0.95, false, true)
         local mbtn = NewButton(panel, md.x, H * 0.5 - 61, 132, 22, is_zh and md.zh or md.en, 14, function()
             if panel_ui_mode ~= md.id then
                 panel_ui_mode = md.id
@@ -329,8 +451,8 @@ local function CreateLiveCustomizerPanel(hud)
     UI.preset_card = { visible = false, cards = {} }
     do
         local pc = UI.preset_card
-        pc.top_bg = NewImage(panel, 140, H * 0.5 - 61, 132, 22, 0.16, 0.22, 0.28, 0.95)
-        pc.top_btn = NewButton(panel, 140, H * 0.5 - 61, 132, 22, is_zh and "预设面板" or "Presets", 14, function()
+        pc.top_bg = NewPill(panel, 136, H * 0.5 - 61, 132, 22, 0.12, 0.18, 0.24, 0.92, false, true)
+        pc.top_btn = NewButton(panel, 136, H * 0.5 - 61, 132, 22, is_zh and "预设面板" or "Presets", 14, function()
             if UI.TogglePresetCard then UI.TogglePresetCard() end
         end)
         pc.top_btn:SetTextColour(0.76, 0.94, 1.0, 1.0)
@@ -340,24 +462,24 @@ local function CreateLiveCustomizerPanel(hud)
     -- ------------------------------------------------------------------------
     -- Status strip (2 short lines): live FPS / ping + native engine connection
     -- ------------------------------------------------------------------------
-    UI.st_bg = NewImage(panel, 0, H * 0.5 - 90, UI.L.full_w, 30, 0.035, 0.045, 0.065, 0.80)
-    UI.st1 = NewText(panel, 14, "", 0, H * 0.5 - 83, UI.L.full_w - 6, 18, nil, 0.52, 1.0, 0.70, 0.96)
-    UI.st2 = NewText(panel, 13, "", 0, H * 0.5 - 98, UI.L.full_w - 6, 16, nil, 0.70, 0.82, 0.94, 0.92)
+    UI.st_bg = NewPill(panel, 0, H * 0.5 - 92, UI.L.full_w, 32, 0.036, 0.048, 0.068, 0.88, false, false)
+    UI.st1 = NewText(panel, 14, "", 0, H * 0.5 - 84, UI.L.full_w - 12, 18, nil, 0.52, 1.0, 0.74, 0.98)
+    UI.st2 = NewText(panel, 13, "", 0, H * 0.5 - 100, UI.L.full_w - 12, 16, nil, 0.72, 0.84, 0.95, 0.94)
 
     -- ------------------------------------------------------------------------
-    -- Pro-only chrome: compact preset pills + 7 category tabs
+    -- Pro-only chrome: compact rounded preset pills + 7 sleek category tabs
     -- ------------------------------------------------------------------------
     local preset_labels_zh = { [0] = "原版纯净", [1] = "护眼高清", [2] = "手绘重制", [3] = "自定义" }
     local preset_labels_en = { [0] = "Vanilla",  [1] = "EyeHD",    [2] = "Remaster", [3] = "Custom" }
-    local preset_desc_zh = { [0] = "不改动画面", [1] = "清晰·不变色", [2] = "明亮透彻·2K手绘", [3] = "我的参数" }
-    local preset_desc_en = { [0] = "No changes", [1] = "Crisp, true color", [2] = "Bright · 2K Ink", [3] = "My own tuning" }
+    local preset_desc_zh = { [0] = "不改动画面", [1] = "清晰·不变色", [2] = "明亮透彻·2K", [3] = "我的参数" }
+    local preset_desc_en = { [0] = "No changes", [1] = "Crisp, true", [2] = "Bright · 2K", [3] = "My tuning" }
     local preset_btns = {}
     local pp_w, pp_gap = 98, 6
     local preset_y = 221
     for pid = 0, 3 do
         local px = -156 + pid * (pp_w + pp_gap)
-        local pbg = NewImage(panel, px, preset_y, pp_w, 22, 0.14, 0.14, 0.18, 0.90)
-        local pb = NewButton(panel, px, preset_y, pp_w, 22, is_zh and preset_labels_zh[pid] or preset_labels_en[pid], 15, function()
+        local pbg = NewPill(panel, px, preset_y, pp_w, 22, 0.11, 0.13, 0.18, 0.92, false, true)
+        local pb = NewButton(panel, px, preset_y, pp_w, 22, is_zh and preset_labels_zh[pid] or preset_labels_en[pid], 14, function()
             api.SetPreset(pid)
             DoRefresh()
         end)
@@ -387,8 +509,8 @@ local function CreateLiveCustomizerPanel(hud)
     for i = 1, #tab_defs do
         local td = tab_defs[i]
         local tx = -205 + tw_w * 0.5 + (i - 1) * (tw_w + tw_gap)
-        local tbg = NewImage(panel, tx, 193, tw_w, 24, 0.14, 0.16, 0.22, 0.90)
-        local tbar = NewImage(panel, tx, 182, tw_w - 6, 2, 0.95, 0.74, 0.36, 0.0)
+        local tbg = NewPill(panel, tx, 193, tw_w, 24, 0.10, 0.12, 0.16, 0.86, false, true)
+        local tbar = NewAtlasImg(panel, "divider_fade.tex", tx, 182, tw_w - 6, 2, 0.95, 0.74, 0.36, 0.0, false)
         local tbtn = NewButton(panel, tx, 193, tw_w, 24, is_zh and td.zh or td.en, 14, function()
             active_tab = td.id
             if ApplyMode then ApplyMode() end
@@ -425,8 +547,8 @@ local function CreateLiveCustomizerPanel(hud)
     -- ------------------------------------------------------------------------
     local section_banners = {}
     local function AddSectionBanner(parent, ry, zh_s, en_s, tint)
-        local sbg = NewImage(parent, 0, ry, UI.L.full_w, 20, tint[1], tint[2], tint[3], tint[4])
-        local stxt = NewText(parent, 13, is_zh and zh_s or en_s, 0, ry, UI.L.full_w - 8, 18, nil, 0.88, 0.94, 1.0, 0.96)
+        local sbg = NewAtlasImg(parent, "divider_fade.tex", 0, ry - 9, UI.L.full_w - 8, 2, 0.90, 0.72, 0.36, 0.42, false)
+        local stxt = NewText(parent, 13, is_zh and zh_s or en_s, -UI.L.full_w * 0.5 + 150, ry + 1, 296, 18, G.ANCHOR_LEFT, 0.92, 0.80, 0.52, 0.96)
         section_banners[#section_banners + 1] = { txt = stxt, zh = zh_s, en = en_s }
         return sbg, stxt
     end
@@ -451,14 +573,15 @@ local function CreateLiveCustomizerPanel(hud)
     local function PaintKnob(sw)
         if sw.active then
             if sw.hot then
-                sw.knob_edge:SetTint(0.98, 0.78, 0.38, 1.0)
+                sw.knob_edge:SetTint(0.98, 0.78, 0.38, 0.42)
+                sw.knob:SetTint(1.0, 0.94, 0.76, 1.0)
             else
-                sw.knob_edge:SetTint(0.20, 0.72, 0.64, 1.0)
+                sw.knob_edge:SetTint(0.18, 0.74, 0.62, 0.28)
+                sw.knob:SetTint(0.95, 0.98, 1.0, 1.0)
             end
-            sw.knob:SetTint(0.95, 0.99, 1.0, 1.0)
         else
-            sw.knob_edge:SetTint(0.32, 0.36, 0.42, 1.0)
-            sw.knob:SetTint(0.66, 0.70, 0.76, 1.0)
+            sw.knob_edge:SetTint(0.28, 0.32, 0.40, 0.16)
+            sw.knob:SetTint(0.62, 0.66, 0.72, 0.90)
         end
     end
 
@@ -537,32 +660,32 @@ local function CreateLiveCustomizerPanel(hud)
         local lbl_x = lbl_x0 + lbl_w * 0.5
         local bh = row_h - 4
 
-        local rbg = NewImage(parent, cx, ry, rw, row_h, 0.095, 0.108, 0.145, 0.90)
-        local mark = NewImage(parent, left + 1.5, ry, 3, row_h, 0.95, 0.74, 0.36, 0.0)
-        local rlbl = NewText(parent, 14, is_zh and def.zh or def.en, lbl_x, ry, lbl_w, row_h - 2, G.ANCHOR_LEFT, 0.90, 0.93, 0.96, 1.0)
+        local rbg = NewPill(parent, cx, ry, rw, row_h, 0.088, 0.104, 0.142, 0.84, false, true)
+        local mark = NewAtlasImg(parent, "badge_dot.tex", left + 5, ry, 5, 5, 0.95, 0.74, 0.36, 0.0, false)
+        local rlbl = NewText(parent, 14, is_zh and def.zh or def.en, lbl_x + 3, ry, lbl_w - 3, row_h - 2, G.ANCHOR_LEFT, 0.90, 0.93, 0.96, 1.0)
         local info_btn = NewButton(parent, lbl_x, ry, lbl_w, row_h, nil, nil, function() ShowInfo(def) end)
 
         -- [-] (press = step, hold = auto-repeat)
-        NewImage(parent, minus_x, ry, 22, bh, 0.20, 0.22, 0.29, 0.95)
-        local minus_btn = NewButton(parent, minus_x, ry, 22, bh, "-", 18, nil, FONT_NUM)
-        minus_btn:SetTextColour(1.0, 0.88, 0.65, 1.0)
+        NewPill(parent, minus_x, ry, 22, bh, 0.15, 0.18, 0.25, 0.94, false, true)
+        local minus_btn = NewButton(parent, minus_x, ry, 22, bh, "-", 17, nil, FONT_NUM)
+        minus_btn:SetTextColour(0.96, 0.84, 0.58, 1.0)
 
-        -- rail + fill + default tick + knob
-        NewImage(parent, tc, ry, TRACK_W + 8, 8, 0.12, 0.14, 0.19, 1.0)
-        NewImage(parent, tc, ry, TRACK_W, 4, 0.025, 0.032, 0.05, 1.0)
-        local fill = NewImage(parent, track_x0 + 0.5, ry, 1, 4, 0.20, 0.72, 0.64, 0.95)
-        local tick = NewImage(parent, track_x0, ry, 2, 12, 0.95, 0.74, 0.36, 0.0)
-        local knob_edge = NewImage(parent, track_x0, ry, 10, 18, 0.20, 0.72, 0.64, 1.0)
-        local knob = NewImage(parent, track_x0, ry, 6, 14, 0.95, 0.99, 1.0, 1.0)
+        -- rounded capsule rail + jade fill + default tick + machined circular knob
+        NewPill(parent, tc, ry, TRACK_W + 6, 6, 0.032, 0.042, 0.064, 0.98, false, true)
+        local fill = NewImage(parent, track_x0 + 0.5, ry, 1, 4, 0.16, 0.72, 0.60, 0.96)
+        local tick = NewImage(parent, track_x0, ry, 2, 10, 0.95, 0.74, 0.36, 0.0)
+        local knob_edge = NewAtlasImg(parent, "badge_dot.tex", track_x0, ry, 20, 20, 0.18, 0.74, 0.62, 0.28, false)
+        local knob = NewAtlasImg(parent, "slider_knob.tex", track_x0, ry, 16, 16, 0.95, 0.98, 1.0, 1.0, false)
         local ref = NewImage(parent, tc + TRACK_W * 0.5, ry, 1, 1, 0.0, 0.0, 0.0, 0.0)
         local hit = NewButton(parent, tc, ry, TRACK_W + 14, row_h, nil, nil, nil, nil, true)
 
         -- [+]
-        NewImage(parent, plus_x, ry, 22, bh, 0.20, 0.22, 0.29, 0.95)
-        local plus_btn = NewButton(parent, plus_x, ry, 22, bh, "+", 18, nil, FONT_NUM)
-        plus_btn:SetTextColour(1.0, 0.88, 0.65, 1.0)
+        NewPill(parent, plus_x, ry, 22, bh, 0.15, 0.18, 0.25, 0.94, false, true)
+        local plus_btn = NewButton(parent, plus_x, ry, 22, bh, "+", 17, nil, FONT_NUM)
+        plus_btn:SetTextColour(0.96, 0.84, 0.58, 1.0)
 
-        -- value readout (click = reset to default)
+        -- rounded value pill (click = reset to default)
+        NewPill(parent, val_x, ry, 54, bh, 0.045, 0.060, 0.088, 0.86, false, true)
         local val_btn = NewButton(parent, val_x, ry, 54, bh, "", 13, function()
             if type(api.ResetTuneField) == "function" then
                 api.ResetTuneField(def.key)
@@ -671,18 +794,18 @@ local function CreateLiveCustomizerPanel(hud)
         local lbl_w = rw - (def.src == "hud" and 94 or 58)
         local lbl_x = left + 10 + lbl_w * 0.5
 
-        local rbg = NewImage(parent, cx, ry, rw, row_h, 0.095, 0.108, 0.145, 0.90)
+        local rbg = NewPill(parent, cx, ry, rw, row_h, 0.088, 0.104, 0.142, 0.84, false, not big)
         local rbtn = NewButton(parent, cx, ry, rw, row_h, nil, nil, function() DoToggle(def) end)
-        local rlbl = NewText(parent, big and 15 or 14, is_zh and def.zh or def.en, lbl_x, ry + (big and 8 or 0), lbl_w, big and 20 or (row_h - 2), G.ANCHOR_LEFT, 0.90, 0.93, 0.96, 1.0)
+        local rlbl = NewText(parent, big and 15 or 14, is_zh and def.zh or def.en, lbl_x + 2, ry + (big and 8 or 0), lbl_w - 2, big and 20 or (row_h - 2), G.ANCHOR_LEFT, 0.92, 0.95, 0.98, 1.0)
         local dlbl = nil
         if big then
-            dlbl = NewText(parent, 12, is_zh and def.hzh or def.hen, lbl_x, ry - 9, lbl_w, 16, G.ANCHOR_LEFT, 0.58, 0.66, 0.76, 0.95)
+            dlbl = NewText(parent, 13, is_zh and def.hzh or def.hen, lbl_x + 2, ry - 9, lbl_w - 2, 16, G.ANCHOR_LEFT, 0.60, 0.68, 0.79, 0.95)
         end
         local entry = { def = def, bg = rbg, lbl = rlbl, dlbl = dlbl }
         if def.src == "hud" then
-            entry.val = NewText(parent, 14, "", right - 46, ry, 78, 20, G.ANCHOR_RIGHT, 0.55, 0.58, 0.64, 0.88)
+            entry.val = NewText(parent, 14, "", right - 48, ry, 80, 20, G.ANCHOR_RIGHT, 0.55, 0.58, 0.64, 0.88)
         else
-            entry.sw = MakeSwitch(parent, right - 26, ry)
+            entry.sw = MakeSwitch(parent, right - 27, ry)
         end
         BindInfo(rbtn, def)
         toggle_widgets[#toggle_widgets + 1] = entry
@@ -691,8 +814,9 @@ local function CreateLiveCustomizerPanel(hud)
 
     local tab_reset_btns = {}
     local function AddGroupResetButton(parent, ry, zh_lbl, en_lbl, keys)
-        NewImage(parent, 0, ry, UI.L.full_w, UI.L.reset_h, 0.20, 0.16, 0.12, 0.90)
-        local rbtn = NewButton(parent, 0, ry, UI.L.full_w, UI.L.reset_h, is_zh and zh_lbl or en_lbl, 13, function()
+        NewPill(parent, 0, ry, UI.L.full_w, UI.L.reset_h + 2, 0.20, 0.15, 0.10, 0.92, false, true)
+        NewAtlasImg(parent, "ico_reset.tex", -UI.L.full_w * 0.5 + 18, ry, 12, 12, 0.96, 0.82, 0.54, 0.90, false)
+        local rbtn = NewButton(parent, 0, ry, UI.L.full_w, UI.L.reset_h + 2, is_zh and zh_lbl or en_lbl, 13, function()
             if type(api.ResetTuneGroup) == "function" then
                 api.ResetTuneGroup(keys)
                 DoRefresh()
@@ -724,7 +848,7 @@ local function CreateLiveCustomizerPanel(hud)
             local gx = gx0 + (sidx - 1) * (grp_w + grp_gap)
             local sx_save = gx + sb_w * 0.5
             local sx_load = sx_save + sb_w + sb_gap
-            NewImage(parent, sx_save, ry, sb_w, 24, 0.24, 0.19, 0.12, 0.92)
+            NewPill(parent, sx_save, ry, sb_w, 24, 0.24, 0.19, 0.12, 0.94, false, true)
             local sbtn = NewButton(parent, sx_save, ry, sb_w, 24, is_zh and ("存" .. idx_c) or ("S" .. idx_c), 14, function()
                 if type(api.SaveCustomSlot) == "function" then
                     api.SaveCustomSlot(idx_c)
@@ -732,7 +856,7 @@ local function CreateLiveCustomizerPanel(hud)
                 end
             end)
             sbtn:SetTextColour(1.0, 0.88, 0.58, 1.0)
-            local lbg = NewImage(parent, sx_load, ry, sb_w, 24, 0.12, 0.22, 0.28, 0.92)
+            local lbg = NewPill(parent, sx_load, ry, sb_w, 24, 0.12, 0.22, 0.28, 0.94, false, true)
             local lbtn = NewButton(parent, sx_load, ry, sb_w, 24, is_zh and ("读" .. idx_c) or ("L" .. idx_c), 14, function()
                 if type(api.LoadCustomSlot) == "function" then
                     api.LoadCustomSlot(idx_c)
@@ -773,10 +897,13 @@ local function CreateLiveCustomizerPanel(hud)
         local right = cx + rw * 0.5
         local hroot = parent:AddChild(Widget("HS_SecHdr"))
         local hdr = { root = hroot }
-        hdr.bg = NewImage(hroot, cx, 0, rw, 24, 0.13, 0.16, 0.22, 0.96)
-        hdr.accent = NewImage(hroot, left + 2, 0, 4, 24, 0.95, 0.74, 0.36, 0.95)
-        hdr.lbl = NewText(hroot, 14, "", left + 12 + (rw - 72) * 0.5, 0, rw - 72, 22, G.ANCHOR_LEFT, 0.96, 0.92, 0.80, 1.0)
-        hdr.badge = NewText(hroot, 12, "", right - 34, 0, 54, 20, G.ANCHOR_RIGHT, 0.60, 0.68, 0.78, 0.95)
+        hdr.bg = NewPill(hroot, cx, 0, rw, 24, 0.11, 0.14, 0.20, 0.94, false, true)
+        hdr.accent = NewAtlasImg(hroot, "badge_dot.tex", left + 10, 0, 5, 5, 0.95, 0.74, 0.36, 0.95, false)
+        hdr.chev_d = NewAtlasImg(hroot, "ico_chev_d.tex", left + 23, 0, 12, 12, 0.95, 0.78, 0.44, 0.95, false)
+        hdr.chev_r = NewAtlasImg(hroot, "ico_chev_r.tex", left + 23, 0, 12, 12, 0.64, 0.72, 0.82, 0.88, false)
+        hdr.chev_d:Hide()
+        hdr.lbl = NewText(hroot, 14, "", left + 34 + (rw - 94) * 0.5, 0, rw - 94, 22, G.ANCHOR_LEFT, 0.96, 0.92, 0.82, 1.0)
+        hdr.badge = NewText(hroot, 13, "", right - 34, 0, 52, 20, G.ANCHOR_RIGHT, 0.62, 0.70, 0.82, 0.95)
         hdr.btn = NewButton(hroot, cx, 0, rw, 24, nil, nil, onclick)
         BindInfo(hdr.btn, {
             zh = sd.zh, en = sd.en,
@@ -793,16 +920,16 @@ local function CreateLiveCustomizerPanel(hud)
         local track_top = view_top - 18
         local track_bot = view_bot + 18
         local track_h = math.max(24, track_top - track_bot)
-        NewImage(sb_root, sb_x, (track_top + track_bot) * 0.5, 6, track_h, 0.08, 0.10, 0.14, 0.92)
-        local thumb = NewImage(sb_root, sb_x, track_top - 20, 6, 40, 0.95, 0.74, 0.36, 0.88)
+        NewImage(sb_root, sb_x, (track_top + track_bot) * 0.5, 4, track_h, 0.08, 0.10, 0.15, 0.88)
+        local thumb = NewImage(sb_root, sb_x, track_top - 20, 5, 40, 0.92, 0.74, 0.38, 0.88)
 
-        NewImage(sb_root, sb_x, view_top - 8, 14, 16, 0.16, 0.19, 0.26, 0.95)
+        NewPill(sb_root, sb_x, view_top - 8, 14, 16, 0.14, 0.17, 0.24, 0.94, false, true)
         local up_btn = NewButton(sb_root, sb_x, view_top - 8, 14, 16, "^", 12, function()
             if on_step then on_step(-52) end
         end, FONT_NUM)
         up_btn:SetTextColour(0.95, 0.84, 0.58, 1.0)
 
-        NewImage(sb_root, sb_x, view_bot + 8, 14, 16, 0.16, 0.19, 0.26, 0.95)
+        NewPill(sb_root, sb_x, view_bot + 8, 14, 16, 0.14, 0.17, 0.24, 0.94, false, true)
         local dn_btn = NewButton(sb_root, sb_x, view_bot + 8, 14, 16, "v", 12, function()
             if on_step then on_step(52) end
         end, FONT_NUM)
@@ -1076,7 +1203,7 @@ local function CreateLiveCustomizerPanel(hud)
     T("sanity_color", "低理智保持原色", "Keep Color at Low Sanity", "理智很低时画面不再变灰暗。", "The screen no longer turns grey when sanity is low.")
     T("distort_free", "低理智去晃动", "No Sanity Wobble", "理智很低时画面不再扭曲波动。", "The screen no longer warps when sanity is low.")
     T("sand_filter", "沙尘暴护眼", "Hide Sandstorm Dust", "夏季沙尘暴时隐藏遮挡视野的风沙层。", "Hides the view-blocking dust layer during summer sandstorms.")
-    F("clean_filter", "一键滤镜净化（理智/启蒙/风暴/瘴气/积雪）", "Clean Filters (Sanity/Lunacy/Storm/Snow)", "一键去除低理智变灰晃动、启蒙泛白冷霜、沙尘暴/月亮风暴/瘴气遮挡，并减弱冬季积雪覆盖，随时可一键还原。", "One-click toggle to remove low-sanity grey/wobble, enlightenment/lunacy tint & frost, sandstorm/moonstorm/miasma overlays, and cap winter snow. Fully reversible.")
+    F("clean_filter", "一键滤镜净化（理智/风暴/积雪）", "Clean Filters (Sanity/Storm/Snow)", "一键去除低理智变灰晃动、启蒙泛白冷霜、沙尘暴/月亮风暴/瘴气遮挡，并减弱冬季积雪覆盖，随时可一键还原。", "One-click toggle to remove low-sanity grey/wobble, enlightenment/lunacy tint & frost, sandstorm/moonstorm/miasma overlays, and cap winter snow. Fully reversible.")
 
     -- Light & Glow & Shadow
     S("gi_strength", 0.10, "%.0f%%", 100, "native", "全局光照强度", "GI Bounce Strength", "控制 L1 暖光反弹与 L2 2D Radiance Cascades 实时全局光的漫射强度（默认 75%）。需 DLL。", "Master intensity for L1 warm-bounce and L2 2D Radiance Cascades GI (default 75%). Needs DLL.")
@@ -1141,7 +1268,7 @@ local function CreateLiveCustomizerPanel(hud)
     S("glint_density", 0.04, "%.2f", 1, "native", "光纹锐利度", "Sparkle Sharpness", "光纹线条的清晰程度。", "How crisp the light patterns are.")
     S("glint_grain", 0.15, "%.2f", 1, "native", "光纹颗粒大小", "Sparkle Grain", "光纹是细碎还是粗大。", "Whether sparkles are fine or coarse.")
     S("glint_soft", 0.10, "%.0f%%", 100, "native", "浅滩与海色融合", "Shallows Blend", "浅水沙底与海水颜色融合程度。", "How the sandy bottom blends into the sea color.")
-    S("water_refl_str", 0.10, "%.0f%%", 100, "native", "1024 水面与水洼倒影", "1024 Water & Puddle Refl", "1024 高清预乘倒影（无黑边），海边与雨天水洼按需开启，晴天内陆/洞穴 0 消耗。", "Crisp 1024 premultiplied reflections (zero dark halo) for ocean & rain puddles; 0.00ms dry inland or caves.")
+    S("water_refl_str", 0.10, "%.0f%%", 100, "native", "1024 水面与水洼倒影", "Water & Puddle Refl", "1024 高清预乘倒影（无黑边），海边与雨天水洼按需开启，晴天内陆/洞穴 0 消耗。", "Crisp 1024 premultiplied reflections (zero dark halo) for ocean & rain puddles; 0.00ms dry inland or caves.")
     S("water_refl_ripple", 0.10, "%.0f%%", 100, "native", "倒影波动", "Reflection Ripple", "倒影随海浪晃动扭曲的程度。", "How much reflections wobble with the waves.")
     T("wind_sway_enabled", "植被风动（开关）", "Foliage Sway (switch)", "草和树微风摇曳，走过草丛会被拨开。", "Grass and trees sway in the breeze and part when you walk through.")
     S("wind_sway_strength", 0.10, "%.0f%%", 100, "native", "微风摇曳幅度", "Breeze Strength", "草木摇摆幅度。", "How much plants sway.")
@@ -1153,6 +1280,8 @@ local function CreateLiveCustomizerPanel(hud)
     E("skeletal", "skeletal", "240Hz 超顺滑补帧", "240Hz Ultra-Smooth", "让角色、怪物、粒子、镜头从 30 帧变丝滑，不影响联机判定。", "Characters, mobs, particles and camera glide smoothly. Gameplay unaffected.")
     S("anim_crossfade", 5.0, "%.0fms", 1, "skel", "动作切换融合", "Action Blend Time", "跑→停、跑→砍之间平滑过渡，单位毫秒。", "Smooth transitions between run, stop and attack (milliseconds).")
     S("anim_spline", 0.10, "%.0f%%", 100, "skel", "曲线平滑", "Curve Smoothing", "让肢体摆动更圆润不生硬，100% 最平滑。", "Rounder, less stiff limb motion. 100% = smoothest.")
+    S("walk_damping", 0.10, "%.0f%%", 100, nil, "角色走位阻尼", "Walk Damping", "关闭延迟补偿时的角色平滑微预测阻尼（0% 极速直通，100% 推荐平衡，不改画质预设）。", "Character movement smoothing damping when Lag Compensation is off (0% crisp raw, 100% balanced; does not alter visual preset).")
+    S("camera_damping", 0.10, "%.0f%%", 100, nil, "镜头云台阻尼", "Camera Damping", "高刷镜头跟随、Q/E 旋转与缩放的柔和二阶云台阻尼（0% 直通，100% 丝滑，不改画质预设）。", "High-refresh 2nd-order gimbal damping for camera follow, Q/E rotate & zoom (0% raw, 100% silky; does not alter visual preset).")
     S("vfx_footsteps", 0.15, "%.0f%%", 100, nil, "角色地皮微尘", "Footstep Particles", "跑动/骑牛时按地皮带起脚步尘、冬日雪沫、雨天水花和草叶（站立 0 消耗）。0 为关闭。", "Velocity-driven dust, snow puffs, rain splashes & grass rustle when moving. 0 = off.")
     T("hitfeel_enabled", "打击感表演（总开关）", "Hit-Feel (master)", "开启后，挥砍与受击会有顿帧、前冲、闪光与落地物理碎屑（零屏幕晃动）。只改显示，不改判定。", "Adds hit-stop, strike lunge, flash & ground-physics impact sparks (zero screen shake). Visual only.")
     S("hitfeel_hitstop", 0.15, "%.0f%%", 100, "hit", "卡肉顿帧", "Hit Stop", "命中时画面微微定格，手感更扎实。", "A tiny freeze on impact for a heavier feel.")
@@ -1164,34 +1293,34 @@ local function CreateLiveCustomizerPanel(hud)
     -- System
     E("lowlat", "lowlat", "低延迟操作", "Low-Latency Input", "减少操作到画面反馈的延迟，急甩鼠标也不丢点击。", "Less delay from input to screen, and fast mouse flicks never drop clicks.")
     E("clipcursor", "clip", "双屏防甩出鼠标", "Dual-Monitor Cursor Lock", "多显示器时鼠标不会被甩出游戏窗口（暂停/切屏自动解除）。", "Keeps the mouse inside the game on multi-monitor setups (auto-unlocks on pause/Alt-Tab).")
-    E("hudmode", "hud", "左上角性能显示", "Performance Overlay", "点击切换：简洁 / 详细 / 隐藏。", "Click to cycle: Compact / Detailed / Hidden.")
+    E("hudmode", "hud", "右上角性能显示", "Performance Overlay", "点击切换：简洁 / 详细 / 隐藏。", "Click to cycle: Compact / Detailed / Hidden.")
 
     -- ========================================================================
     -- HOME (Simple mode): style cards, 6 feature toggles, 4 sliders, HW tier strip
     -- ========================================================================
     local tab1 = tab_roots[1]
     do
-        local _, btxt = AddSectionBanner(tab1, 221, "① 先选一个画面风格", "1. Pick a look", { 0.16, 0.14, 0.10, 0.88 })
+        local _, btxt = AddSectionBanner(tab1, 221, "画面风格方案", "Visual Style", { 0.16, 0.14, 0.10, 0.88 })
         if btxt then
             btxt:SetRegionSize(296, 18)
             btxt:SetHAlign(G.ANCHOR_LEFT)
-            btxt:SetPosition(-50, 221, 0)
+            btxt:SetPosition(-56, 222, 0)
         end
         local pc = UI.preset_card
-        pc.home_open_bg = NewImage(tab1, 158, 221, 92, 18, 0.24, 0.30, 0.36, 0.95)
-        pc.home_open_btn = NewButton(tab1, 158, 221, 92, 18, is_zh and "8套预设 >>" or "8 Presets >>", 12, function()
+        pc.home_open_bg = NewPill(tab1, 158, 222, 94, 20, 0.16, 0.21, 0.28, 0.94, false, true)
+        pc.home_open_btn = NewButton(tab1, 158, 222, 94, 20, is_zh and "8 套预设 →" or "8 Presets →", 13, function()
             if UI.TogglePresetCard then UI.TogglePresetCard() end
         end)
-        pc.home_open_btn:SetTextColour(1.0, 0.90, 0.62, 1.0)
+        pc.home_open_btn:SetTextColour(0.98, 0.86, 0.56, 1.0)
         pc.home_open_btn:SetTextFocusColour(1.0, 0.98, 0.82, 1.0)
     end
     local home_cards = {}
     for pid = 0, 3 do
         local cx = -156 + pid * 104
-        local cborder = NewImage(tab1, cx, 183, 102, 50, 0.95, 0.74, 0.36, 0.0)
-        local cbg = NewImage(tab1, cx, 183, 98, 46, 0.10, 0.115, 0.15, 0.96)
-        local cname = NewText(tab1, 15, "", cx, 192, 94, 20, nil, 0.90, 0.93, 0.96, 1.0)
-        local cdesc = NewText(tab1, 12, "", cx, 174, 94, 16, nil, 0.58, 0.66, 0.76, 0.95)
+        local cbg = NewPill(tab1, cx, 183, 98, 46, 0.088, 0.104, 0.142, 0.92, false, false)
+        local cborder = NewPillRim(tab1, cx, 183, 98, 46, 0.95, 0.74, 0.36, 0.0)
+        local cname = NewText(tab1, 15, "", cx, 192, 92, 20, nil, 0.92, 0.94, 0.98, 1.0)
+        local cdesc = NewText(tab1, 13, "", cx, 174, 92, 16, nil, 0.60, 0.68, 0.78, 0.95)
         NewButton(tab1, cx, 183, 98, 46, nil, nil, function()
             api.SetPreset(pid)
             DoRefresh()
@@ -1199,7 +1328,7 @@ local function CreateLiveCustomizerPanel(hud)
         home_cards[#home_cards + 1] = { id = pid, border = cborder, bg = cbg, name = cname, desc = cdesc }
     end
 
-    AddSectionBanner(tab1, 144, "② 常用功能（点一下开 / 关）", "2. Main features (click to toggle)", { 0.10, 0.18, 0.20, 0.88 })
+    AddSectionBanner(tab1, 144, "核心体验开关", "Core Features", { 0.10, 0.18, 0.20, 0.88 })
     local home_defs = {
         { src = "bundle", key = "smooth", zh = "240 帧超顺滑", en = "Ultra-Smooth 240 FPS",
           hzh = "角色、怪物、镜头动作从 30 帧变丝滑", hen = "Characters, mobs & camera glide smoothly",
@@ -1225,7 +1354,7 @@ local function CreateLiveCustomizerPanel(hud)
         AddToggleRow(tab1, 116 - (i - 1) * 33, 31, home_defs[i], 0, UI.L.full_w)
     end
 
-    AddSectionBanner(tab1, -79, "③ 快速调节（点右侧数值可复位）", "3. Quick tuning (click value to reset)", { 0.14, 0.14, 0.20, 0.88 })
+    AddSectionBanner(tab1, -79, "常用快速微调（点数值复位）", "Quick Tuning (Click Value to Reset)", { 0.14, 0.14, 0.20, 0.88 })
     local home_slider_keys = { "sharp", "bloom_str", "shadow_density", "temp" }
     for i = 1, #home_slider_keys do
         AddStepperRow(tab1, -104 - (i - 1) * 26, 24, ROWS[home_slider_keys[i]], 0, UI.L.full_w)
@@ -1233,7 +1362,7 @@ local function CreateLiveCustomizerPanel(hud)
 
     -- GPU Compute Clarity Grade Quick Strip (synced with Pro Tab 2)
     do
-        local cl = NewText(tab1, 13, is_zh and "画质清晰" or "Clarity", -172, -211, 66, 20, G.ANCHOR_LEFT, 0.80, 0.86, 0.94, 0.95)
+        local cl = NewText(tab1, 13, is_zh and "画质清晰" or "Clarity", -172, -211, 66, 20, G.ANCHOR_LEFT, 0.82, 0.88, 0.95, 0.96)
         local cdefs = {
             { id = 0, zh = "原版", en = "Vanilla",
               dzh = "原版纯净分辨率与过滤，GPU 计算开销 0.00ms。",
@@ -1252,7 +1381,7 @@ local function CreateLiveCustomizerPanel(hud)
         for i = 1, 4 do
             local d = cdefs[i]
             local bx = -94 + (i - 1) * 86
-            local bg = NewImage(tab1, bx, -211, 82, 22, 0.12, 0.13, 0.18, 0.92)
+            local bg = NewPill(tab1, bx, -211, 82, 22, 0.10, 0.12, 0.17, 0.92, false, true)
             local btn = NewButton(tab1, bx, -211, 82, 22, is_zh and d.zh or d.en, 13, function()
                 if type(api.SetClarityGrade) == "function" then
                     api.SetClarityGrade(d.id)
@@ -1269,7 +1398,7 @@ local function CreateLiveCustomizerPanel(hud)
 
     -- Hardware Performance Tier Quick Strip (synced with Pro Tab 7)
     do
-        local hl = NewText(tab1, 13, is_zh and "硬件档位" or "PC Tier", -172, -242, 66, 20, G.ANCHOR_LEFT, 0.80, 0.86, 0.94, 0.95)
+        local hl = NewText(tab1, 13, is_zh and "硬件档位" or "PC Tier", -172, -242, 66, 20, G.ANCHOR_LEFT, 0.82, 0.88, 0.95, 0.96)
         local defs = {
             { id = 0, zh = "省电低配", en = "Low Spec" },
             { id = 1, zh = "均衡标准", en = "Balanced" },
@@ -1279,7 +1408,7 @@ local function CreateLiveCustomizerPanel(hud)
         for i = 1, 3 do
             local d = defs[i]
             local bx = -82 + (i - 1) * 114
-            local bg = NewImage(tab1, bx, -242, 108, 22, 0.12, 0.13, 0.18, 0.92)
+            local bg = NewPill(tab1, bx, -242, 108, 22, 0.10, 0.12, 0.17, 0.92, false, true)
             local btn = NewButton(tab1, bx, -242, 108, 22, is_zh and d.zh or d.en, 13, function()
                 if type(api.SetHardwareTier) == "function" then
                     api.SetHardwareTier(d.id)
@@ -1298,15 +1427,15 @@ local function CreateLiveCustomizerPanel(hud)
 
     -- Bottom bar: restore vanilla | share | go Pro
     local function HomeBottomButton(x, w, tint)
-        local bgw = NewImage(tab1, x, -312, w, 30, tint[1], tint[2], tint[3], tint[4])
+        local bgw = NewPill(tab1, x, -312, w, 30, tint[1], tint[2], tint[3], tint[4], false, false)
         return bgw
     end
-    HomeBottomButton(-140, 132, { 0.30, 0.22, 0.12, 0.94 })
-    local home_reset_btn = NewButton(tab1, -140, -312, 132, 30, is_zh and "恢复原版纯净" or "Restore Vanilla", 15, function()
+    HomeBottomButton(-140, 132, { 0.24, 0.17, 0.10, 0.94 })
+    local home_reset_btn = NewButton(tab1, -140, -312, 132, 30, is_zh and "恢复原版纯净" or "Restore Vanilla", 14, function()
         api.SetPreset(0)
         DoRefresh()
     end)
-    home_reset_btn:SetTextColour(1.0, 0.88, 0.58, 1.0)
+    home_reset_btn:SetTextColour(0.98, 0.86, 0.56, 1.0)
     home_reset_btn:SetTextFocusColour(1.0, 0.96, 0.78, 1.0)
 
     HomeBottomButton(0, 132, { 0.24, 0.20, 0.11, 0.94 })
@@ -1383,37 +1512,30 @@ local function CreateLiveCustomizerPanel(hud)
         end
     end
 
-    local sc_border = share_card:AddChild(Image("images/global.xml", "square.tex"))
-    sc_border:ScaleToSize(SW + 4, SH + 4)
-    sc_border:SetTint(0.76, 0.62, 0.34, 0.72)
-
-    local sc_bg = share_card:AddChild(Image("images/global.xml", "square.tex"))
-    sc_bg:ScaleToSize(SW, SH)
-    sc_bg:SetTint(0.08, 0.08, 0.11, 0.96)
+    NewNineSlice(share_card, "sh9", 18, 0, -4, SW + 30, SH + 30, 0.0, 0.0, 0.0, 0.62)
+    local sc_bg = NewNineSlice(share_card, "r12", 12, 0, 0, SW, SH, 0.055, 0.062, 0.088, 0.98, true)
+    NewAtlasImg(share_card, "grad_v.tex", 0, SH * 0.5 - 22, SW - 4, 42, 0.14, 0.16, 0.22, 0.65)
+    local sc_border = NewNineSlice(share_card, "rim12", 12, 0, 0, SW + 2, SH + 2, 0.88, 0.70, 0.36, 0.76)
 
     local sc_title = share_card:AddChild(Text(FONT_BODY, 18, is_zh and "HyperShade · 方案分享与视觉闭环" or "HyperShade · Share & Look Match"))
     sc_title:SetPosition(-16, SH * 0.5 - 22, 0)
     sc_title:SetColour(0.96, 0.86, 0.58, 1.0)
 
+    NewPill(share_card, SW * 0.5 - 20, SH * 0.5 - 22, 26, 22, 0.20, 0.10, 0.12, 0.90, false, true)
+    NewAtlasImg(share_card, "ico_close.tex", SW * 0.5 - 20, SH * 0.5 - 22, 11, 11, 0.98, 0.62, 0.62, 1.0)
     local sc_close = share_card:AddChild(ImageButton("images/global_redux.xml", "blank.tex", "spinner_focus.tex"))
     sc_close.scale_on_focus = false
     sc_close.move_on_click = false
     sc_close:ForceImageSize(28, 22)
     sc_close:SetPosition(SW * 0.5 - 20, SH * 0.5 - 22, 0)
-    sc_close:SetText("X")
-    sc_close:SetTextSize(16)
-    sc_close:SetFont(FONT_NUM)
-    sc_close:SetTextColour(0.95, 0.55, 0.55, 1.0)
+    sc_close:SetText("")
     sc_close:SetOnClick(function()
         share_card_visible = false
         if UI.ReleaseTextFocus then UI.ReleaseTextFocus() end
         share_card:Hide()
     end)
 
-    local sc_top_div = share_card:AddChild(Image("images/global.xml", "square.tex"))
-    sc_top_div:ScaleToSize(SW - 24, 1)
-    sc_top_div:SetPosition(0, SH * 0.5 - 39, 0)
-    sc_top_div:SetTint(0.76, 0.62, 0.34, 0.35)
+    local sc_top_div = NewAtlasImg(share_card, "divider_fade.tex", 0, SH * 0.5 - 39, SW - 18, 2, 0.90, 0.72, 0.38, 0.58)
 
     -- Current scheme summary row ("当前方案：xxx" + green "已保存" badge + subtitle)
     local sc_cur_lbl = share_card:AddChild(Text(FONT_BODY, 15, is_zh and "当前方案：原版纯净" or "Active: Vanilla Pure"))
@@ -1422,10 +1544,7 @@ local function CreateLiveCustomizerPanel(hud)
     sc_cur_lbl:SetPosition(-36, 184, 0)
     sc_cur_lbl:SetColour(0.96, 0.96, 0.98, 1.0)
 
-    local sc_saved_bg = share_card:AddChild(Image("images/global.xml", "square.tex"))
-    sc_saved_bg:ScaleToSize(58, 20)
-    sc_saved_bg:SetPosition(SW * 0.5 - 41, 184, 0)
-    sc_saved_bg:SetTint(0.11, 0.32, 0.19, 0.96)
+    local sc_saved_bg = NewPill(share_card, SW * 0.5 - 41, 184, 58, 20, 0.11, 0.32, 0.19, 0.96, false, true)
 
     local sc_saved_txt = share_card:AddChild(Text(FONT_BODY, 12, is_zh and "已保存" or "Saved"))
     sc_saved_txt:SetPosition(SW * 0.5 - 41, 184, 0)
@@ -1438,10 +1557,7 @@ local function CreateLiveCustomizerPanel(hud)
     sc_sub_lbl:SetColour(0.66, 0.72, 0.80, 0.92)
 
     local function MakeOptionalTextEdit(parent, px, py, ew, eh, limit, prompt_s)
-        local bg_i = parent:AddChild(Image("images/global.xml", "square.tex"))
-        bg_i:ScaleToSize(ew, eh)
-        bg_i:SetPosition(px, py, 0)
-        bg_i:SetTint(0.03, 0.04, 0.06, 0.92)
+        local bg_i = NewPill(parent, px, py, ew, eh, 0.03, 0.04, 0.06, 0.94, false, true)
         if TextEdit ~= nil then
             local ok_e, ed = pcall(function()
                 return TextEdit(FONT_BODY, 14, "")
@@ -1486,10 +1602,7 @@ local function CreateLiveCustomizerPanel(hud)
     local sc_name_ed, sc_name_is_ed = MakeOptionalTextEdit(share_card, 0, 140, SW - 24, 24, 36, is_zh and "方案标题（可选，如：暗黑童话）" or "Preset title (optional)")
 
     -- Share code preview strip + integrated Copy button on the right
-    local sc_code_bg = share_card:AddChild(Image("images/global.xml", "square.tex"))
-    sc_code_bg:ScaleToSize(SW - 24, 32)
-    sc_code_bg:SetPosition(0, 106, 0)
-    sc_code_bg:SetTint(0.05, 0.08, 0.11, 0.94)
+    local sc_code_bg = NewPill(share_card, 0, 106, SW - 24, 32, 0.05, 0.08, 0.11, 0.95, false, true)
 
     local sc_code_txt = share_card:AddChild(Text(FONT_NUM, 13, ""))
     sc_code_txt:SetRegionSize(SW - 120, 24)
@@ -1497,10 +1610,7 @@ local function CreateLiveCustomizerPanel(hud)
     sc_code_txt:SetPosition(-44, 106, 0)
     sc_code_txt:SetColour(0.54, 1.0, 0.74, 0.98)
 
-    local sc_status_bg = share_card:AddChild(Image("images/global.xml", "square.tex"))
-    sc_status_bg:ScaleToSize(SW - 24, 54)
-    sc_status_bg:SetPosition(0, -196, 0)
-    sc_status_bg:SetTint(0.10, 0.13, 0.17, 0.88)
+    local sc_status_bg = NewNineSlice(share_card, "r12", 10, 0, -196, SW - 24, 54, 0.10, 0.13, 0.17, 0.90)
 
     local sc_status_txt = share_card:AddChild(Text(FONT_BODY, 12, ""))
     sc_status_txt:SetRegionSize(SW - 32, 48)
@@ -1521,10 +1631,7 @@ local function CreateLiveCustomizerPanel(hud)
         sc_status_txt:SetString(msg)
     end
 
-    local sc_copy_bg = share_card:AddChild(Image("images/global.xml", "square.tex"))
-    sc_copy_bg:ScaleToSize(82, 24)
-    sc_copy_bg:SetPosition(SW * 0.5 - 57, 106, 0)
-    sc_copy_bg:SetTint(0.18, 0.32, 0.22, 0.96)
+    local sc_copy_bg = NewPill(share_card, SW * 0.5 - 57, 106, 82, 24, 0.16, 0.32, 0.22, 0.96, false, true)
 
     local sc_copy_btn = share_card:AddChild(ImageButton("images/global_redux.xml", "blank.tex", "spinner_focus.tex"))
     sc_copy_btn.scale_on_focus = false
@@ -1558,10 +1665,7 @@ local function CreateLiveCustomizerPanel(hud)
         if panel_refresh_fn then panel_refresh_fn() end
     end)
 
-    local sc_json_bg = share_card:AddChild(Image("images/global.xml", "square.tex"))
-    sc_json_bg:ScaleToSize(SW - 24, 24)
-    sc_json_bg:SetPosition(0, 73, 0)
-    sc_json_bg:SetTint(0.14, 0.20, 0.28, 0.94)
+    local sc_json_bg = NewPill(share_card, 0, 73, SW - 24, 24, 0.13, 0.19, 0.27, 0.94, false, true)
 
     local sc_json_btn = share_card:AddChild(ImageButton("images/global_redux.xml", "blank.tex", "spinner_focus.tex"))
     sc_json_btn.scale_on_focus = false
@@ -1583,10 +1687,7 @@ local function CreateLiveCustomizerPanel(hud)
         end
     end)
 
-    local sc_div = share_card:AddChild(Image("images/global.xml", "square.tex"))
-    sc_div:ScaleToSize(SW - 24, 2)
-    sc_div:SetPosition(0, 52, 0)
-    sc_div:SetTint(0.76, 0.62, 0.34, 0.40)
+    local sc_div = NewAtlasImg(share_card, "divider_fade.tex", 0, 52, SW - 18, 2, 0.88, 0.70, 0.36, 0.48)
 
     local sc_imp_lbl = share_card:AddChild(Text(FONT_BODY, 14, is_zh and "导入其他玩家的方案（先校验、再应用、最后保存）" or "Import Player Preset (Validate -> Apply -> Save)"))
     sc_imp_lbl:SetRegionSize(SW - 24, 20)
@@ -1612,10 +1713,7 @@ local function CreateLiveCustomizerPanel(hud)
     end
 
     -- Button 1: Dry-Run Validate ONLY (touches ZERO live settings!)
-    local sc_chk_bg = share_card:AddChild(Image("images/global.xml", "square.tex"))
-    sc_chk_bg:ScaleToSize(96, 26)
-    sc_chk_bg:SetPosition(-118, -30, 0)
-    sc_chk_bg:SetTint(0.18, 0.22, 0.30, 0.94)
+    local sc_chk_bg = NewPill(share_card, -118, -30, 96, 26, 0.16, 0.20, 0.28, 0.94, false, true)
 
     local sc_chk_btn = share_card:AddChild(ImageButton("images/global_redux.xml", "blank.tex", "spinner_focus.tex"))
     sc_chk_btn.scale_on_focus = false
@@ -1646,10 +1744,7 @@ local function CreateLiveCustomizerPanel(hud)
     end)
 
     -- Button 2: Transactional Paste & Safe Import (Validate -> Atomic Apply -> Persist!)
-    local sc_go_bg = share_card:AddChild(Image("images/global.xml", "square.tex"))
-    sc_go_bg:ScaleToSize(140, 26)
-    sc_go_bg:SetPosition(4, -30, 0)
-    sc_go_bg:SetTint(0.28, 0.22, 0.11, 0.96)
+    local sc_go_bg = NewPill(share_card, 4, -30, 140, 26, 0.28, 0.22, 0.11, 0.96, false, true)
 
     local sc_go_btn = share_card:AddChild(ImageButton("images/global_redux.xml", "blank.tex", "spinner_focus.tex"))
     sc_go_btn.scale_on_focus = false
@@ -1681,10 +1776,7 @@ local function CreateLiveCustomizerPanel(hud)
     end)
 
     -- Button 3: 1-Click Undo Last Import
-    local sc_undo_bg = share_card:AddChild(Image("images/global.xml", "square.tex"))
-    sc_undo_bg:ScaleToSize(80, 26)
-    sc_undo_bg:SetPosition(124, -30, 0)
-    sc_undo_bg:SetTint(0.22, 0.15, 0.18, 0.92)
+    local sc_undo_bg = NewPill(share_card, 124, -30, 80, 26, 0.22, 0.15, 0.18, 0.94, false, true)
 
     local sc_undo_btn = share_card:AddChild(ImageButton("images/global_redux.xml", "blank.tex", "spinner_focus.tex"))
     sc_undo_btn.scale_on_focus = false
@@ -1713,10 +1805,7 @@ local function CreateLiveCustomizerPanel(hud)
     UI.look_card = {}
     do
         local lc = UI.look_card
-        lc.div = share_card:AddChild(Image("images/global.xml", "square.tex"))
-        lc.div:ScaleToSize(SW - 24, 2)
-        lc.div:SetPosition(0, -72, 0)
-        lc.div:SetTint(0.32, 0.66, 0.72, 0.45)
+        lc.div = NewAtlasImg(share_card, "divider_fade.tex", 0, -72, SW - 18, 2, 0.32, 0.66, 0.72, 0.50)
 
         lc.title = share_card:AddChild(Text(FONT_BODY, 14, is_zh and "视觉闭环 · 从任意截图拟合 HS1- 分享码" or "Visual Closed-Loop · Match Image -> HS1-"))
         lc.title:SetRegionSize(SW - 24, 18)
@@ -1756,10 +1845,7 @@ local function CreateLiveCustomizerPanel(hud)
             end
         end
 
-        lc.cb_bg = share_card:AddChild(Image("images/global.xml", "square.tex"))
-        lc.cb_bg:ScaleToSize(160, 28)
-        lc.cb_bg:SetPosition(-84, -135, 0)
-        lc.cb_bg:SetTint(0.11, 0.28, 0.34, 0.96)
+        lc.cb_bg = NewPill(share_card, -84, -135, 160, 28, 0.11, 0.28, 0.34, 0.96, false, true)
 
         lc.cb_btn = share_card:AddChild(ImageButton("images/global_redux.xml", "blank.tex", "spinner_focus.tex"))
         lc.cb_btn.scale_on_focus = false
@@ -1772,10 +1858,7 @@ local function CreateLiveCustomizerPanel(hud)
         lc.cb_btn:SetTextColour(0.68, 0.96, 1.0, 1.0)
         lc.cb_btn:SetOnClick(function() TriggerLookMatch("clipboard") end)
 
-        lc.fr_bg = share_card:AddChild(Image("images/global.xml", "square.tex"))
-        lc.fr_bg:ScaleToSize(160, 28)
-        lc.fr_bg:SetPosition(84, -135, 0)
-        lc.fr_bg:SetTint(0.16, 0.24, 0.30, 0.94)
+        lc.fr_bg = NewPill(share_card, 84, -135, 160, 28, 0.15, 0.22, 0.29, 0.94, false, true)
 
         lc.fr_btn = share_card:AddChild(ImageButton("images/global_redux.xml", "blank.tex", "spinner_focus.tex"))
         lc.fr_btn.scale_on_focus = false
@@ -1871,25 +1954,26 @@ local function CreateLiveCustomizerPanel(hud)
         pc.root:SetPosition(-(W * 0.5 + PW * 0.5 + 10), -10, 0)
         pc.root:Hide()
 
-        NewImage(pc.root, 0, 0, PW + 4, PH + 4, 0.76, 0.62, 0.34, 0.72)
-        NewImage(pc.root, 0, 0, PW, PH, 0.062, 0.072, 0.098, 0.97, true)
-        NewImage(pc.root, 0, PH * 0.5 - 22, PW, 44, 0.088, 0.104, 0.145, 0.99)
-        NewImage(pc.root, 0, PH * 0.5 - 44, PW, 2, 0.95, 0.74, 0.36, 0.75)
+        NewNineSlice(pc.root, "sh9", 18, 0, -4, PW + 30, PH + 30, 0.0, 0.0, 0.0, 0.64)
+        NewNineSlice(pc.root, "r12", 12, 0, 0, PW, PH, 0.055, 0.062, 0.088, 0.98, true)
+        NewAtlasImg(pc.root, "grad_v.tex", 0, PH * 0.5 - 24, PW - 4, 46, 0.14, 0.16, 0.22, 0.68)
+        NewNineSlice(pc.root, "rim12", 12, 0, 0, PW + 2, PH + 2, 0.88, 0.70, 0.36, 0.78)
+        NewAtlasImg(pc.root, "divider_fade.tex", 0, PH * 0.5 - 44, PW - 18, 2, 0.95, 0.74, 0.36, 0.72)
 
         pc.title = NewText(pc.root, 18, is_zh and "HyperShade · 手绘预设画廊" or "HyperShade · Preset Gallery",
             -16, PH * 0.5 - 17, PW - 56, 22, G.ANCHOR_LEFT, 0.98, 0.84, 0.48, 1.0)
         pc.sub = NewText(pc.root, 11, is_zh and "8 套原创手绘美学预设（含清爽晨光 & 明快简雅）· 点选即生效可随时撤销" or "8 curated hand-painted looks (incl. Crisp Morning & Bright Minimal) · 1-click & undoable",
             -6, PH * 0.5 - 35, PW - 36, 16, G.ANCHOR_LEFT, 0.68, 0.76, 0.86, 0.94)
 
-        pc.close_btn = NewButton(pc.root, PW * 0.5 - 20, PH * 0.5 - 18, 28, 22, "X", 16, function()
+        NewPill(pc.root, PW * 0.5 - 20, PH * 0.5 - 18, 26, 22, 0.20, 0.10, 0.12, 0.90, false, true)
+        NewAtlasImg(pc.root, "ico_close.tex", PW * 0.5 - 20, PH * 0.5 - 18, 11, 11, 0.98, 0.62, 0.62, 1.0)
+        pc.close_btn = NewButton(pc.root, PW * 0.5 - 20, PH * 0.5 - 18, 28, 22, nil, nil, function()
             pc.visible = false
             pc.root:Hide()
             DoRefresh()
-        end, FONT_NUM)
-        pc.close_btn:SetTextColour(0.95, 0.55, 0.55, 1.0)
-        pc.close_btn:SetTextFocusColour(1.0, 0.78, 0.78, 1.0)
+        end)
 
-        pc.status_bg = NewImage(pc.root, 0, -234, PW - 24, 34, 0.09, 0.13, 0.19, 0.90)
+        pc.status_bg = NewPill(pc.root, 0, -234, PW - 24, 32, 0.09, 0.13, 0.19, 0.92, false, true)
         pc.status_txt = NewText(pc.root, 12, "", 0, -234, PW - 34, 30, nil, 0.82, 0.90, 0.98, 0.96)
         pc.SetStatus = function(kind, msg)
             if kind == "ok" then
@@ -1917,12 +2001,12 @@ local function CreateLiveCustomizerPanel(hud)
             local cy = start_y - row * row_stride
             local acc = item.accent or { 0.95, 0.74, 0.36 }
 
-            local cborder = NewImage(pc.root, cx, cy, card_w + 4, card_h + 4, 0.95, 0.74, 0.36, 0.0)
-            local cbg = NewImage(pc.root, cx, cy, card_w, card_h, 0.095, 0.108, 0.145, 0.95)
-            local cbar = NewImage(pc.root, cx - card_w * 0.5 + 2, cy, 4, card_h, acc[1], acc[2], acc[3], 0.95)
-            local cname = NewText(pc.root, 15, is_zh and item.zh or item.en, cx + 6, cy + 25, card_w - 18, 20, G.ANCHOR_LEFT, 0.94, 0.96, 0.98, 1.0)
-            local ctag_bg = NewImage(pc.root, cx + 3, cy + 6, card_w - 14, 16, 0.13, 0.17, 0.24, 0.92)
-            local ctag = NewText(pc.root, 11, is_zh and item.tag_zh or item.tag_en, cx + 6, cy + 6, card_w - 20, 15, G.ANCHOR_LEFT, acc[1], acc[2], acc[3], 1.0)
+            local cbg = NewNineSlice(pc.root, "r12", 10, cx, cy, card_w, card_h, 0.088, 0.100, 0.135, 0.95)
+            local cborder = NewNineSlice(pc.root, "rim12", 10, cx, cy, card_w + 2, card_h + 2, 0.95, 0.74, 0.36, 0.0)
+            local cbar = NewAtlasImg(pc.root, "badge_dot.tex", cx - card_w * 0.5 + 11, cy + 25, 6, 6, acc[1], acc[2], acc[3], 0.98)
+            local cname = NewText(pc.root, 15, is_zh and item.zh or item.en, cx + 10, cy + 25, card_w - 26, 20, G.ANCHOR_LEFT, 0.94, 0.96, 0.98, 1.0)
+            local ctag_bg = NewPill(pc.root, cx + 2, cy + 6, card_w - 16, 16, 0.13, 0.17, 0.24, 0.92, false, true)
+            local ctag = NewText(pc.root, 11, is_zh and item.tag_zh or item.tag_en, cx + 6, cy + 6, card_w - 22, 15, G.ANCHOR_LEFT, acc[1], acc[2], acc[3], 1.0)
             local cdesc = NewText(pc.root, 11, WrapText(is_zh and item.desc_zh or item.desc_en, 17.5, 2),
                 cx + 6, cy - 18, card_w - 18, 30, G.ANCHOR_LEFT, 0.68, 0.76, 0.85, 0.95)
             local cbtn = NewButton(pc.root, cx, cy, card_w, card_h, nil, nil, function()
@@ -1946,9 +2030,9 @@ local function CreateLiveCustomizerPanel(hud)
             }
         end
 
-        NewImage(pc.root, 0, -172, PW - 24, 1, 0.76, 0.62, 0.34, 0.35)
+        NewAtlasImg(pc.root, "divider_fade.tex", 0, -172, PW - 18, 2, 0.88, 0.70, 0.36, 0.45)
 
-        pc.undo_bg = NewImage(pc.root, -152, -195, 140, 26, 0.22, 0.15, 0.18, 0.92)
+        pc.undo_bg = NewPill(pc.root, -152, -195, 140, 26, 0.22, 0.15, 0.18, 0.94, false, true)
         pc.undo_btn = NewButton(pc.root, -152, -195, 140, 26, is_zh and "撤销切换" or "Undo", 14, function()
             local zh_now = IsChineseLocale()
             if type(api.UndoLastImport) == "function" and api.UndoLastImport() then
@@ -1961,14 +2045,14 @@ local function CreateLiveCustomizerPanel(hud)
         pc.undo_btn:SetTextColour(0.95, 0.78, 0.82, 1.0)
         pc.undo_btn:SetTextFocusColour(1.0, 0.92, 0.94, 1.0)
 
-        pc.share_bg = NewImage(pc.root, 0, -195, 146, 26, 0.14, 0.24, 0.30, 0.94)
+        pc.share_bg = NewPill(pc.root, 0, -195, 146, 26, 0.14, 0.24, 0.30, 0.95, false, true)
         pc.share_btn = NewButton(pc.root, 0, -195, 146, 26, is_zh and "分享 / 吸色码" or "Share / Match", 13, function()
             ToggleShareCard()
         end)
         pc.share_btn:SetTextColour(0.72, 0.94, 1.0, 1.0)
         pc.share_btn:SetTextFocusColour(0.92, 0.98, 1.0, 1.0)
 
-        pc.van_bg = NewImage(pc.root, 152, -195, 140, 26, 0.28, 0.21, 0.11, 0.94)
+        pc.van_bg = NewPill(pc.root, 152, -195, 140, 26, 0.28, 0.21, 0.11, 0.95, false, true)
         pc.van_btn = NewButton(pc.root, 152, -195, 140, 26, is_zh and "原版纯净" or "Vanilla Pure", 14, function()
             if type(api.ApplyBuiltinPreset) == "function" then
                 api.ApplyBuiltinPreset("vanilla")
@@ -2085,7 +2169,7 @@ local function CreateLiveCustomizerPanel(hud)
         for i = 1, #mood_defs do
             local md = mood_defs[i]
             local mx = x0 + (i - 1) * (bw + gap)
-            NewImage(rc, mx, 0, bw, 26, 0.18, 0.16, 0.22, 0.92)
+            NewPill(rc, mx, 0, bw, 26, 0.16, 0.15, 0.21, 0.94, false, true)
             local mbtn = NewButton(rc, mx, 0, bw, 26, is_zh and md.zh or md.en, 14, function()
                 if type(api.ApplyColorMood) == "function" then
                     api.ApplyColorMood(md.id)
@@ -2099,7 +2183,7 @@ local function CreateLiveCustomizerPanel(hud)
     end
 
     local function BuildHitTestRow(rc)
-        NewImage(rc, UI.L.pro_cx, 0, UI.L.pro_w, 26, 0.28, 0.17, 0.12, 0.94)
+        NewPill(rc, UI.L.pro_cx, 0, UI.L.pro_w, 26, 0.24, 0.15, 0.10, 0.94, false, true)
         local b = NewButton(rc, UI.L.pro_cx, 0, UI.L.pro_w, 26,
             is_zh and "原地演示打击效果（点一次换一种）" or "Test Hit-Feel (click to cycle styles)", 14, function()
             if type(api.PreviewHitFeel) == "function" then
@@ -2116,8 +2200,41 @@ local function CreateLiveCustomizerPanel(hud)
         MakeSlotRow(rc, 0, UI.L.pro_cx, UI.L.pro_w)
     end
 
+    local function BuildPanelScaleRow(rc)
+        local cx = UI.L.pro_cx
+        local rw = UI.L.pro_w
+        local left = cx - rw * 0.5
+        local right = cx + rw * 0.5
+        NewPill(rc, cx, 0, rw, 26, 0.088, 0.104, 0.142, 0.86, false, true)
+        UI.scale_lbl = NewText(rc, 14, is_zh and "面板显示大小（点数值重置）" or "Panel Scale (Click to Reset)", left + 124, 0, 224, 22, G.ANCHOR_LEFT, 0.90, 0.94, 0.98, 1.0)
+        NewPill(rc, right - 102, 0, 24, 20, 0.15, 0.18, 0.25, 0.94, false, true)
+        local sm = NewButton(rc, right - 102, 0, 24, 20, "-", 17, function()
+            if type(api.StepPanelScale) == "function" then
+                ApplyPanelScale(api.StepPanelScale(-0.05))
+                DoRefresh()
+            end
+        end, FONT_NUM)
+        sm:SetTextColour(0.96, 0.84, 0.58, 1.0)
+        NewPill(rc, right - 60, 0, 54, 20, 0.045, 0.060, 0.088, 0.88, false, true)
+        UI.scale_val = NewButton(rc, right - 60, 0, 54, 20, "100%", 13, function()
+            if type(api.ResetPanelScale) == "function" then
+                ApplyPanelScale(api.ResetPanelScale())
+                DoRefresh()
+            end
+        end, FONT_NUM)
+        UI.scale_val:SetTextColour(0.56, 0.94, 0.98, 1.0)
+        NewPill(rc, right - 18, 0, 24, 20, 0.15, 0.18, 0.25, 0.94, false, true)
+        local sp = NewButton(rc, right - 18, 0, 24, 20, "+", 17, function()
+            if type(api.StepPanelScale) == "function" then
+                ApplyPanelScale(api.StepPanelScale(0.05))
+                DoRefresh()
+            end
+        end, FONT_NUM)
+        sp:SetTextColour(0.96, 0.84, 0.58, 1.0)
+    end
+
     local function BuildShareRow(rc)
-        NewImage(rc, UI.L.pro_cx, 0, UI.L.pro_w, 26, 0.24, 0.20, 0.11, 0.94)
+        NewPill(rc, UI.L.pro_cx, 0, UI.L.pro_w, 26, 0.20, 0.16, 0.09, 0.94, false, true)
         local b = NewButton(rc, UI.L.pro_cx, 0, UI.L.pro_w, 26,
             is_zh and "分享 / 导入方案码 (HS1 / JSON)" or "Share / Import Preset Code (HS1 / JSON)", 14, function()
             if UI.ToggleShareCard then UI.ToggleShareCard() end
@@ -2128,7 +2245,7 @@ local function CreateLiveCustomizerPanel(hud)
     end
 
     local function BuildRestoreRow(rc)
-        NewImage(rc, UI.L.pro_cx, 0, UI.L.pro_w, 26, 0.30, 0.22, 0.12, 0.94)
+        NewPill(rc, UI.L.pro_cx, 0, UI.L.pro_w, 26, 0.24, 0.17, 0.10, 0.94, false, true)
         local b = NewButton(rc, UI.L.pro_cx, 0, UI.L.pro_w, 26,
             is_zh and "一键恢复原版纯净（不影响 240 帧与低延迟）" or "Restore Vanilla Look (keeps 240Hz & low-latency)", 14, function()
             api.SetPreset(0)
@@ -2140,10 +2257,10 @@ local function CreateLiveCustomizerPanel(hud)
     end
 
     local function BuildDiagRow(rc)
-        NewImage(rc, UI.L.pro_cx, 0, UI.L.pro_w, 48, 0.040, 0.050, 0.075, 0.92)
-        UI.diag1 = NewText(rc, 12, "", UI.L.pro_cx, 15, UI.L.pro_w - 14, 16, G.ANCHOR_LEFT, 0.62, 0.90, 0.74, 0.96)
-        UI.diag2 = NewText(rc, 12, "", UI.L.pro_cx, 0, UI.L.pro_w - 14, 16, G.ANCHOR_LEFT, 0.70, 0.80, 0.92, 0.92)
-        UI.diag3 = NewText(rc, 12, "", UI.L.pro_cx, -15, UI.L.pro_w - 14, 16, G.ANCHOR_LEFT, 0.62, 0.68, 0.78, 0.90)
+        NewPill(rc, UI.L.pro_cx, 0, UI.L.pro_w, 50, 0.036, 0.046, 0.070, 0.92, false, false)
+        UI.diag1 = NewText(rc, 13, "", UI.L.pro_cx, 15, UI.L.pro_w - 16, 16, G.ANCHOR_LEFT, 0.60, 0.92, 0.76, 0.96)
+        UI.diag2 = NewText(rc, 13, "", UI.L.pro_cx, 0, UI.L.pro_w - 16, 16, G.ANCHOR_LEFT, 0.72, 0.82, 0.94, 0.92)
+        UI.diag3 = NewText(rc, 13, "", UI.L.pro_cx, -15, UI.L.pro_w - 16, 16, G.ANCHOR_LEFT, 0.62, 0.70, 0.80, 0.90)
     end
 
     UI.BuildHwTierRow = function(rc)
@@ -2167,7 +2284,7 @@ local function CreateLiveCustomizerPanel(hud)
         for i = 1, 3 do
             local d = defs[i]
             local bx = x0 + (i - 1) * (bw + gap)
-            local bg = NewImage(rc, bx, 10, bw, 24, 0.12, 0.13, 0.18, 0.92)
+            local bg = NewPill(rc, bx, 10, bw, 24, 0.10, 0.12, 0.17, 0.92, false, true)
             local btn = NewButton(rc, bx, 10, bw, 24, is_zh and d.zh or d.en, 13, function()
                 if type(api.SetHardwareTier) == "function" then
                     api.SetHardwareTier(d.id)
@@ -2181,14 +2298,14 @@ local function CreateLiveCustomizerPanel(hud)
             UI.hw_btns[d.id] = { btn = btn, zh = d.zh, en = d.en }
         end
         UI.hw_groups[#UI.hw_groups + 1] = { bgs = UI.hw_bgs, btns = UI.hw_btns }
-        NewImage(rc, cx, -13, rw, 18, 0.055, 0.070, 0.105, 0.88)
-        UI.hw_meta = NewText(rc, 11, "", cx, -13, rw - 12, 16, G.ANCHOR_LEFT, 0.72, 0.86, 0.96, 0.95)
+        NewPill(rc, cx, -13, rw, 18, 0.045, 0.058, 0.088, 0.88, false, true)
+        UI.hw_meta = NewText(rc, 12, "", cx, -13, rw - 14, 16, G.ANCHOR_LEFT, 0.72, 0.86, 0.96, 0.95)
     end
 
     UI.BuildModProfRow = function(rc)
         local cx = UI.L.pro_cx
         local rw = UI.L.pro_w
-        UI.prof_bg = NewImage(rc, cx, 13, rw, 24, 0.16, 0.24, 0.30, 0.95)
+        UI.prof_bg = NewPill(rc, cx, 13, rw, 24, 0.13, 0.21, 0.28, 0.95, false, true)
         UI.prof_btn = NewButton(rc, cx, 13, rw, 24,
             is_zh and "3秒定位卡顿 Mod (谁在吃帧率)" or "3s FPS Culprit Scan", 13, function()
             if type(api.StartModProfiler) == "function" then
@@ -2203,8 +2320,8 @@ local function CreateLiveCustomizerPanel(hud)
             dzh = "点击后统计 3 秒内各个 Mod 的 Lua 指令开销，直观列出最吃帧率的模组与代码行。",
             den = "Samples 3 seconds of Lua instruction hotspots and ranks which Mod slows FPS most.",
         })
-        NewImage(rc, cx, -13, rw, 26, 0.045, 0.055, 0.085, 0.90)
-        UI.prof_txt = NewText(rc, 11, "", cx, -13, rw - 12, 24, G.ANCHOR_LEFT, 0.78, 0.86, 0.94, 0.94)
+        NewPill(rc, cx, -13, rw, 26, 0.038, 0.048, 0.074, 0.90, false, true)
+        UI.prof_txt = NewText(rc, 12, "", cx, -13, rw - 14, 24, G.ANCHOR_LEFT, 0.78, 0.86, 0.94, 0.94)
     end
 
     local function BuildClarityGradeRow(rc)
@@ -2227,7 +2344,7 @@ local function CreateLiveCustomizerPanel(hud)
         for i = 1, 4 do
             local d = defs[i]
             local bx = cx - 150 + (i - 1) * 100
-            local bg = NewImage(rc, bx, 0, 96, 26, 0.12, 0.13, 0.18, 0.92)
+            local bg = NewPill(rc, bx, 0, 96, 26, 0.11, 0.13, 0.18, 0.94, false, true)
             local btn = NewButton(rc, bx, 0, 96, 26, is_zh and d.zh or d.en, 13, function()
                 if type(api.SetClarityGrade) == "function" then
                     api.SetClarityGrade(d.id)
@@ -2243,7 +2360,7 @@ local function CreateLiveCustomizerPanel(hud)
         UI.clarity_groups[#UI.clarity_groups + 1] = { bgs = bgs, btns = btns }
     end
     local function BuildClarityTelemetryRow(rc)
-        NewImage(rc, UI.L.pro_cx, 0, UI.L.pro_w, 20, 0.05, 0.075, 0.11, 0.90)
+        NewPill(rc, UI.L.pro_cx, 0, UI.L.pro_w, 20, 0.05, 0.075, 0.11, 0.92, false, true)
         UI.clarity_meta = NewText(rc, 11, "", UI.L.pro_cx, 0, UI.L.pro_w - 10, 18, nil, 0.70, 0.88, 0.96, 0.95, FONT_NUM)
     end
     local function BuildClarityStrengthRow(rc)
@@ -2268,7 +2385,7 @@ local function CreateLiveCustomizerPanel(hud)
             dzh = "控制超清/蓝光 GPU 计算管线的矢量推线、局部微反差与锐化强度（20%~150%，默认 100%）。",
             den = "Master intensity for UltraHD/BluRay GPU compute ink tightening, local clarity & CAS (20%-150%).",
         }
-        NewImage(rc, cx, 0, rw, row_h, 0.085, 0.105, 0.145, 0.92)
+        NewPill(rc, cx, 0, rw, row_h, 0.085, 0.105, 0.145, 0.92, false, true)
         UI.clarity_str_lbl = NewText(rc, 13, is_zh and str_def.zh or str_def.en, lbl_x, 0, lbl_w, row_h - 2, G.ANCHOR_LEFT, 0.88, 0.94, 0.98, 1.0)
         local info_btn = NewButton(rc, lbl_x, 0, lbl_w, row_h, nil, nil, function() ShowInfo(str_def) end)
         BindInfo(info_btn, str_def)
@@ -2283,7 +2400,7 @@ local function CreateLiveCustomizerPanel(hud)
             ShowInfo(str_def)
         end
 
-        NewImage(rc, minus_x, 0, 22, bh, 0.20, 0.22, 0.29, 0.95)
+        NewPill(rc, minus_x, 0, 22, bh, 0.16, 0.19, 0.26, 0.95, false, true)
         UI.clarity_str_minus = NewButton(rc, minus_x, 0, 22, bh, "-", 18, function()
             PressFX(UI.clarity_str_minus)
             StepStr(-0.10)
@@ -2291,12 +2408,14 @@ local function CreateLiveCustomizerPanel(hud)
         UI.clarity_str_minus:SetTextColour(1.0, 0.88, 0.65, 1.0)
         BindInfo(UI.clarity_str_minus, str_def)
 
-        NewImage(rc, tc, 0, TRACK_W + 8, 8, 0.12, 0.14, 0.19, 1.0)
-        NewImage(rc, tc, 0, TRACK_W, 4, 0.025, 0.032, 0.05, 1.0)
+        NewAtlasImg(rc, "rail_l.tex", track_x0 + 2, 0, 4, 5, 0.04, 0.05, 0.08, 1.0)
+        NewAtlasImg(rc, "rail_c.tex", tc, 0, math.max(1, TRACK_W - 8), 5, 0.04, 0.05, 0.08, 1.0)
+        NewAtlasImg(rc, "rail_r.tex", track_x1 - 2, 0, 4, 5, 0.04, 0.05, 0.08, 1.0)
         UI.clarity_str_fill = NewImage(rc, track_x0 + 0.5, 0, 1, 4, 0.24, 0.78, 0.92, 0.96)
+        UI.clarity_str_knob = NewAtlasImg(rc, "slider_knob.tex", track_x0, 0, 12, 12, 0.84, 0.96, 1.0, 1.0)
         UI.clarity_str_track_x0 = track_x0
 
-        NewImage(rc, plus_x, 0, 22, bh, 0.20, 0.22, 0.29, 0.95)
+        NewPill(rc, plus_x, 0, 22, bh, 0.16, 0.19, 0.26, 0.95, false, true)
         UI.clarity_str_plus = NewButton(rc, plus_x, 0, 22, bh, "+", 18, function()
             PressFX(UI.clarity_str_plus)
             StepStr(0.10)
@@ -2304,6 +2423,7 @@ local function CreateLiveCustomizerPanel(hud)
         UI.clarity_str_plus:SetTextColour(1.0, 0.88, 0.65, 1.0)
         BindInfo(UI.clarity_str_plus, str_def)
 
+        NewPill(rc, val_x, 0, 54, bh, 0.08, 0.11, 0.16, 0.92, false, true)
         UI.clarity_str_val = NewButton(rc, val_x, 0, 54, bh, "100%", 13, function()
             if type(api.SetClarityStrength) == "function" then
                 api.SetClarityStrength(1.00)
@@ -2334,7 +2454,7 @@ local function CreateLiveCustomizerPanel(hud)
         for i = 1, 3 do
             local d = defs[i]
             local bx = cx - (bw + gap) + (i - 1) * (bw + gap)
-            local bg = NewImage(rc, bx, 0, bw, 26, 0.12, 0.13, 0.18, 0.92)
+            local bg = NewPill(rc, bx, 0, bw, 26, 0.11, 0.13, 0.18, 0.94, false, true)
             local btn = NewButton(rc, bx, 0, bw, 26, is_zh and d.zh or d.en, 13, function()
                 if type(api.SetGiMode) == "function" then
                     api.SetGiMode(d.id)
@@ -2350,7 +2470,7 @@ local function CreateLiveCustomizerPanel(hud)
         UI.gi_groups[#UI.gi_groups + 1] = { bgs = bgs, btns = btns }
     end
     UI.BuildGiTelemetryRow = function(rc)
-        NewImage(rc, UI.L.pro_cx, 0, UI.L.pro_w, 20, 0.05, 0.075, 0.11, 0.90)
+        NewPill(rc, UI.L.pro_cx, 0, UI.L.pro_w, 20, 0.05, 0.075, 0.11, 0.92, false, true)
         UI.gi_meta = NewText(rc, 11, "", UI.L.pro_cx, 0, UI.L.pro_w - 10, 18, nil, 0.70, 0.88, 0.96, 0.95, FONT_NUM)
     end
 
@@ -2435,8 +2555,9 @@ local function CreateLiveCustomizerPanel(hud)
 
     -- 动作 (Motion & Combat)
     BuildProPage(6, {
-        { zh = "动作流畅与地皮微尘", en = "Smooth Motion & Footsteps", rows = {
+        { zh = "动作流畅、手感阻尼与地皮微尘", en = "Smooth Motion, Damping & Footsteps", rows = {
             { id = "eng_skeletal" }, { id = "anim_crossfade" }, { id = "anim_spline" },
+            { id = "walk_damping" }, { id = "camera_damping" },
             { id = "vfx_footsteps" } } },
         { zh = "无震动打击感表演", en = "Zero-Shake Combat Hit-Feel", rows = {
             { id = "hitfeel_enabled" }, { id = "hitfeel_hitstop" }, { id = "hitfeel_recoil" },
@@ -2448,15 +2569,16 @@ local function CreateLiveCustomizerPanel(hud)
     BuildProPage(7, {
         { zh = "硬件性能档位（按电脑配置自选）", en = "Hardware Tier (By PC Specs)", rows = {
             { custom = true, h = 48, build = UI.BuildHwTierRow } } },
-        { zh = "输入与显示", en = "Input & Display", rows = {
-            { id = "eng_lowlat" }, { id = "eng_clipcursor" }, { id = "eng_hudmode" } } },
+        { zh = "输入、显示与面板缩放", en = "Input, Display & Panel Scale", rows = {
+            { id = "eng_lowlat" }, { id = "eng_clipcursor" }, { id = "eng_hudmode" },
+            { custom = true, h = 26, build = BuildPanelScaleRow } } },
         { zh = "我的方案与分享", en = "My Looks & Sharing", rows = {
             { custom = true, h = 28, build = BuildSlotsRow },
             { custom = true, h = 26, build = BuildShareRow },
             { custom = true, h = 26, build = BuildRestoreRow } } },
         { zh = "运行诊断与卡顿定位", en = "Diagnostics & FPS Culprit Scan", rows = {
             { custom = true, h = 54, build = UI.BuildModProfRow },
-            { custom = true, h = 48, build = BuildDiagRow } } },
+            { custom = true, h = 50, build = BuildDiagRow } } },
     }, nil, nil)
 
 
@@ -2470,10 +2592,10 @@ local function CreateLiveCustomizerPanel(hud)
     local EXT_ROWS_PER_PAGE = 8
 
     -- Top summary + Master Bypass toggle
-    local ext_sum_bg = NewImage(tab8, -61, 161, 290, 24, 0.10, 0.16, 0.24, 0.90)
+    local ext_sum_bg = NewPill(tab8, -61, 161, 290, 24, 0.10, 0.16, 0.24, 0.92, false, true)
     local ext_sum_txt = NewText(tab8, 13, "", -61, 161, 280, 20, G.ANCHOR_LEFT, 0.76, 0.92, 1.0, 0.98)
 
-    local ext_byp_bg = NewImage(tab8, 148, 161, 116, 24, 0.14, 0.30, 0.20, 0.94)
+    local ext_byp_bg = NewPill(tab8, 148, 161, 116, 24, 0.14, 0.30, 0.20, 0.95, false, true)
     local ext_byp_btn = NewButton(tab8, 148, 161, 116, 24, is_zh and "扩展:运行中" or "Ext: Active", 13, function()
         if type(api.GetExtSnapshot) ~= "function" or type(api.SetExtMasterBypass) ~= "function" then return end
         local cur = api.GetExtSnapshot()
@@ -2483,19 +2605,19 @@ local function CreateLiveCustomizerPanel(hud)
     ext_byp_btn:SetTextColour(0.68, 1.0, 0.80, 1.0)
 
     -- Core baseline GPU comparison line
-    local ext_core_bg = NewImage(tab8, 0, 136, UI.L.full_w, 18, 0.08, 0.10, 0.14, 0.84)
+    local ext_core_bg = NewPill(tab8, 0, 136, UI.L.full_w, 18, 0.08, 0.10, 0.14, 0.88, false, true)
     local ext_core_txt = NewText(tab8, 12, "", 0, 136, UI.L.full_w - 10, 16, nil, 0.68, 0.78, 0.88, 0.94, FONT_NUM)
 
     -- Empty-state friendly card (shown when 0 third-party plugins registered)
     local ext_empty_root = tab8:AddChild(Widget("HS_ExtEmpty"))
-    local ext_empty_bg = NewImage(ext_empty_root, 0, 10, UI.L.full_w, 156, 0.10, 0.12, 0.17, 0.86)
+    local ext_empty_bg = NewNineSlice(ext_empty_root, "r12", 10, 0, 10, UI.L.full_w, 156, 0.09, 0.11, 0.16, 0.90)
     local ext_empty_txt = NewText(ext_empty_root, 14, "", 0, 10, UI.L.full_w - 22, 138, nil, 0.80, 0.86, 0.94, 0.94)
 
     -- Active Plugin Browser & Controls container
     local ext_body_root = tab8:AddChild(Widget("HS_ExtBody"))
 
     -- Selector strip: [<]  [1/N] Name v1.0  [>]
-    local ext_prev_bg = NewImage(ext_body_root, -190, 109, 32, 24, 0.16, 0.18, 0.24, 0.94)
+    local ext_prev_bg = NewPill(ext_body_root, -190, 109, 32, 24, 0.15, 0.18, 0.25, 0.95, false, true)
     local ext_prev_btn = NewButton(ext_body_root, -190, 109, 32, 24, "<", 16, function()
         if type(api.GetExtSnapshot) ~= "function" then return end
         local n = #(api.GetExtSnapshot().plugins or {})
@@ -2507,10 +2629,10 @@ local function CreateLiveCustomizerPanel(hud)
     end, FONT_NUM)
     ext_prev_btn:SetTextColour(0.92, 0.94, 1.0, 1.0)
 
-    local ext_sel_bg = NewImage(ext_body_root, 0, 109, 340, 24, 0.14, 0.16, 0.22, 0.92)
+    local ext_sel_bg = NewPill(ext_body_root, 0, 109, 340, 24, 0.13, 0.15, 0.22, 0.94, false, true)
     local ext_sel_txt = NewText(ext_body_root, 14, "", 0, 109, 330, 20, nil, 1.0, 0.92, 0.66, 1.0)
 
-    local ext_next_bg = NewImage(ext_body_root, 190, 109, 32, 24, 0.16, 0.18, 0.24, 0.94)
+    local ext_next_bg = NewPill(ext_body_root, 190, 109, 32, 24, 0.15, 0.18, 0.25, 0.95, false, true)
     local ext_next_btn = NewButton(ext_body_root, 190, 109, 32, 24, ">", 16, function()
         if type(api.GetExtSnapshot) ~= "function" then return end
         local n = #(api.GetExtSnapshot().plugins or {})
@@ -2523,7 +2645,7 @@ local function CreateLiveCustomizerPanel(hud)
     ext_next_btn:SetTextColour(0.92, 0.94, 1.0, 1.0)
 
     -- Plugin Action Row: [Enable/Disable]  [Stage + Live GPU ms]  [Reset]
-    local ext_en_bg = NewImage(ext_body_root, -157, 79, 98, 24, 0.14, 0.28, 0.20, 0.94)
+    local ext_en_bg = NewPill(ext_body_root, -157, 79, 98, 24, 0.14, 0.28, 0.20, 0.95, false, true)
     local ext_en_btn = NewButton(ext_body_root, -157, 79, 98, 24, "", 13, function()
         if type(api.GetExtSnapshot) ~= "function" or type(api.SetExtPluginEnabled) ~= "function" then return end
         local list = api.GetExtSnapshot().plugins or {}
@@ -2534,10 +2656,10 @@ local function CreateLiveCustomizerPanel(hud)
         end
     end)
 
-    local ext_gpu_bg = NewImage(ext_body_root, 0, 79, 210, 24, 0.08, 0.13, 0.19, 0.90)
+    local ext_gpu_bg = NewPill(ext_body_root, 0, 79, 210, 24, 0.08, 0.13, 0.19, 0.92, false, true)
     local ext_gpu_txt = NewText(ext_body_root, 12, "", 0, 79, 202, 20, nil, 0.60, 0.96, 0.84, 0.98, FONT_NUM)
 
-    local ext_rst_bg = NewImage(ext_body_root, 160, 79, 92, 24, 0.24, 0.18, 0.12, 0.92)
+    local ext_rst_bg = NewPill(ext_body_root, 160, 79, 92, 24, 0.24, 0.18, 0.12, 0.94, false, true)
     local ext_rst_btn = NewButton(ext_body_root, 160, 79, 92, 24, is_zh and "重置参数" or "Reset", 13, function()
         if type(api.GetExtSnapshot) ~= "function" or type(api.ResetExtPlugin) ~= "function" then return end
         local list = api.GetExtSnapshot().plugins or {}
@@ -2550,7 +2672,7 @@ local function CreateLiveCustomizerPanel(hud)
     ext_rst_btn:SetTextColour(1.0, 0.88, 0.62, 1.0)
 
     -- Meta / Author / Fault line
-    local ext_meta_bg = NewImage(ext_body_root, 0, 49, UI.L.full_w, 24, 0.09, 0.11, 0.15, 0.84)
+    local ext_meta_bg = NewPill(ext_body_root, 0, 49, UI.L.full_w, 24, 0.09, 0.11, 0.15, 0.88, false, true)
     local ext_meta_txt = NewText(ext_body_root, 12, "", 0, 49, UI.L.full_w - 12, 22, nil, 0.76, 0.82, 0.90, 0.94)
 
     -- 8-row reusable dynamic parameter pool (float steppers + bool toggles)
@@ -2560,17 +2682,17 @@ local function CreateLiveCustomizerPanel(hud)
         local ry = 17 - (r - 1) * 32
         local rroot = ext_body_root:AddChild(Widget("HS_ExtParamRow_" .. r))
 
-        local rbg = NewImage(rroot, 0, ry, UI.L.full_w, 28, 0.11, 0.12, 0.16, 0.80)
+        local rbg = NewPill(rroot, 0, ry, UI.L.full_w, 28, 0.10, 0.12, 0.16, 0.86, false, true)
         local rlbl = NewText(rroot, 14, "", -79, ry, 242, 24, G.ANCHOR_LEFT, 0.90, 0.92, 0.96, 1.0)
 
-        local mbg = NewImage(rroot, 72, ry, 28, 22, 0.19, 0.20, 0.26, 0.94)
+        local mbg = NewPill(rroot, 72, ry, 28, 22, 0.16, 0.19, 0.26, 0.95, false, true)
         local mbtn = NewButton(rroot, 72, ry, 28, 22, "-", 16, nil, FONT_NUM)
         mbtn:SetTextColour(0.92, 0.92, 0.95, 1.0)
 
         local vbtn = NewButton(rroot, 126, ry, 72, 22, "", 13, nil, FONT_NUM)
         vbtn:SetTextColour(1.0, 0.90, 0.60, 1.0)
 
-        local pbg = NewImage(rroot, 180, ry, 28, 22, 0.19, 0.20, 0.26, 0.94)
+        local pbg = NewPill(rroot, 180, ry, 28, 22, 0.16, 0.19, 0.26, 0.95, false, true)
         local pbtn = NewButton(rroot, 180, ry, 28, 22, "+", 16, nil, FONT_NUM)
         pbtn:SetTextColour(0.92, 0.92, 0.95, 1.0)
 
@@ -2777,10 +2899,10 @@ local function CreateLiveCustomizerPanel(hud)
         dzh = "把鼠标移到任意选项上（或点一下名称），这里会用大白话告诉你它是干什么的。",
         den = "Hover over (or click) any option and a plain-language explanation shows up here.",
     }
-    UI.desc_bg = NewImage(panel, 0, UI.L.desc_y, UI.L.full_w, UI.L.desc_h, 0.035, 0.045, 0.068, 0.94)
-    UI.desc_accent = NewImage(panel, -UI.L.full_w * 0.5 + 1.5, UI.L.desc_y, 3, UI.L.desc_h, 0.95, 0.74, 0.36, 0.92)
-    UI.desc_title = NewText(panel, 14, "", 4, UI.L.desc_y + 19, UI.L.full_w - 18, 18, G.ANCHOR_LEFT, 0.98, 0.84, 0.50, 1.0)
-    UI.desc_body = NewText(panel, 12, "", 4, UI.L.desc_y - 8, UI.L.full_w - 18, 40, G.ANCHOR_LEFT, 0.80, 0.86, 0.94, 0.96)
+    UI.desc_bg = NewPill(panel, 0, UI.L.desc_y, UI.L.full_w, UI.L.desc_h, 0.032, 0.042, 0.062, 0.94, false, false)
+    UI.desc_accent = NewAtlasImg(panel, "divider_fade.tex", 0, UI.L.desc_y + UI.L.desc_h * 0.5 - 1, UI.L.full_w - 28, 2, 0.92, 0.74, 0.36, 0.65, false)
+    UI.desc_title = NewText(panel, 14, "", 0, UI.L.desc_y + 18, UI.L.full_w - 22, 18, G.ANCHOR_LEFT, 0.97, 0.82, 0.48, 1.0)
+    UI.desc_body = NewText(panel, 13, "", 0, UI.L.desc_y - 9, UI.L.full_w - 22, 38, G.ANCHOR_LEFT, 0.78, 0.85, 0.94, 0.96)
     UI.pro_chrome[#UI.pro_chrome + 1] = UI.desc_bg
     UI.pro_chrome[#UI.pro_chrome + 1] = UI.desc_accent
     UI.pro_chrome[#UI.pro_chrome + 1] = UI.desc_title
@@ -2945,10 +3067,15 @@ local function CreateLiveCustomizerPanel(hud)
             local tx0 = UI.clarity_str_track_x0 or TRACK_X0
             UI.clarity_str_fill:ScaleToSize(fw, 4)
             UI.clarity_str_fill:SetPosition(tx0 + fw * 0.5, 0, 0)
+            if UI.clarity_str_knob then
+                UI.clarity_str_knob:SetPosition(tx0 + fw, 0, 0)
+            end
             if active_comp then
                 UI.clarity_str_fill:SetTint(0.24, 0.78, 0.92, 0.96)
+                if UI.clarity_str_knob then UI.clarity_str_knob:SetTint(0.84, 0.96, 1.0, 1.0) end
             else
                 UI.clarity_str_fill:SetTint(0.32, 0.36, 0.42, 0.72)
+                if UI.clarity_str_knob then UI.clarity_str_knob:SetTint(0.48, 0.52, 0.58, 0.80) end
             end
         end
         if #UI.gi_groups > 0 then
@@ -3176,6 +3303,7 @@ local function CreateLiveCustomizerPanel(hud)
         UI.zh_now = zh_now
         if type(snap.bounds) == "table" then UI.bounds = snap.bounds end
 
+        UI.title:SetString(zh_now and "HyperSmooth 专业版" or "HyperSmooth Pro")
         UI.subtitle:SetString(zh_now and "超帧与硬件解放引擎 v3.0" or "240FPS & Hardware Engine v3.0")
         share_open_btn:SetText(zh_now and "分享 / 导入方案码" or "Share / Import")
         home_reset_btn:SetText(zh_now and "恢复原版纯净" or "Restore Vanilla")
@@ -3318,18 +3446,37 @@ local function CreateLiveCustomizerPanel(hud)
             end
         end
 
+        if UI.scale_lbl then
+            UI.scale_lbl:SetString(zh_now and "面板显示大小（点数值重置）" or "Panel Scale (Click to Reset)")
+        end
+        if UI.scale_val then
+            local sc = tonumber(snap.panel_scale) or (type(api.GetPanelScale) == "function" and api.GetPanelScale() or 1.0)
+            UI.scale_val:SetText(string.format("%.0f%%", sc * 100))
+        end
+
         for tid = 2, 7 do
             local page = pages[tid]
             if page then
                 for si = 1, #page.secs do
                     local sec = page.secs[si]
                     local open = (page.open == si)
-                    sec.hdr.lbl:SetString((open and "-  " or "+  ") .. (zh_now and sec.zh or sec.en))
-                    sec.hdr.badge:SetString(sec.count > 0 and ("(" .. sec.count .. ")") or "")
+                    sec.hdr.lbl:SetString(zh_now and sec.zh or sec.en)
+                    sec.hdr.badge:SetString(sec.count > 0 and tostring(sec.count) or "")
+                    if sec.hdr.chev_d and sec.hdr.chev_r then
+                        if open then
+                            sec.hdr.chev_d:Show()
+                            sec.hdr.chev_r:Hide()
+                        else
+                            sec.hdr.chev_d:Hide()
+                            sec.hdr.chev_r:Show()
+                        end
+                    end
                     if open then
-                        sec.hdr.bg:SetTint(0.19, 0.25, 0.34, 0.98)
+                        sec.hdr.bg:SetTint(0.16, 0.21, 0.30, 0.98)
+                        sec.hdr.accent:SetTint(0.96, 0.78, 0.40, 1.0)
                     else
-                        sec.hdr.bg:SetTint(0.13, 0.16, 0.22, 0.96)
+                        sec.hdr.bg:SetTint(0.10, 0.13, 0.18, 0.92)
+                        sec.hdr.accent:SetTint(0.55, 0.62, 0.74, 0.55)
                     end
                 end
             end
@@ -3360,14 +3507,25 @@ local function CreateLiveCustomizerPanel(hud)
         for fx in pairs(UI.fx_active) do
             fx.hover = fx.hover + (fx.hover_t - fx.hover) * math.min(1.0, dt * 16.0)
             fx.press = fx.press * math.max(0.0, 1.0 - dt * 7.0)
-            local a = fx.hover * 0.10 + fx.press * 0.28
+            local a = fx.hover * 0.11 + fx.press * 0.26
             if math.abs(fx.hover - fx.hover_t) < 0.01 and fx.press < 0.01 then
                 fx.hover = fx.hover_t
                 fx.press = 0.0
-                a = fx.hover * 0.10
+                a = fx.hover * 0.11
                 UI.fx_active[fx] = nil
             end
-            fx.img:SetTint(1.0, 0.95, 0.80, a)
+            fx.img:SetTint(0.98, 0.86, 0.58, a)
+        end
+        for sw in pairs(UI.sw_anim) do
+            local diff = sw.target - sw.pos
+            if math.abs(diff) < 0.012 then
+                sw.pos = sw.target
+                PaintSwitchVisual(sw, sw.pos)
+                UI.sw_anim[sw] = nil
+            else
+                sw.pos = sw.pos + diff * math.min(1.0, dt * 18.0)
+                PaintSwitchVisual(sw, sw.pos)
+            end
         end
         local TI = rawget(G, "TheInput")
         local down = false
@@ -3467,8 +3625,8 @@ G.rawset(G, "c_hsmenu", function(on)
     if G.print then
         local ui_zh = IsChineseLocale()
         G.print(ui_zh
-            and ("[HyperSmooth] 实时画质光影工坊 -> " .. (vis and "已打开" or "已关闭"))
-            or ("[HyperShade] Live Visual Studio Panel -> " .. (vis and "OPEN" or "CLOSED")))
+            and ("[HyperSmooth] 专业版实时设置面板 -> " .. (vis and "已打开" or "已关闭"))
+            or ("[HyperSmooth] Live Pro Panel -> " .. (vis and "OPEN" or "CLOSED")))
     end
     return vis
 end)

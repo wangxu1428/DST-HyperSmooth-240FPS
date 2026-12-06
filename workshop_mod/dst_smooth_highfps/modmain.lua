@@ -24,6 +24,16 @@ local _os_clock = (type(_os_tbl) == "table" and type(_os_tbl.clock) == "function
 local _ok_ib, ImageButton = pcall(GLOBAL.require, "widgets/imagebutton")
 if not _ok_ib then ImageButton = nil end
 
+local function CompareKeptPointSlots(a, b)
+    if a.weight ~= b.weight then return a.weight > b.weight end
+    return (a.score or 0) > (b.score or 0)
+end
+
+local function ComparePointLights(a, b)
+    if (a.is_flash == true) ~= (b.is_flash == true) then return a.is_flash == true end
+    return (a.strength or 0) > (b.strength or 0)
+end
+
 if type(Asset) == "function" then
     Assets = {
         Asset("SHADER", "shaders/hs_kawase_down.ksh"),
@@ -41,6 +51,8 @@ if type(Asset) == "function" then
         Asset("ANIM",  "anim/lightrays.zip"),
         Asset("IMAGE", "images/tree.tex"),
         Asset("IMAGE", "images/hs_cloud_shade.tex"),
+        Asset("ATLAS", "images/hs_ui_atlas.xml"),
+        Asset("IMAGE", "images/hs_ui_atlas.tex"),
         Asset("IMAGE", "levels/textures/ds_fog1.tex"),
     }
 end
@@ -134,7 +146,7 @@ HS_CFG.CANOPY_CANT_TAGS = {
     "player", "character", "locomotor", "monster", "animal", "bird", "insect", "inventoryitem",
 }
 HS_CFG.CANOPY_ONEOF_TAGS = {
-    "shelter", "canopy", "shadecanopy", "tree", "tent",
+    "shelter", "canopy", "shadecanopy", "tree", "tent", "structure",
 }
 HS_CFG.gi_cache = {
     light_accum = 999.0, light_cnt = 0, light_args = {},
@@ -323,6 +335,8 @@ local TUNE_BOUNDS = {
     -- v2.9.5-A Fluid Skeletal Animation & High-DPI Visual Detail
     anim_spline           = { min = 0.00, max = 1.00,   default = 0.75 },
     anim_crossfade        = { min = 0.00, max = 100.00, default = 55.00 },
+    walk_damping          = { min = 0.00, max = 1.80,   default = 1.00 },
+    camera_damping        = { min = 0.00, max = 1.80,   default = 1.00 },
     sprite_detail         = { min = 0.00, max = 1.50,   default = 0.00 },
     ground_detail         = { min = 0.00, max = 1.50,   default = 0.00 },
     -- v2.9.5-B Pure Client-Side Combat Hit-Feel & Impact Presentation (slot hitfeel_campunch = Attacker Lunge, 0 camera shake!)
@@ -510,10 +524,10 @@ local function ClampTuneValue(key, v)
 end
 
 local function GetActiveVisTune()
-    if current_visual_preset == 3 then
-        return vis_tune
-    end
-    return PRESET_TUNE[current_visual_preset] or PRESET_TUNE[0]
+    local t = (current_visual_preset == 3) and vis_tune or (PRESET_TUNE[current_visual_preset] or PRESET_TUNE[0])
+    t.walk_damping = (type(HS_CFG.WALK_DAMPING) == "number") and HS_CFG.WALK_DAMPING or 1.0
+    t.camera_damping = (type(HS_CFG.CAMERA_DAMPING) == "number") and HS_CFG.CAMERA_DAMPING or 1.0
+    return t
 end
 local current_skeletal_tween = HS_CFG.SKELETAL_TWEEN and true or false
 local current_low_latency = HS_CFG.LOW_LATENCY_INPUT and true or false
@@ -981,6 +995,8 @@ local studio_nl_cache = {
     stretch = 1.75,
     flash_slots = {},
     flash_enabled = false,
+    point_send_slots = { {}, {}, {} },
+    point_send_array = {},
 }
 do
     local function IsFiniteNum(v)
@@ -1117,7 +1133,7 @@ do
     local SIN_PHI = math.sin(PHI_RAD)
     local COS_PHI = math.cos(PHI_RAD)
     local TAN_PHI = SIN_PHI / COS_PHI
-    local L_MAX   = 1.65
+    local L_MAX   = 2.05
 
     local MOON_DELTA_RAD = math.rad(4.0) -- phi=36 deg, delta=+4 deg -> zenith altitude 58 deg
     local SIN_MOON_D     = math.sin(MOON_DELTA_RAD)
@@ -1147,23 +1163,27 @@ do
         coldfirefire           = { 1.35, 0.55, 0.42, 0.86, 1.00, false },
         coldfirepit            = { 1.35, 0.55, 0.42, 0.86, 1.00, false },
         coldfirepitfire        = { 1.35, 0.55, 0.42, 0.86, 1.00, false },
-        lantern                = { 1.10, 0.28, 1.00, 0.86, 0.56, false },
-        lanternlight           = { 1.10, 0.28, 1.00, 0.86, 0.56, false },
-        minerhat               = { 1.10, 0.28, 1.00, 0.88, 0.60, false },
-        minerhatlight          = { 1.10, 0.28, 1.00, 0.88, 0.60, false },
-        pumpkin_lantern        = { 1.10, 0.28, 1.00, 0.66, 0.28, false },
-        redlantern             = { 1.10, 0.28, 1.00, 0.56, 0.36, false },
-        bottlelantern          = { 1.10, 0.28, 0.96, 0.92, 0.64, false },
-        yellowamulet           = { 1.10, 0.28, 1.00, 0.84, 0.46, false },
-        yellowamuletlight      = { 1.10, 0.28, 1.00, 0.84, 0.46, false },
+        lantern                = { 1.20, 0.28, 1.00, 0.86, 0.56, false },
+        lanternlight           = { 1.20, 0.28, 1.00, 0.86, 0.56, false },
+        minerhat               = { 1.80, 0.28, 1.00, 0.88, 0.60, false },
+        minerhatlight          = { 1.80, 0.28, 1.00, 0.88, 0.60, false },
+        molehat                = { 1.80, 0.28, 1.00, 0.88, 0.60, false },
+        alterguardianhat       = { 1.80, 0.28, 1.00, 0.88, 0.60, false },
+        alterguardianhatlight  = { 1.80, 0.28, 1.00, 0.88, 0.60, false },
+        eyemaskhat             = { 1.80, 0.28, 1.00, 0.88, 0.60, false },
+        pumpkin_lantern        = { 1.20, 0.28, 1.00, 0.66, 0.28, false },
+        redlantern             = { 1.20, 0.28, 1.00, 0.56, 0.36, false },
+        bottlelantern          = { 1.20, 0.28, 0.96, 0.92, 0.64, false },
+        yellowamulet           = { 1.15, 0.28, 1.00, 0.84, 0.46, false },
+        yellowamuletlight      = { 1.15, 0.28, 1.00, 0.84, 0.46, false },
         mushlight              = { 1.10, 0.32, 0.88, 0.94, 0.80, true  },
         mushroom_light         = { 1.10, 0.32, 0.88, 0.94, 0.80, true  },
         mushroom_light2        = { 1.10, 0.32, 0.88, 0.94, 0.80, true  },
         glowcap                = { 1.10, 0.32, 0.88, 0.94, 0.80, true  },
-        torch                  = { 1.65, 0.18, 1.00, 0.68, 0.32, false },
-        torchfire              = { 1.65, 0.18, 1.00, 0.68, 0.32, false },
-        lighter                = { 1.65, 0.18, 1.00, 0.66, 0.30, false },
-        lighterfire            = { 1.65, 0.18, 1.00, 0.66, 0.30, false },
+        torch                  = { 1.25, 0.18, 1.00, 0.68, 0.32, false },
+        torchfire              = { 1.25, 0.18, 1.00, 0.68, 0.32, false },
+        lighter                = { 1.25, 0.18, 1.00, 0.66, 0.30, false },
+        lighterfire            = { 1.25, 0.18, 1.00, 0.66, 0.30, false },
         stafflight             = { 4.50, 0.65, 1.00, 0.84, 0.48, false },
         dwarfstar              = { 4.50, 0.65, 1.00, 0.84, 0.48, false },
         staffcoldlight         = { 4.50, 0.65, 0.54, 0.86, 1.00, false },
@@ -1172,6 +1192,122 @@ do
         opalstaff              = { 4.50, 0.65, 0.54, 0.86, 1.00, false },
         moonbase               = { 4.50, 0.65, 0.56, 0.86, 1.00, false },
     }
+
+    HS_M2.AMBIENT_TINY_LIGHTS = {
+        fireflies = true, spore_tall = true, spore_medium = true,
+        spore_small = true, lightflier = true,
+    }
+
+    local handheld_angle_cache = setmetatable({}, { __mode = "k" })
+    local handheld_cache_tick = 0
+    function HS_M2.TickHandheldCache()
+        handheld_cache_tick = handheld_cache_tick + 1
+        if handheld_cache_tick % 60 == 0 then
+            for owner, rec in pairs(handheld_angle_cache) do
+                if handheld_cache_tick - rec.seen > 600 then handheld_angle_cache[owner] = nil end
+            end
+        end
+    end
+    local function SafeLightPrefabName(name)
+        if type(name) ~= "string" then return nil end
+        if name == "lantern" or name == "lanternlight" or name == "pumpkin_lantern"
+            or name == "redlantern" or name == "bottlelantern" or name == "torch"
+            or name == "torchfire" or name == "lighter" or name == "lighterfire"
+            or name == "morningstar" or name == "nightstick"
+            or name == "yellowstaff" or name == "opalstaff" then
+            return "hand", 0.32, 1.20
+        end
+        if name == "minerhat" or name == "minerhatlight" or name == "molehat"
+            or name == "alterguardianhat" or name == "alterguardianhatlight" or name == "eyemaskhat" then
+            return "head", 0.22, 1.80
+        end
+        if name == "yellowamulet" or name == "yellowamuletlight" then
+            return "body", 0.20, 1.15
+        end
+        return nil
+    end
+
+    -- Ownership only follows real entity parenting; proximity never makes a world light handheld.
+    function HS_M2.ResolveLightOwner(e)
+        if not e then return nil, "world", 0.0, nil end
+        local cur = e
+        local attach, offset_fwd, h_l = SafeLightPrefabName(e.prefab)
+        for depth = 0, 4 do
+            if not cur then break end
+            local valid = true
+            if type(cur.IsValid) == "function" then
+                local ok_v, is_valid = pcall(cur.IsValid, cur)
+                valid = ok_v and is_valid ~= false
+            end
+            if not valid then break end
+            local is_player = cur == rawget(GLOBAL, "ThePlayer")
+            if not is_player and type(cur.HasTag) == "function" then
+                local ok_tag, tagged = pcall(cur.HasTag, cur, "player")
+                is_player = ok_tag and tagged == true
+            end
+            if is_player then
+                return cur, attach or "world", offset_fwd or 0.0, h_l
+            end
+            if depth == 4 or not cur.entity or type(cur.entity.GetParent) ~= "function" then break end
+            local ok_parent, parent = pcall(cur.entity.GetParent, cur.entity)
+            if not ok_parent or not parent then break end
+            cur = parent
+            if not attach then
+                attach, offset_fwd, h_l = SafeLightPrefabName(cur.prefab)
+            end
+        end
+        return nil, "world", 0.0, nil
+    end
+
+    local function SafeAtan2(y, x)
+        if x > 0.0 then return math.atan(y / x) end
+        if x < 0.0 then return math.atan(y / x) + (y >= 0.0 and math.pi or -math.pi) end
+        if y > 0.0 then return math.pi * 0.5 end
+        if y < 0.0 then return -math.pi * 0.5 end
+        return 0.0
+    end
+
+    function HS_M2.ApplyHandheldOffset(owner, attach, offset_fwd, h_l, ex, ez, dt)
+        if not owner or attach == "world" or not owner.Transform then return ex, ez, h_l end
+        local ok_o, ox, _, oz = pcall(owner.Transform.GetWorldPosition, owner.Transform)
+        if not (ok_o and type(ox) == "number" and type(oz) == "number") then return ex, ez, h_l end
+        local dx, dz = ex - ox, ez - oz
+        if dx * dx + dz * dz >= 0.0025 then return ex, ez, h_l end
+        local anim = owner.AnimState
+        if not anim or type(anim.GetCurrentFacing) ~= "function" then return ex, ez, h_l end
+        local ok_f, facing = pcall(anim.GetCurrentFacing, anim)
+        if not (ok_f and type(facing) == "number") then return ex, ez, h_l end
+        local rx, rz, bx, bz = HS_M2.ResolveCameraAxes(rawget(GLOBAL, "TheCamera"))
+        if not (type(rx) == "number" and type(rz) == "number" and type(bx) == "number" and type(bz) == "number") then
+            return ex, ez, h_l
+        end
+        local tx, tz
+        if facing == 0 then tx, tz = rx, rz
+        elseif facing == 1 then tx, tz = -bx, -bz
+        elseif facing == 2 then tx, tz = -rx, -rz
+        elseif facing == 3 then tx, tz = bx, bz
+        elseif facing == 4 then tx, tz = rx - bx, rz - bz
+        elseif facing == 5 then tx, tz = -rx - bx, -rz - bz
+        elseif facing == 6 then tx, tz = rx + bx, rz + bz
+        elseif facing == 7 then tx, tz = -rx + bx, -rz + bz
+        else return ex, ez, h_l end
+        local len = math.sqrt(tx * tx + tz * tz)
+        if len <= 1e-5 then return ex, ez, h_l end
+        tx, tz = tx / len, tz / len
+        local target = SafeAtan2(tz, tx)
+        local rec = handheld_angle_cache[owner]
+        if not rec then
+            rec = { angle = target, seen = handheld_cache_tick }
+            handheld_angle_cache[owner] = rec
+        else
+            local delta = (target - rec.angle + math.pi) % (2.0 * math.pi) - math.pi
+            if math.abs(math.abs(delta) - math.pi) < 1e-7 then delta = math.pi end
+            local step_dt = (type(dt) == "number" and dt > 0.0 and dt < 0.5) and dt or 0.0
+            rec.angle = rec.angle + delta * (1.0 - math.exp(-step_dt * 14.0))
+        end
+        rec.seen = handheld_cache_tick
+        return ox + math.cos(rec.angle) * offset_fwd, oz + math.sin(rec.angle) * offset_fwd, h_l
+    end
 
     -- Solid roof shelters (isTree = 0.0) & special giant canopies (isTree = 1.0)
     -- { radius (m), isTree (0/1), priority }
@@ -1311,13 +1447,17 @@ do
             if m then
                 h_l, s_l, cr, cg, cb, use_live = m[1], m[2], m[3], m[4], m[5], m[6]
             elseif pref:find("torchfire", 1, true) or pref:find("lighterfire", 1, true) then
-                h_l, s_l, cr, cg, cb, use_live = 1.65, 0.18, 1.00, 0.68, 0.32, false
+                h_l, s_l, cr, cg, cb, use_live = 1.25, 0.18, 1.00, 0.68, 0.32, false
             elseif pref:find("coldfire", 1, true) then
                 h_l, s_l, cr, cg, cb, use_live = 1.35, 0.55, 0.42, 0.86, 1.00, false
             elseif pref:find("campfire", 1, true) or pref:find("firepit", 1, true) then
                 h_l, s_l, cr, cg, cb, use_live = 1.35, 0.55, 1.00, 0.62, 0.28, false
-            elseif pref:find("lantern", 1, true) or pref:find("minerhat", 1, true) then
-                h_l, s_l, cr, cg, cb, use_live = 1.10, 0.28, 1.00, 0.86, 0.56, false
+            elseif pref:find("minerhat", 1, true) or pref:find("molehat", 1, true) or pref:find("alterguardianhat", 1, true) then
+                h_l, s_l, cr, cg, cb, use_live = 1.80, 0.28, 1.00, 0.86, 0.56, false
+            elseif pref:find("lantern", 1, true) or pref:find("pumpkin_lantern", 1, true) then
+                h_l, s_l, cr, cg, cb, use_live = 1.20, 0.28, 1.00, 0.86, 0.56, false
+            elseif pref:find("yellowamulet", 1, true) then
+                h_l, s_l, cr, cg, cb, use_live = 1.15, 0.28, 1.00, 0.84, 0.46, false
             elseif pref:find("staffcoldlight", 1, true) then
                 h_l, s_l, cr, cg, cb, use_live = 4.50, 0.65, 0.54, 0.86, 1.00, false
             elseif pref:find("stafflight", 1, true) or pref:find("dwarfstar", 1, true) then
@@ -1335,7 +1475,16 @@ do
                 end
             end
         end
-        return h_l, s_l, cr, cg, cb
+        local is_flame = false
+        if type(pref) == "string" then
+            if pref:find("torch", 1, true) or pref:find("lighter", 1, true)
+                or pref:find("campfire", 1, true) or pref:find("firepit", 1, true)
+                or pref:find("chiminea", 1, true) or pref:find("coldfire", 1, true)
+                or pref:find("furnace", 1, true) or pref:find("tabernacle", 1, true) then
+                is_flame = true
+            end
+        end
+        return h_l, s_l, cr, cg, cb, is_flame
     end
 
     -- Push Top-3 near-field point lights via M2 HyperSmooth_SetPointLightsEx (9 floats/light) or legacy fallback
@@ -1379,6 +1528,36 @@ do
                 pcall(fnPl, dir_str, sh_len, 0)
             end
         end
+    end
+
+    -- Resolve camera right/down ground axes from live interpolated heading when available (smooth Q/E sync!),
+    -- falling back to GetRightVec/GetDownVec on mocks or cameras without headingtarget.
+    function HS_M2.ResolveCameraAxes(cam)
+        if not cam then return nil, nil, nil, nil end
+        if type(cam.heading) == "number" and type(cam.headingtarget) == "number" then
+            local deg2rad = math.pi / 180.0
+            local rr = (cam.heading + 90.0) * deg2rad
+            local dr = cam.heading * deg2rad
+            return math.cos(rr), math.sin(rr), math.cos(dr), math.sin(dr)
+        end
+        local rx, rz, bx, bz = nil, nil, nil, nil
+        if cam.GetRightVec then
+            local ok_r, rv = pcall(cam.GetRightVec, cam)
+            if ok_r and rv and type(rv.x) == "number" then
+                rx, rz = rv.x, rv.z or 0.0
+                local rlen = math.sqrt(rx * rx + rz * rz)
+                if rlen > 1e-4 then rx, rz = rx / rlen, rz / rlen end
+            end
+        end
+        if cam.GetDownVec then
+            local ok_d, dv = pcall(cam.GetDownVec, cam)
+            if ok_d and dv and type(dv.x) == "number" then
+                bx, bz = dv.x, dv.z or 0.0
+                local blen = math.sqrt(bx * bx + bz * bz)
+                if blen > 1e-4 then bx, bz = bx / blen, bz / blen end
+            end
+        end
+        return rx, rz, bx, bz
     end
 
     -- Classify a nearby canopy/shelter entity -> radius, isTree (1.0 tree / 0.0 solid shelter), priority (or nil)
@@ -1438,9 +1617,21 @@ do
             return
         end
         local player = rawget(GLOBAL, "ThePlayer")
-        if not (player and player.Transform) then return end
+        if not (player and player.Transform) then
+            if cc.last_cnt > 0 or cc.last_px ~= nil then
+                cc.last_cnt, cc.last_px, cc.last_pz, cc.accum = 0, nil, nil, 999.0
+                pcall(fnCan, 0)
+            end
+            return
+        end
         local ok_p, px, _, pz = pcall(player.Transform.GetWorldPosition, player.Transform)
-        if not (ok_p and type(px) == "number" and type(pz) == "number") then return end
+        if not (ok_p and type(px) == "number" and type(pz) == "number") then
+            if cc.last_cnt > 0 or cc.last_px ~= nil then
+                cc.last_cnt, cc.last_px, cc.last_pz, cc.accum = 0, nil, nil, 999.0
+                pcall(fnCan, 0)
+            end
+            return
+        end
 
         local dt_num = (type(dt_step) == "number" and dt_step > 0.0 and dt_step < 0.5) and dt_step or 999.0
         cc.accum = (cc.accum or 999.0) + dt_num
@@ -2103,8 +2294,17 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
         and (pt_shadow_need or pt_shading_need)
     local nlc = studio_nl_cache
     if type(nlc.pt_slots) ~= "table" then nlc.pt_slots = {} end
-    local pt_cand = {}
+    if type(nlc._cand_pool) ~= "table" then nlc._cand_pool = {} end
+    if type(nlc._pt_cand) ~= "table" then nlc._pt_cand = {} end
+    if type(nlc._pt_out) ~= "table" then nlc._pt_out = {} end
+    if type(nlc._pt_out_pool) ~= "table" then nlc._pt_out_pool = {} end
+    if type(nlc._kept_slots) ~= "table" then nlc._kept_slots = {} end
+    local cand_pool, pt_cand, pt_out, pt_out_pool = nlc._cand_pool, nlc._pt_cand, nlc._pt_out, nlc._pt_out_pool
+    local pt_out_count = 0
+    for i = #pt_cand, 1, -1 do pt_cand[i] = nil end
+    local cand_used = 0
     if pt_scan_needed then
+        HS_M2.TickHandheldCache()
         local player = rawget(GLOBAL, "ThePlayer")
         local sim = rawget(GLOBAL, "TheSim")
         local px, pz = nil, nil
@@ -2118,11 +2318,11 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
         if px and pz and sim and sim.FindEntities and (nlc.accum >= 0.25 or type(nlc.ents) ~= "table") then
             nlc.accum = 0.0
             local cached = {}
-            local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 32, nil, { "INLIMBO", "DECOR", "NOCLICK" })
+            local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 32, nil, HS_CFG.GI_LIGHT_CANT_TAGS)
             if ok_f and type(ents) == "table" then
                 for i = 1, #ents do
                     local e = ents[i]
-                    if e and e ~= player and e.Light and e.Transform then
+                    if e and e.Light and e.Transform then
                         cached[#cached + 1] = e
                     end
                 end
@@ -2153,6 +2353,12 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
                             if ok_ep and type(ex) == "number" and type(ez) == "number" then
                                 local dx, dz = ex - px, ez - pz
                                 local d2 = dx * dx + dz * dz
+                                local owner, attach, offset_fwd, attach_h = HS_M2.ResolveLightOwner(e)
+                                if owner then
+                                    ex, ez = HS_M2.ApplyHandheldOffset(owner, attach, offset_fwd, attach_h, ex, ez, dt_step)
+                                    dx, dz = ex - px, ez - pz
+                                    d2 = dx * dx + dz * dz
+                                end
                                 if d2 > 0.04 and d2 <= 400.0 then
                                     local dl = math.sqrt(d2)
                                     local w = (rad * rad) / (d2 + 4.0)
@@ -2161,30 +2367,77 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
                                     sum_w  = sum_w + w
                                     sum_dist_w = sum_dist_w + math.min(dl / math.max(rad, 1.0), 2.2) * w
                                 end
-                                if rad > 1.8 and inten > 0.15 and d2 <= 1024.0 then
+                                local pref = e.prefab
+                                local ambient_tiny = type(pref) == "string" and HS_M2.AMBIENT_TINY_LIGHTS[pref] == true
+                                if rad > 1.8 and inten > 0.15 and d2 <= 1024.0 and (not ambient_tiny or rad > 3.2) then
                                     local score = (rad * rad * inten) / (d2 + 4.0)
-                                    local ins = #pt_cand + 1
+                                    local h_l, s_l, cr, cg, cb, is_flame = HS_M2.ClassifyPointLight(e)
+                                    if attach_h then h_l = attach_h end
+                                    local y_lum = math.max(0.10, 0.299 * cr + 0.587 * cg + 0.114 * cb)
+                                    local r_norm = Smoothstep01((rad - 1.8) / 2.2)
+                                    local raw_str = math.min(1.25, math.max(0.28, inten * (0.50 + 0.60 * r_norm)))
+                                    local eff_rad = math.min(math.max(rad * 1.45, 3.0), 32.0)
+                                    local w_rad = math.max(1e-4, inten * y_lum * ((h_l * h_l) / (d2 + h_l * h_l)))
+                                    -- Cluster nearly coincident point lights (<0.6m, e.g. miner hat + held torch / pet)
+                                    -- using radiance-weighted centroid, color, height & source size so co-located lights
+                                    -- never cast competing jittered shadows.
+                                    local merged_idx = nil
                                     for k = 1, #pt_cand do
-                                        if score > pt_cand[k].score then ins = k; break end
+                                        local ek = pt_cand[k]
+                                        local ddx, ddz = ex - ek.wx, ez - ek.wz
+                                        if (ddx * ddx + ddz * ddz) < 0.36 then
+                                            merged_idx = k
+                                            break
+                                        end
                                     end
-                                    if ins <= 3 then
-                                        local r_norm = Smoothstep01((rad - 1.8) / 2.2)
-                                        local raw_str = math.min(1.25, math.max(0.28, inten * (0.50 + 0.60 * r_norm)))
-                                        local h_l, s_l, cr, cg, cb = HS_M2.ClassifyPointLight(e)
-                                        table.insert(pt_cand, ins, {
-                                            ent     = e,
-                                            wx      = ex,
-                                            wz      = ez,
-                                            radius  = math.min(math.max(rad * 1.45, 3.0), 32.0),
-                                            raw_str = raw_str,
-                                            h_l     = h_l,
-                                            s_l     = s_l,
-                                            cr      = cr,
-                                            cg      = cg,
-                                            cb      = cb,
-                                            score   = score,
-                                        })
-                                        if #pt_cand > 3 then pt_cand[4] = nil end
+                                    if merged_idx then
+                                        local ek = pt_cand[merged_idx]
+                                        ek.sum_w = ek.sum_w + w_rad
+                                        ek.sum_wx = ek.sum_wx + ex * w_rad
+                                        ek.sum_wz = ek.sum_wz + ez * w_rad
+                                        ek.sum_cr = ek.sum_cr + cr * w_rad
+                                        ek.sum_cg = ek.sum_cg + cg * w_rad
+                                        ek.sum_cb = ek.sum_cb + cb * w_rad
+                                        ek.sum_hl = ek.sum_hl + h_l * w_rad
+                                        ek.sum_sl = ek.sum_sl + s_l * w_rad
+                                        local inv_w = 1.0 / ek.sum_w
+                                        ek.wx = ek.sum_wx * inv_w
+                                        ek.wz = ek.sum_wz * inv_w
+                                        ek.cr = ek.sum_cr * inv_w
+                                        ek.cg = ek.sum_cg * inv_w
+                                        ek.cb = ek.sum_cb * inv_w
+                                        ek.h_l = ek.sum_hl * inv_w
+                                        ek.s_l = ek.sum_sl * inv_w
+                                        if eff_rad > ek.radius then ek.radius = eff_rad end
+                                        ek.raw_str = math.min(1.25, math.sqrt(ek.raw_str * ek.raw_str + raw_str * raw_str * 0.55))
+                                        local prev_score = ek.score
+                                        ek.score = math.max(ek.score, score) + math.min(score, ek.score) * 0.15
+                                        if is_flame then ek.is_flame = true end
+                                        if score > prev_score then ek.ent = e end
+                                        while merged_idx > 1 and pt_cand[merged_idx].score > pt_cand[merged_idx - 1].score do
+                                            pt_cand[merged_idx], pt_cand[merged_idx - 1] = pt_cand[merged_idx - 1], pt_cand[merged_idx]
+                                            merged_idx = merged_idx - 1
+                                        end
+                                    else
+                                        local ins = #pt_cand + 1
+                                        for k = 1, #pt_cand do
+                                            if score > pt_cand[k].score then ins = k; break end
+                                        end
+                                        if ins <= 3 then
+                                            cand_used = cand_used + 1
+                                            local c = cand_pool[cand_used]
+                                            if c == nil then c = {}; cand_pool[cand_used] = c end
+                                            c.ent, c.wx, c.wz = e, ex, ez
+                                            c.radius, c.raw_str = eff_rad, raw_str
+                                            c.h_l, c.s_l, c.cr, c.cg, c.cb, c.is_flame, c.score = h_l, s_l, cr, cg, cb, is_flame, score
+                                            c.sum_w = w_rad
+                                            c.sum_wx, c.sum_wz = ex * w_rad, ez * w_rad
+                                            c.sum_cr, c.sum_cg, c.sum_cb = cr * w_rad, cg * w_rad, cb * w_rad
+                                            c.sum_hl, c.sum_sl = h_l * w_rad, s_l * w_rad
+                                            for k = math.min(#pt_cand, 2), ins, -1 do pt_cand[k + 1] = pt_cand[k] end
+                                            pt_cand[ins] = c
+                                            if #pt_cand > 3 then pt_cand[4] = nil end
+                                        end
                                     end
                                 end
                             end
@@ -2210,12 +2463,16 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
         nlc.accum = 999.0
     end
 
+    for i = cand_used + 1, #cand_pool do
+        cand_pool[i].ent = nil
+    end
     -- Temporal fade-in / fade-out slot tracking for Top-3 near-field point lights (zero pop on rank swap or extinguish!)
     local pt_slots = nlc.pt_slots
-    local pt_out = {}
+    for i = #pt_out, 1, -1 do pt_out[i] = nil end
     if #pt_cand > 0 or #pt_slots > 0 then
         local pt_damp = studio_light_init and has_dt and (not paused)
         local pt_alpha = pt_damp and (1.0 - math.exp(-dt_step * 6.5)) or 1.0
+        local pos_alpha = pt_damp and (1.0 - math.exp(-dt_step * 28.0)) or 1.0
         for i = 1, #pt_slots do
             pt_slots[i].target = 0.0
         end
@@ -2229,34 +2486,44 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
                 end
             end
             if matched then
-                matched.wx     = c.wx
-                matched.wz     = c.wz
-                matched.radius = matched.radius + (c.radius - matched.radius) * pt_alpha
-                matched.target = c.raw_str
-                matched.h_l    = c.h_l
-                matched.s_l    = c.s_l
-                matched.cr     = c.cr
-                matched.cg     = c.cg
-                matched.cb     = c.cb
-                matched.score  = c.score
+                local dxp, dzp = c.wx - matched.wx, c.wz - matched.wz
+                if pt_damp and (dxp * dxp + dzp * dzp) < 16.0 then
+                    matched.wx = matched.wx + dxp * pos_alpha
+                    matched.wz = matched.wz + dzp * pos_alpha
+                else
+                    matched.wx = c.wx
+                    matched.wz = c.wz
+                end
+                matched.radius   = matched.radius + (c.radius - matched.radius) * pt_alpha
+                matched.target   = c.raw_str
+                matched.h_l      = c.h_l
+                matched.s_l      = c.s_l
+                matched.cr       = c.cr
+                matched.cg       = c.cg
+                matched.cb       = c.cb
+                matched.is_flame = c.is_flame
+                matched.score    = c.score
             elseif #pt_slots < 6 then
                 pt_slots[#pt_slots + 1] = {
-                    ent    = c.ent,
-                    wx     = c.wx,
-                    wz     = c.wz,
-                    radius = c.radius,
-                    weight = pt_damp and 0.0 or c.raw_str,
-                    target = c.raw_str,
-                    h_l    = c.h_l,
-                    s_l    = c.s_l,
-                    cr     = c.cr,
-                    cg     = c.cg,
-                    cb     = c.cb,
-                    score  = c.score,
+                    ent      = c.ent,
+                    wx       = c.wx,
+                    wz       = c.wz,
+                    radius   = c.radius,
+                    weight   = pt_damp and 0.0 or c.raw_str,
+                    target   = c.raw_str,
+                    h_l      = c.h_l,
+                    s_l      = c.s_l,
+                    cr       = c.cr,
+                    cg       = c.cg,
+                    cb       = c.cb,
+                    is_flame = c.is_flame,
+                    seed     = ((c.wx * 1.37 + c.wz * 2.13) % 6.28318),
+                    score    = c.score,
                 }
             end
         end
-        local kept_slots = {}
+        local kept_slots = nlc._kept_slots
+        for i = #kept_slots, 1, -1 do kept_slots[i] = nil end
         for i = 1, #pt_slots do
             local sl = pt_slots[i]
             if pt_damp then
@@ -2268,29 +2535,35 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
                 kept_slots[#kept_slots + 1] = sl
             end
         end
-        nlc.pt_slots = kept_slots
         if #kept_slots > 1 then
-            table.sort(kept_slots, function(a, b)
-                if a.weight ~= b.weight then return a.weight > b.weight end
-                return (a.score or 0) > (b.score or 0)
-            end)
+            table.sort(kept_slots, CompareKeptPointSlots)
         end
         for i = 1, math.min(#kept_slots, 3) do
             local sl = kept_slots[i]
             if sl.weight > 0.008 then
-                pt_out[#pt_out + 1] = {
-                    wx       = sl.wx,
-                    wz       = sl.wz,
-                    radius   = sl.radius,
-                    strength = sl.weight,
-                    h_l      = sl.h_l or 1.40,
-                    s_l      = sl.s_l or 0.35,
-                    cr       = sl.cr or 1.00,
-                    cg       = sl.cg or 0.76,
-                    cb       = sl.cb or 0.44,
-                }
+                local out_wx, out_wz = sl.wx, sl.wz
+                local out_rad, out_str = sl.radius, sl.weight
+                if sl.is_flame and (not paused) then
+                    local ph = (sl.seed or 0.0) + studio_wind_clock
+                    local f1 = math.sin(ph * 5.3) * 0.62 + math.sin(ph * 8.9 + 1.37) * 0.38
+                    local f2 = math.cos(ph * 4.7 + 0.82) * 0.60 + math.sin(ph * 7.6 + 2.15) * 0.40
+                    out_wx  = out_wx + f1 * 0.022
+                    out_wz  = out_wz + f2 * 0.022
+                    out_str = out_str * (1.0 + f1 * 0.035)
+                    out_rad = out_rad * (1.0 + f2 * 0.015)
+                end
+                pt_out_count = pt_out_count + 1
+                local oi = pt_out_count
+                local out = pt_out_pool[oi]
+                if out == nil then out = {}; pt_out_pool[oi] = out end
+                pt_out[oi] = out
+                out.wx, out.wz, out.radius, out.strength = out_wx, out_wz, out_rad, out_str
+                out.h_l, out.s_l, out.cr, out.cg, out.cb = sl.h_l or 1.40, sl.s_l or 0.35, sl.cr or 1.00, sl.cg or 0.76, sl.cb or 0.44
+                out.is_flash = nil
             end
         end
+        for i = 1, #kept_slots do pt_slots[i] = kept_slots[i] end
+        for i = #pt_slots, #kept_slots + 1, -1 do pt_slots[i] = nil end
     end
     -- v2.9.5-E Transient Flash-Light Shadows (lightning / explosions / spell bursts: instant attack, smooth 1s decay!)
     do
@@ -2302,7 +2575,7 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
             if not fl_on then
                 nlc.flash_slots = {}
             else
-                local kept_f = {}
+                local kept_count = 0
                 for i = 1, #fslots do
                     local fs = fslots[i]
                     if has_dt and not paused then
@@ -2311,31 +2584,26 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
                     local dur = (fs.duration and fs.duration > 0.05) and fs.duration or 1.0
                     local t = (fs.elapsed or 0.0) / dur
                     if t < 1.0 then
-                        kept_f[#kept_f + 1] = fs
+                        kept_count = kept_count + 1
+                        fslots[kept_count] = fs
                         local inv = 1.0 - t
                         local fstr = (fs.peak_str or 0.85) * inv * inv
                         if fstr > 0.015 then
-                            pt_out[#pt_out + 1] = {
-                                wx       = fs.wx,
-                                wz       = fs.wz,
-                                radius   = fs.radius,
-                                strength = fstr,
-                                h_l      = 6.00,
-                                s_l      = 0.85,
-                                cr       = 0.86,
-                                cg       = 0.94,
-                                cb       = 1.00,
-                                is_flash = true,
-                            }
+                            pt_out_count = pt_out_count + 1
+                            local oi = pt_out_count
+                            local out = pt_out_pool[oi]
+                            if out == nil then out = {}; pt_out_pool[oi] = out end
+                            pt_out[oi] = out
+                            out.wx, out.wz, out.radius, out.strength = fs.wx, fs.wz, fs.radius, fstr
+                            out.h_l, out.s_l, out.cr, out.cg, out.cb = 6.00, 0.85, 0.86, 0.94, 1.00
+                            out.is_flash = true
                         end
                     end
                 end
-                nlc.flash_slots = kept_f
+                for i = #fslots, kept_count + 1, -1 do fslots[i] = nil end
+                nlc.flash_slots = fslots
                 if #pt_out > 3 then
-                    table.sort(pt_out, function(a, b)
-                        if (a.is_flash == true) ~= (b.is_flash == true) then return a.is_flash == true end
-                        return (a.strength or 0) > (b.strength or 0)
-                    end)
+                    table.sort(pt_out, ComparePointLights)
                     while #pt_out > 3 do pt_out[#pt_out] = nil end
                 end
             end
@@ -2480,16 +2748,9 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
     -- Project damped light vector into camera-space azimuth theta_cam (shortest-arc damped for silky Q/E rotation!)
     local tgt_theta = 0.785
     local cam = rawget(GLOBAL, "TheCamera")
-    if cam and cam.GetRightVec and cam.GetDownVec then
-        local ok_r, rv = pcall(cam.GetRightVec, cam)
-        local ok_d, dv = pcall(cam.GetDownVec, cam)
-        if ok_r and ok_d and rv and dv and type(rv.x) == "number" and type(dv.x) == "number" then
-            local rx, rz = rv.x, rv.z or 0
-            local rlen = math.sqrt(rx * rx + rz * rz)
-            if rlen > 1e-4 then rx, rz = rx / rlen, rz / rlen end
-            local bx, bz = dv.x, dv.z or 0
-            local blen = math.sqrt(bx * bx + bz * bz)
-            if blen > 1e-4 then bx, bz = bx / blen, bz / blen end
+    if cam then
+        local rx, rz, bx, bz = HS_M2.ResolveCameraAxes(cam)
+        if rx and rz and bx and bz then
             local cx = st.sun_wx * rx + st.sun_wz * rz
             local cf = st.sun_wx * bx + st.sun_wz * bz
             tgt_theta = math.atan2(cf, cx)
@@ -2713,7 +2974,9 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
             end
 
             local pts = studio_nl_cache.point_lights
-            local send_pts = {}
+            local send_pts = studio_nl_cache.point_send_array
+            local send_slots = studio_nl_cache.point_send_slots
+            local send_count = 0
             local max_pt_str = 0.0
             local pt_cap = has_pl_ex and 2.0 or 1.0
             local pt_wet_need = (env_str_active > 0.001) and (hd2d_smooth_wetness > 0.005)
@@ -2734,15 +2997,23 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                     end
                     if s > 0.008 and (p.radius or 0.0) > 0.5 then
                         local clamped_s = math.min(pt_cap, s)
-                        send_pts[#send_pts + 1] = {
-                            wx = p.wx, wz = p.wz, radius = p.radius, strength = clamped_s,
-                            h_l = p.h_l or 1.40, s_l = p.s_l or 0.35,
-                            cr = p.cr or 1.00, cg = p.cg or 0.76, cb = p.cb or 0.44,
-                        }
+                        send_count = send_count + 1
+                        local send_pt = send_slots[send_count]
+                        send_pt.wx = p.wx
+                        send_pt.wz = p.wz
+                        send_pt.radius = p.radius
+                        send_pt.strength = clamped_s
+                        send_pt.h_l = p.h_l or 1.40
+                        send_pt.s_l = p.s_l or 0.35
+                        send_pt.cr = p.cr or 1.00
+                        send_pt.cg = p.cg or 0.76
+                        send_pt.cb = p.cb or 0.44
+                        send_pts[send_count] = send_pt
                         if clamped_s > max_pt_str then max_pt_str = clamped_s end
                     end
                 end
             end
+            for i = send_count + 1, 3 do send_pts[i] = nil end
 
             -- M2 Sundial Radiance vs Legacy Single-Channel Handoff:
             -- When HyperSmooth_SetSundialLighting is active, pass base user shadow_density (d0) and horizon-gated
@@ -2802,11 +3073,9 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                     if cp and type(cp.x) == "number" and type(cp.z) == "number" then
                         cam_x, cam_z = cp.x, cp.z
                     end
-                    if cam.GetRightVec then
-                        local ok_r, rv = pcall(cam.GetRightVec, cam)
-                        if ok_r and rv and type(rv.x) == "number" and type(rv.z) == "number" then
-                            cam_rx, cam_rz = rv.x, rv.z
-                        end
+                    local rx, rz = HS_M2.ResolveCameraAxes(cam)
+                    if rx and rz then
+                        cam_rx, cam_rz = rx, rz
                     end
                 end
                 local sh_tr = ClampTuneValue("shadow_tint_r", tn.shadow_tint_r)
@@ -2905,6 +3174,11 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                 end
             end
             pcall(fnWf, studio_wind_clock, sway_amp, wake_amp, px, pz, has_p)
+            if type(fnFa) == "function" and not has_p and HS_CFG.foliage_cache.last_cnt > 0 then
+                HS_CFG.foliage_cache.last_cnt = 0
+                HS_CFG.foliage_cache.accum = 999.0
+                pcall(fnFa, 0)
+            end
             if type(fnFa) == "function" and has_p then
                 local fc = HS_CFG.foliage_cache
                 local dt_num = (type(dt_step) == "number" and dt_step > 0 and dt_step < 0.5) and dt_step or 999.0
@@ -2931,11 +3205,13 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                                     if not rigid then
                                         local cls = 0
                                         if e:HasTag("tree") and not e:HasTag("stump") and not e:HasTag("burnt") then
-                                            cls = 2
-                                        elseif e:HasTag("plant") or e:HasTag("flower") or e:HasTag("bush")
-                                            or e:HasTag("sapling") or e:HasTag("reeds") or e:HasTag("grass")
+                                            cls = 2 -- TallTree: rigid trunk 0..1.35m + heavy canopy breeze
+                                        elseif e:HasTag("sapling") or e:HasTag("bush") then
+                                            cls = 3 -- WoodyBrush: stiff woody micro-tremor (zero rubbery twig stretch!)
+                                        elseif e:HasTag("plant") or e:HasTag("flower")
+                                            or e:HasTag("reeds") or e:HasTag("grass")
                                             or e:HasTag("lichen") then
-                                            cls = 1
+                                            cls = 1 -- SoftBrush: supple grass/flower breeze + wide smooth parting
                                         end
                                         if cls > 0 then
                                             local ok_ep, ex, _, ez = pcall(e.Transform.GetWorldPosition, e.Transform)
@@ -4490,8 +4766,17 @@ local FILTER_KEY_SET = {
 
 local function ApplyTuneValue(field, val, defer_sync)
     if type(field) ~= "string" or TUNE_BOUNDS[field] == nil then return false end
-    SnapshotFlagsToCustom()
     local clamped = ClampTuneValue(field, val)
+    if field == "walk_damping" then
+        HS_CFG.WALK_DAMPING = clamped
+        vis_tune.walk_damping = clamped
+        return true
+    elseif field == "camera_damping" then
+        HS_CFG.CAMERA_DAMPING = clamped
+        vis_tune.camera_damping = clamped
+        return true
+    end
+    SnapshotFlagsToCustom()
     vis_tune[field] = clamped
     if (field == "sharp" or field == "ink" or field == "dither") and clamped > 0.001 then
         custom_vis_flags.cas = true
@@ -6846,14 +7131,20 @@ do
         local sp_pos_init = false
         local sp_cx, sp_cy, sp_cz = 0.0, 0.0, 0.0
         local sp_vx, sp_vy, sp_vz = 0.0, 0.0, 0.0
+        local sp_prev_tx, sp_prev_tz = nil, nil
         local sp_head_init = false
         local sp_head, sp_head_v = 0.0, 0.0
         local sp_dist_init = false
         local sp_dist, sp_dist_v = 0.0, 0.0
+        local sp_force_snap = false
+        local sp_snap_grace_until = 0.0
+        local last_tgt_x, last_tgt_z = nil, nil
+        local last_tgt_move_t = 0.0
 
         local function ResetCameraSprings()
             sp_pos_init = false
             sp_vx, sp_vy, sp_vz = 0.0, 0.0, 0.0
+            sp_prev_tx, sp_prev_tz = nil, nil
             sp_head_init = false
             sp_head_v = 0.0
             sp_dist_init = false
@@ -6870,6 +7161,8 @@ do
                 ct_discrete_streak = 0
                 ct_continuous_bypass = false
                 ResetCameraSprings()
+                sp_force_snap = true
+                sp_snap_grace_until = ct_clock + 0.15
                 local fnSetMove = rawget(GLOBAL, "HyperSmooth_SetPlayerMoveState")
                 if type(fnSetMove) == "function" then
                     fnSetMove(false, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, true)
@@ -6901,6 +7194,8 @@ do
             ct_clock = ct_clock + dt
             ct_frame_idx = ct_frame_idx + 1
             local dx, dy, dz = 0.0, 0.0, 0.0
+            local native_did_snap = false
+            local lua_c0_snapped = false
             local fnCamSmooth = rawget(GLOBAL, "HyperSmooth_SmoothCameraTarget")
             local fnSetMove   = rawget(GLOBAL, "HyperSmooth_SetPlayerMoveState")
             local has_native_cam_smooth = (type(fnCamSmooth) == "function")
@@ -7002,7 +7297,8 @@ do
                         ct_need_reset = false
                         ct_last_t = ct_clock
                     else
-                        local sx, sy, sz = fnCamSmooth(rx, ry, rz, 0)
+                        local sx, sy, sz, _, did_snap = fnCamSmooth(rx, ry, rz, 0)
+                        native_did_snap = (did_snap == true)
                         if sx ~= nil and sy ~= nil and sz ~= nil then
                             dx = sx - rx
                             dy = sy - ry
@@ -7027,7 +7323,8 @@ do
                     local my = ry - ct_raw_y
                     local mz = rz - ct_raw_z
                     local move_sq = mx * mx + my * my + mz * mz
-                    if move_sq > 25.0 then
+                    if move_sq > 9.0 then
+                        lua_c0_snapped = true
                         ct_prev_x, ct_prev_y, ct_prev_z = rx, ry, rz
                         ct_raw_x, ct_raw_y, ct_raw_z = rx, ry, rz
                         ct_snap_t = ct_clock
@@ -7135,10 +7432,61 @@ do
                 error(upd_err)
             end
 
+            local tgt_step_sq = 0.0
+            if cam.targetpos ~= nil and last_tgt_x ~= nil then
+                local tdx = cam.targetpos.x - last_tgt_x
+                local tdz = cam.targetpos.z - last_tgt_z
+                tgt_step_sq = tdx * tdx + tdz * tdz
+            end
+            local lag_x, lag_z = nil, nil
+            if cam.targetpos ~= nil then
+                if use_gimbal then
+                    lag_x, lag_z = sp_cx, sp_cz
+                elseif cam.currentpos ~= nil then
+                    lag_x, lag_z = cam.currentpos.x, cam.currentpos.z
+                end
+            end
+            local cur_lag_sq = 0.0
+            if lag_x ~= nil then
+                local ldx = cam.targetpos.x - lag_x
+                local ldz = cam.targetpos.z - lag_z
+                cur_lag_sq = ldx * ldx + ldz * ldz
+            end
+            local teleport_snap = sp_force_snap
+                or (ct_clock <= sp_snap_grace_until and tgt_step_sq > 1.0)
+                or native_did_snap or lua_c0_snapped
+                or tgt_step_sq > 9.0
+                or (last_tgt_move_t > 0 and (ct_clock - last_tgt_move_t) >= 0.095 and tgt_step_sq > 1.8225)
+                or cur_lag_sq > 144.0
+            if teleport_snap then
+                dx, dy, dz = 0.0, 0.0, 0.0
+                ct_need_reset = true
+                if has_native_cam_smooth then pcall(fnCamSmooth, rx, ry, rz, 1) end
+                if has_native_move_state then
+                    pcall(fnSetMove, false, false, 0.0, 0.0, rx, ry, rz, 1.0, 0.0, true)
+                end
+            end
+            if cam.targetpos ~= nil then
+                if tgt_step_sq > 1e-6 then last_tgt_move_t = ct_clock end
+                last_tgt_x, last_tgt_z = cam.targetpos.x, cam.targetpos.z
+            end
+
+            if teleport_snap and cam.targetpos ~= nil then
+                sp_cx, sp_cy, sp_cz = cam.targetpos.x, cam.targetpos.y, cam.targetpos.z
+                sp_vx, sp_vy, sp_vz = 0.0, 0.0, 0.0
+                sp_pos_init = true
+                if cam.currentpos ~= nil then
+                    cam.currentpos.x = cam.targetpos.x
+                    cam.currentpos.y = cam.targetpos.y
+                    cam.currentpos.z = cam.targetpos.z
+                end
+            end
+
             if use_gimbal and cam.targetpos ~= nil then
                 -- Recover exact vanilla camera shake offset computed inside old_Update
+                -- (Never run during teleport_snap, where cam.currentpos was already snapped to targetpos!)
                 local shk_x, shk_y, shk_z = 0.0, 0.0, 0.0
-                if had_shake or cam.shake ~= nil then
+                if (not teleport_snap) and (had_shake or cam.shake ~= nil) then
                     local alpha_old = (type(eff_pan) == "number" and eff_pan > 0) and math.min(1.0, dt * eff_pan) or 0.0
                     local exp_cx = pre_cx + (cam.targetpos.x - pre_cx) * alpha_old
                     local exp_cy = pre_cy + (cam.targetpos.y - pre_cy) * alpha_old
@@ -7156,18 +7504,26 @@ do
                 end
 
                 -- 1) 2nd-order critically-damped Pan Gimbal Spring (silky start/stop inertia, 0 overshoot!)
+                -- Snap immediately on explicit Snap(), single-frame target teleport (>4 wu/frame),
+                -- external currentpos jump (>4 wu), or extreme leash (>12 wu), while never false-snapping
+                -- on fast cane/road/beefalo sprinting!
                 local ext_jump_sq = (pre_cx - sp_cx) * (pre_cx - sp_cx) + (pre_cz - sp_cz) * (pre_cz - sp_cz)
-                local tgt_jump_sq = (cam.targetpos.x - sp_cx) * (cam.targetpos.x - sp_cx) + (cam.targetpos.z - sp_cz) * (cam.targetpos.z - sp_cz)
-                if not sp_pos_init or ext_jump_sq > 4.0 or tgt_jump_sq > 64.0 then
-                    sp_cx, sp_cy, sp_cz = pre_cx, pre_cy, pre_cz
+                local tgt_lag_sq = (cam.targetpos.x - sp_cx) * (cam.targetpos.x - sp_cx) + (cam.targetpos.z - sp_cz) * (cam.targetpos.z - sp_cz)
+                local snap_gimbal = teleport_snap or (sp_pos_init and (ext_jump_sq > 16.0 or tgt_lag_sq > 144.0))
+                if not sp_pos_init or snap_gimbal then
+                    sp_cx, sp_cy, sp_cz = cam.targetpos.x, cam.targetpos.y, cam.targetpos.z
                     sp_vx, sp_vy, sp_vz = 0.0, 0.0, 0.0
                     sp_pos_init = true
                 end
+                sp_force_snap = false
+                sp_prev_tx, sp_prev_tz = cam.targetpos.x, cam.targetpos.z
                 local g_pan = (type(orig_pan) == "number" and orig_pan > 0.1) and orig_pan or 4.0
                 local hl_pan = math.max(0.035, math.min(0.45, (0.75 / g_pan) * cam_damp))
-                sp_cx, sp_vx = StepCriticalSpring(sp_cx, sp_vx, cam.targetpos.x, hl_pan, dt)
-                sp_cy, sp_vy = StepCriticalSpring(sp_cy, sp_vy, cam.targetpos.y, hl_pan, dt)
-                sp_cz, sp_vz = StepCriticalSpring(sp_cz, sp_vz, cam.targetpos.z, hl_pan, dt)
+                if not snap_gimbal then
+                    sp_cx, sp_vx = StepCriticalSpring(sp_cx, sp_vx, cam.targetpos.x, hl_pan, dt)
+                    sp_cy, sp_vy = StepCriticalSpring(sp_cy, sp_vy, cam.targetpos.y, hl_pan, dt)
+                    sp_cz, sp_vz = StepCriticalSpring(sp_cz, sp_vz, cam.targetpos.z, hl_pan, dt)
+                end
                 cam.currentpos.x = sp_cx + shk_x
                 cam.currentpos.y = sp_cy + shk_y
                 cam.currentpos.z = sp_cz + shk_z
@@ -7209,7 +7565,19 @@ do
                 end
             else
                 ResetCameraSprings()
-                if cam240_active and (dx ~= 0.0 or dy ~= 0.0 or dz ~= 0.0) and cam.currentpos ~= nil then
+                sp_force_snap = false
+                if cam.targetpos ~= nil then
+                    sp_prev_tx, sp_prev_tz = cam.targetpos.x, cam.targetpos.z
+                    if teleport_snap and cam.currentpos ~= nil then
+                        cam.currentpos.x = cam.targetpos.x
+                        cam.currentpos.y = cam.targetpos.y
+                        cam.currentpos.z = cam.targetpos.z
+                        if type(cam.Apply) == "function" then
+                            cam:Apply()
+                        end
+                    end
+                end
+                if (not teleport_snap) and cam240_active and (dx ~= 0.0 or dy ~= 0.0 or dz ~= 0.0) and cam.currentpos ~= nil then
                     local alpha_p = (type(eff_pan) == "number" and eff_pan > 0) and math.min(1.0, dt * eff_pan) or 0.0
                     if alpha_p > 0.0 then
                         cam.currentpos.x = cam.currentpos.x + dx * alpha_p
@@ -7223,7 +7591,7 @@ do
                         latency_stats.cam240_frames = latency_stats.cam240_frames + 1
                     end
                 end
-                if defer_apply and type(cam.Apply) == "function" then
+                if defer_apply and (not teleport_snap) and type(cam.Apply) == "function" then
                     cam:Apply()
                 end
             end
@@ -8024,16 +8392,41 @@ if HS_CFG.REDUCE_240HZ_CHURN then
     if TheInput and TheInput.OnUpdate then
         local old_InputOnUpdate = TheInput.OnUpdate
         local last_mx, last_my = nil, nil
+        local last_hov = nil
+        local last_was_hud = false
         local last_tick = -1
         local last_cx, last_cy, last_cz = nil, nil, nil
         local last_heading, last_dist = nil, nil
         local last_scan_t = 0
         local GetTick = GLOBAL.GetTick
         local GetTimeRealSeconds = GLOBAL.GetTimeRealSeconds
+        local force_next_fresh = false
+        local function RunInputUpdateTracked(inp, invalidate_cache)
+            if invalidate_cache then
+                last_mx = nil
+            end
+            local result = old_InputOnUpdate(inp)
+            last_hov = inp.hoverinst
+            last_was_hud = (inp.hoverinst ~= nil and inp.hoverinst.Transform == nil)
+                or (inp.GetHUDEntityUnderMouse and inp:GetHUDEntityUnderMouse() ~= nil) or false
+            return result
+        end
+        local function HS_ForceFreshInputUpdate(inp)
+            force_next_fresh = true
+            last_mx = nil
+            if type(inp.OnUpdate) == "function" then
+                return inp:OnUpdate()
+            end
+            force_next_fresh = false
+            return RunInputUpdateTracked(inp, true)
+        end
+        TheInput._hs_ForceFreshInputUpdate = HS_ForceFreshInputUpdate
 
         TheInput.OnUpdate = function(inp)
-            if not inp.mouse_enabled then
-                return old_InputOnUpdate(inp)
+            local forced = force_next_fresh
+            force_next_fresh = false
+            if forced or not inp.mouse_enabled then
+                return RunInputUpdateTracked(inp, true)
             end
             local fe = GLOBAL.TheFrontEnd
             local screen = (fe and type(fe.GetActiveScreen) == "function") and fe:GetActiveScreen() or nil
@@ -8047,8 +8440,11 @@ if HS_CFG.REDUCE_240HZ_CHURN then
                 local ds = cam.distance
                 local now = GetTimeRealSeconds()
                 local hov = inp.hoverinst
-                local hov_ok = (hov == nil) or (hov.IsValid and hov:IsValid())
-                if hov_ok
+                local hov_ok = hov ~= nil and (not hov.IsValid or hov:IsValid())
+                local hud_hover = last_was_hud
+                    or (inp.GetHUDEntityUnderMouse and inp:GetHUDEntityUnderMouse() ~= nil)
+                if not hud_hover and not (hov == nil and last_hov ~= nil)
+                    and not (hov ~= nil and not hov_ok)
                     and inp.entitiesundermouse ~= nil
                     and mx == last_mx and my == last_my
                     and tick == last_tick
@@ -8062,10 +8458,20 @@ if HS_CFG.REDUCE_240HZ_CHURN then
                 last_cx, last_cy, last_cz = cx, cy, cz
                 last_heading, last_dist = hd, ds
                 last_scan_t = now
+                return RunInputUpdateTracked(inp, false)
             else
-                last_mx = nil
+                return RunInputUpdateTracked(inp, true)
             end
-            return old_InputOnUpdate(inp)
+        end
+        if type(TheInput.OnMouseButton) == "function" and not TheInput._hs_mousebtn_fresh_hooked then
+            local orig_OnMouseButton = TheInput.OnMouseButton
+            TheInput._hs_mousebtn_fresh_hooked = true
+            TheInput.OnMouseButton = function(inp, button, down, x, y)
+                if down == true and inp.mouse_enabled then
+                    HS_ForceFreshInputUpdate(inp)
+                end
+                return orig_OnMouseButton(inp, button, down, x, y)
+            end
         end
     end
 
@@ -9728,7 +10134,7 @@ if type(AddComponentPostInit) == "function" then
         --     changed since last OnUpdate eliminates up to 33.3ms of flick/modifier misses with zero duplicate
         --     RPCs and 100% compatibility with public servers, ActionQueue, Geometric Placement & ShowMe/Insight.
         if type(pc.OnLeftClick) == "function" and type(pc.OnRightClick) == "function" then
-            local last_upd_mx, last_upd_my, last_upd_hover, last_upd_mods = nil, nil, nil, nil
+            local last_upd_mx, last_upd_my, last_upd_hover, last_upd_mods, last_upd_active_item = nil, nil, nil, nil, nil
 
             if type(pc.OnUpdate) == "function" then
                 local orig_OnUpdate = pc.OnUpdate
@@ -9738,12 +10144,16 @@ if type(AddComponentPostInit) == "function" then
                         last_upd_mx, last_upd_my = TheSim:GetPosition()
                         last_upd_hover = TheInput and TheInput.GetWorldEntityUnderMouse and TheInput:GetWorldEntityUnderMouse() or nil
                         last_upd_mods = type(self.EncodeControlMods) == "function" and self:EncodeControlMods() or nil
+                        local inv_rep = self.inst.replica and self.inst.replica.inventory or nil
+                        last_upd_active_item = inv_rep and type(inv_rep.GetActiveItem) == "function" and inv_rep:GetActiveItem() or nil
                     end
                     return r
                 end
             end
 
+            local refresh_click_guard = false
             local function RefreshFreshClickActions(self, is_left)
+                if refresh_click_guard then return end
                 if not current_low_latency then return end
                 if not (self.UsingMouse and self:UsingMouse()) then return end
                 if (GLOBAL.IsPaused and GLOBAL.IsPaused()) or self.handler == nil then return end
@@ -9765,21 +10175,30 @@ if type(AddComponentPostInit) == "function" then
                 if TheSim and TheSim.GetPosition then
                     mx, my = TheSim:GetPosition()
                 end
-                -- If mouse moved since last SimTick, ensure Input hoverinst is 0ms fresh at click pixel
-                if mx ~= nil and (mx ~= last_upd_mx or my ~= last_upd_my) and TheInput.OnUpdate then
-                    TheInput:OnUpdate()
+                local need_input_scan = (mx ~= nil and (mx ~= last_upd_mx or my ~= last_upd_my))
+                    or (TheInput.hoverinst == nil and last_upd_hover ~= nil)
+                if need_input_scan then
+                    refresh_click_guard = true
+                    if TheInput._hs_ForceFreshInputUpdate then
+                        pcall(TheInput._hs_ForceFreshInputUpdate, TheInput)
+                    elseif TheInput.OnUpdate then
+                        pcall(TheInput.OnUpdate, TheInput)
+                    end
+                    refresh_click_guard = false
                     if TheInput.GetHUDEntityUnderMouse and TheInput:GetHUDEntityUnderMouse() ~= nil then
                         return
                     end
                 end
                 local cur_hover = TheInput.GetWorldEntityUnderMouse and TheInput:GetWorldEntityUnderMouse() or nil
                 local cur_mods = type(self.EncodeControlMods) == "function" and self:EncodeControlMods() or nil
+                local inv_rep = inst.replica and inst.replica.inventory or nil
+                local cur_active_item = inv_rep and type(inv_rep.GetActiveItem) == "function" and inv_rep:GetActiveItem() or nil
                 local mods_changed = (cur_mods ~= last_upd_mods)
-                if mx ~= last_upd_mx or my ~= last_upd_my or cur_hover ~= last_upd_hover or mods_changed then
+                if mx ~= last_upd_mx or my ~= last_upd_my or cur_hover ~= last_upd_hover or mods_changed or cur_active_item ~= last_upd_active_item then
                     local prev_act = is_left and self.LMBaction or self.RMBaction
                     local new_lmb, new_rmb = picker:DoGetMouseActions()
                     self.LMBaction, self.RMBaction = new_lmb, new_rmb
-                    last_upd_mx, last_upd_my, last_upd_hover, last_upd_mods = mx, my, cur_hover, cur_mods
+                    last_upd_mx, last_upd_my, last_upd_hover, last_upd_mods, last_upd_active_item = mx, my, cur_hover, cur_mods, cur_active_item
                     latency_stats.flick_refreshes = latency_stats.flick_refreshes + 1
                     local next_act = is_left and new_lmb or new_rmb
                     local prev_code = prev_act and prev_act.action
@@ -10452,7 +10871,7 @@ end
 -- =============================================================================
 -- HyperShade v3.0.0 Studio Edition Diagnostics: c_hsleap()
 -- =============================================================================
-GLOBAL.c_hsleap = function()
+rawset(GLOBAL, "c_hsleap", function()
     local fnLeap = rawget(GLOBAL, "HyperSmooth_GetLeapStats")
     local fnVer  = rawget(GLOBAL, "HyperSmooth_Version") or rawget(GLOBAL, "HyperSmooth_GetVersion")
     local core_v = (type(fnVer) == "function" and fnVer()) or "missing"
@@ -10482,7 +10901,7 @@ GLOBAL.c_hsleap = function()
     toast_timer = 4.0
     hud_dirty_now = true
     return st
-end
+end)
 
 
 AddClassPostConstruct("screens/playerhud", function(self)
@@ -10522,7 +10941,7 @@ AddClassPostConstruct("screens/playerhud", function(self)
     -- 1B Zero-Hotkey Conflict Studio Pill: sleek clickable micro-button right below FPS HUD
     local studio_pill = nil
     local studio_pill_last_zh = nil
-    if ImageButton ~= nil then
+    if type(ImageButton) == "function" then
         local ui_zh_init = ResolveUiIsZh()
         studio_pill_last_zh = ui_zh_init
         studio_pill = self:AddChild(ImageButton("images/global_redux.xml", "blank.tex", "spinner_focus.tex"))
@@ -11027,9 +11446,17 @@ HS_PanelApi = {
             local k = keys[i]
             local b = TUNE_BOUNDS[k]
             if b then
-                vis_tune[k] = b.default
-                if GRADE_KEY_SET[k] then touched_grade = true end
-                if FILTER_KEY_SET[k] then touched_filter = true end
+                if k == "walk_damping" then
+                    HS_CFG.WALK_DAMPING = b.default
+                    vis_tune.walk_damping = b.default
+                elseif k == "camera_damping" then
+                    HS_CFG.CAMERA_DAMPING = b.default
+                    vis_tune.camera_damping = b.default
+                else
+                    vis_tune[k] = b.default
+                    if GRADE_KEY_SET[k] then touched_grade = true end
+                    if FILTER_KEY_SET[k] then touched_filter = true end
+                end
             end
         end
         if touched_grade then
@@ -11478,6 +11905,7 @@ HS_PanelApi = {
             bounds            = TUNE_BOUNDS,
             bundles           = (type(HS_PanelApi.GetBundles) == "function") and HS_PanelApi.GetBundles() or {},
             ui_mode           = (type(HS_UI) == "table" and HS_UI.mode) or "simple",
+            panel_scale       = (type(HS_PanelApi.GetPanelScale) == "function") and HS_PanelApi.GetPanelScale() or 1.0,
             bcas_coexist      = IsExternalBcasActive(),
             has_world_studio  = HasNativeWorldStudio(),
             slot_saved        = {
@@ -11651,14 +12079,46 @@ rawset(GLOBAL, "c_hstier", function(tier)
     return ok
 end)
 
--- v2.9.5 Panel redesign: plain-language "bundle" switches for Simple mode + persisted UI mode
-HS_UI = { mode = "simple" }
+-- v2.9.5 Panel redesign: plain-language "bundle" switches for Simple mode + persisted UI mode & panel scale
+HS_UI = { mode = "simple", scale = tonumber(GetModConfigData("panel_scale")) or 1.00 }
+if HS_UI.scale < 0.75 or HS_UI.scale > 1.50 then HS_UI.scale = 1.00 end
 if TheSim and type(TheSim.GetPersistentString) == "function" then
     TheSim:GetPersistentString("hypersmooth_ui.cfg", function(ok_u, str_u)
         if ok_u and (str_u == "pro" or str_u == "simple") then
             HS_UI.mode = str_u
         end
     end)
+    TheSim:GetPersistentString("hypersmooth_panel_scale.cfg", function(ok_s, str_s)
+        local sv = ok_s and tonumber(str_s) or nil
+        if sv and sv >= 0.75 and sv <= 1.50 then
+            HS_UI.scale = math.floor(sv * 20 + 0.5) / 20
+        end
+    end)
+end
+
+function HS_PanelApi.GetPanelScale()
+    local sv = tonumber(HS_UI.scale) or 1.00
+    if sv < 0.75 then sv = 0.75 elseif sv > 1.50 then sv = 1.50 end
+    return sv
+end
+
+function HS_PanelApi.StepPanelScale(delta)
+    local sv = HS_PanelApi.GetPanelScale() + (tonumber(delta) or 0)
+    sv = math.floor(sv * 20 + 0.5) / 20
+    if sv < 0.75 then sv = 0.75 elseif sv > 1.50 then sv = 1.50 end
+    HS_UI.scale = sv
+    if TheSim and type(TheSim.SetPersistentString) == "function" then
+        TheSim:SetPersistentString("hypersmooth_panel_scale.cfg", string.format("%.2f", sv), false)
+    end
+    return sv
+end
+
+function HS_PanelApi.ResetPanelScale()
+    HS_UI.scale = 1.00
+    if TheSim and type(TheSim.SetPersistentString) == "function" then
+        TheSim:SetPersistentString("hypersmooth_panel_scale.cfg", "1.00", false)
+    end
+    return 1.00
 end
 
 function HS_PanelApi.GetUiMode()

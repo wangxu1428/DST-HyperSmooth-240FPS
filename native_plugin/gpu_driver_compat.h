@@ -952,6 +952,12 @@ inline void BuildAdversarialSceneRgba16x16(std::vector<uint8_t>& outRgba) {
     }
 }
 
+inline bool HasProgramBinaryCapability(bool hasArbExtension, int glMajor, int glMinor,
+                                       bool parameterProc, bool getProc, bool loadProc) noexcept {
+    const bool core41 = glMajor > 4 || (glMajor == 4 && glMinor >= 1);
+    return (hasArbExtension || core41) && parameterProc && getProc && loadProc;
+}
+
 // =============================================================================
 // Layer 4: Real-Path Startup & Live-Context ColourCube Canary Probe
 // =============================================================================

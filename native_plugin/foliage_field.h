@@ -39,10 +39,15 @@ inline constexpr float    kCellScale          = 2.0f;  // 0.50 world units per q
 inline constexpr float    kMatchRadiusSq      = 0.0144f; // 0.12^2 world units exact static-plant anchor match
 
 enum FoliageClass : uint8_t {
-    Rigid     = 0u, // Default: walls, chests, houses, rocks, players, mobs -> 0.000 deform!
-    SoftBrush = 1u, // Grass, sapling, berrybush, reeds, flower, crops -> breeze + player wake
-    TallTree  = 2u, // Trees -> canopy-only breeze phase-locked to shadow, 0 player push
+    Rigid      = 0u, // Default: walls, chests, houses, rocks, players, mobs -> 0.000 deform!
+    SoftBrush  = 1u, // Grass, reeds, flower, soft plants -> supple breeze + wide smooth parting
+    TallTree   = 2u, // Trees -> rigid trunk (0..1.35m) + heavy canopy breeze phase-locked to shadow
+    WoodyBrush = 3u, // Saplings & woody berry bushes -> stiff woody micro-tremor (no rubbery stretch!)
 };
+
+inline constexpr uint8_t FoliageClassPriority(uint8_t cls) noexcept {
+    return (cls == TallTree) ? 3u : ((cls == WoodyBrush) ? 2u : ((cls == SoftBrush) ? 1u : 0u));
+}
 
 inline float Smoothstep(float e0, float e1, float x) noexcept {
     if (e1 <= e0) return (x >= e1) ? 1.0f : 0.0f;
@@ -95,21 +100,24 @@ inline void ComputeEntitySwayBase(uint8_t cls,
                                   float& outWakeBase) noexcept {
     outSwayBase = 0.0f;
     outWakeBase = 0.0f;
-    if ((cls != SoftBrush && cls != TallTree) || !w.IsActive()) return;
+    if ((cls != SoftBrush && cls != TallTree && cls != WoodyBrush) || !w.IsActive()) return;
     if (!std::isfinite(anchorX) || !std::isfinite(anchorZ) || !std::isfinite(w.windTime)) return;
     const float phase = anchorX * 0.29f + anchorZ * 0.21f;
     const float breeze = std::sin(w.windTime * 1.15f + phase) * 0.65f +
                          std::sin(w.windTime * 2.03f + phase * 1.70f) * 0.35f;
     const float swayAmp = std::isfinite(w.swayAmp) ? std::clamp(w.swayAmp, 0.0f, 1.5f) : 0.0f;
-    if (cls == SoftBrush) {
-        outSwayBase = breeze * swayAmp * 0.14f;
+    if (cls == SoftBrush || cls == WoodyBrush) {
+        const bool isWoody = (cls == WoodyBrush);
+        // Soft grass/flowers get full supple breeze; woody saplings/bushes keep stiff 41% micro-tremor
+        outSwayBase = breeze * swayAmp * (isWoody ? 0.058f : 0.14f);
         const float wakeAmp = std::isfinite(w.wakeAmp) ? std::clamp(w.wakeAmp, 0.0f, 1.5f) : 0.0f;
+        const float maxDist = isWoody ? 1.80f : 2.35f;
         if (w.hasPlayer > 0.5f && wakeAmp > 0.001f &&
             std::isfinite(w.playerWx) && std::isfinite(w.playerWz)) {
             const float dpx    = anchorX - w.playerWx;
             const float dpz    = anchorZ - w.playerWz;
             const float distSq = dpx * dpx + dpz * dpz;
-            if (distSq < 5.76f) { // 2.40f^2: beyond 2.40 units Smoothstep == 1.0 -> prox == 0.0
+            if (distSq < (maxDist * maxDist)) {
                 const float crLenSq = camRightX * camRightX + camRightZ * camRightZ;
                 float crx = 0.70710678f;
                 float crz = -0.70710678f;
@@ -122,9 +130,10 @@ inline void ComputeEntitySwayBase(uint8_t cls,
                     crz = camRightZ * invCr;
                 }
                 const float dist = std::sqrt(distSq);
-                const float prox = 1.0f - Smoothstep(0.30f, 2.40f, dist);
-                const float side = std::clamp((dpx * crx + dpz * crz) / 0.55f, -1.0f, 1.0f);
-                outWakeBase = side * prox * wakeAmp * 0.34f;
+                const float prox = 1.0f - Smoothstep(0.25f, maxDist, dist);
+                // Wider 0.85m continuous center band prevents violent horizontal snap when walking dead-center
+                const float side = std::clamp((dpx * crx + dpz * crz) / 0.85f, -1.0f, 1.0f);
+                outWakeBase = side * prox * wakeAmp * (isWoody ? 0.085f : 0.28f);
             }
         }
     } else {
@@ -154,7 +163,7 @@ public:
     uint32_t Count()   const noexcept { return count_; }
 
     bool Insert(float wx, float wz, uint8_t cls) noexcept {
-        if (cls != SoftBrush && cls != TallTree) return false;
+        if (cls != SoftBrush && cls != TallTree && cls != WoodyBrush) return false;
         if (!(wx > -5.0e8f && wx < 5.0e8f && wz > -5.0e8f && wz < 5.0e8f)) return false;
         const int32_t ix = FastFloorI32(wx * kCellScale);
         const int32_t iz = FastFloorI32(wz * kCellScale);
@@ -182,8 +191,8 @@ public:
             const float dx = s.wx - wx;
             const float dz = s.wz - wz;
             if (dx * dx + dz * dz < 0.04f) {
-                // Same anchor: keep TallTree priority over SoftBrush
-                if (cls > s.cls) s.cls = cls;
+                // Same anchor: TallTree (2) > WoodyBrush (3) > SoftBrush (1)
+                if (FoliageClassPriority(cls) > FoliageClassPriority(s.cls)) s.cls = cls;
                 bucketOcc_[base >> 6u] |= (1ULL << (base & 63u));
                 return true;
             }

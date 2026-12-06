@@ -74,6 +74,8 @@
 #include "combat_impact.h"
 #include "look_matcher.h"
 #include "gpu_clarity_engine.h"
+#include "gl_program_binary_cache.h"
+#include "frame_pacer_core.h"
 #include "pbo_tex_ring.h"
 #include "klei_render_fastpath.h"
 #include "ime_shield.h"
@@ -177,6 +179,7 @@ using GlUniformMatrix4fv_t = void (WINAPI*)(int32_t location, int32_t count, uin
 using GlBindAttribLocation_t = void (WINAPI*)(uint32_t program, uint32_t index, const char* name);
 using GlGetAttribLocation_t = int32_t (WINAPI*)(uint32_t program, const char* name);
 using GlGetIntegerv_t = void (WINAPI*)(uint32_t pname, int32_t* params);
+using GlGetIntegeri_v_t = void (WINAPI*)(uint32_t pname, uint32_t index, int32_t* params);
 using GlVertexAttribPointer_t = void (WINAPI*)(uint32_t index, int32_t size, uint32_t type, uint8_t normalized, int32_t stride, const void* ptr);
 using GlDrawArrays_t = void (WINAPI*)(uint32_t mode, int32_t first, int32_t count);
 using GlDrawElements_t = void (WINAPI*)(uint32_t mode, int32_t count, uint32_t type, const void* indices);
@@ -312,6 +315,8 @@ bool g_timerBoosted = false;
 
 uint8_t* g_patchAddr = nullptr;
 std::atomic<bool> g_frameLimiterHooked{false};
+std::atomic<bool> g_frameLimiterWaitHooked{false};
+std::atomic<bool> g_frameLimiterSetTargetHooked{false};
 std::atomic<bool> g_optRtssPacer{true};
 std::atomic<bool> g_optMimallocLua{true};
 std::atomic<bool> g_optRakNetZeroStall{true};
@@ -765,6 +770,10 @@ std::atomic<bool>        g_tierPrewarmMods{false};
 std::atomic<bool>        g_sbPersistentRingActive{false};
 std::atomic<size_t>      g_sbShadowCacheUsedBytes{0};
 std::atomic<uint8_t>     g_elasticPressureLevel{0u};
+std::atomic<bool>        g_elasticPressureSampled{false};
+hs_elastic_pool::ElasticControllerState g_elasticControllerState{};
+std::atomic<bool>        g_elasticSafeFrameObserved{false};
+std::atomic<bool>        g_elasticTrimPending{false};
 std::atomic<uint32_t>    g_elasticMaxSkeletalWorkers{1u};
 std::atomic<uint32_t>    g_elasticGpuRingVerts{65536u};
 std::atomic<uint32_t>    g_elasticGpuRingIndices{131072u};
@@ -860,6 +869,7 @@ GlUniformMatrix4fv_t         g_origGlUniformMatrix4fv = nullptr;
 GlBindAttribLocation_t       g_fnGlBindAttribLocation = nullptr;
 GlGetAttribLocation_t        g_fnGlGetAttribLocation = nullptr;
 GlGetIntegerv_t              g_fnGlGetIntegerv = nullptr;
+GlGetIntegeri_v_t             g_fnGlGetIntegeri_v = nullptr;
 GlBufferData_t               g_origGlBufferData = nullptr;
 GlVertexAttribPointer_t      g_origGlVertexAttribPointer = nullptr;
 GlDrawArrays_t               g_origGlDrawArrays = nullptr;
@@ -1067,6 +1077,7 @@ std::atomic<LONG> g_skeletalTweenEnabled{1};
 std::atomic<LONG> g_worldPosInterpEnabled{1};
 std::atomic<LONG> g_luaBridgeActive{0};
 std::atomic<int64_t> g_frameStartQpc{0};
+std::atomic<int64_t> g_frameEpochQpc{0};
 std::atomic<int> g_statsTransitionHold{0};
 std::atomic<int64_t> g_statsResumeGraceUntilQpc{0};
 std::atomic<uint32_t> g_frameSeq{0};
@@ -1076,6 +1087,14 @@ int64_t               g_qpcOrigin = 0;
 using AnimRenderCmdCtor_t = void* (*)(void* cmdMem, void* animNode, void* worldMtx);
 AnimRenderCmdCtor_t   g_origAnimRenderCmdCtor = nullptr;
 std::atomic<bool>     g_animCmdCtorHooked{false};
+struct CurAnimRootState {
+    float rx = 0.0f, ry = 0.0f, rz = 0.0f;
+    uint32_t orient = 0u;
+    uint32_t layer = 0u;
+    uint64_t frameGen = 0u;
+    bool valid = false;
+};
+static thread_local CurAnimRootState tl_curAnimRoot{};
 std::atomic<int64_t> g_lastFrameUs{0};
 std::atomic<LONG> g_inGameplay{0};
 std::atomic<uint32_t> g_worldResetGen{0};
@@ -1524,9 +1543,9 @@ void LogMsg(const char* fmt, ...) {
 
 uint64_t GetFileModTime(const std::wstring& path);
 
-static void ApplyElasticPoolPlan(bool forceLog = false) {
-    const int clampedTier = std::clamp(g_cfgHardwareTier.load(std::memory_order_acquire), 0, 2);
+static hs_elastic_pool::ElasticHostSnapshot CaptureElasticHostSnapshot() {
     hs_elastic_pool::ElasticHostSnapshot snap{};
+    const int clampedTier = std::clamp(g_cfgHardwareTier.load(std::memory_order_acquire), 0, 2);
     snap.tier               = static_cast<hs_hw_tier::HardwareTier>(clampedTier);
     snap.logicalCores       = g_hwCaps.logicalCores;
     snap.totalRamMb         = g_hwCaps.totalRamMb;
@@ -1540,8 +1559,14 @@ static void ApplyElasticPoolPlan(bool forceLog = false) {
     snap.hasBindlessTexture = g_hwCaps.hasNonUniformBindless;
     snap.hasBaseVertex      = g_hwCaps.hasBaseVertex;
     snap.lastAnimEnts       = g_lastAnimEnts.load(std::memory_order_relaxed);
+    return snap;
+}
 
-    const auto ep = hs_elastic_pool::ComputeElasticPlan(snap);
+static void ApplyElasticPoolPlan(bool forceLog = false) {
+    auto snap = CaptureElasticHostSnapshot();
+    const uint8_t pressureOverride = g_elasticPressureSampled.load(std::memory_order_acquire)
+        ? g_elasticPressureLevel.load(std::memory_order_relaxed) : UINT8_MAX;
+    const auto ep = hs_elastic_pool::ComputeElasticPlan(snap, pressureOverride);
     const uint8_t  prevPres = g_elasticPressureLevel.exchange(ep.pressureLevel, std::memory_order_relaxed);
     const uint32_t prevWork = g_elasticMaxSkeletalWorkers.exchange(ep.maxSkeletalWorkers, std::memory_order_relaxed);
     const uint32_t prevRingV = g_elasticGpuRingVerts.exchange(ep.gpuRingMaxVertsPerFrame, std::memory_order_relaxed);
@@ -2345,7 +2370,7 @@ struct ThreadLocalAnimState {
     //   - On Render Thread (fallback only): keyed by g_rtSwapSeq (incremented once per SwapBuffers).
     void GetPosClock(uint64_t& outSeq, double& outNowSec, double& outDtSec, bool forceRtClock = false) {
         uint64_t curSeq = 0ULL;
-        if (forceRtClock || !g_frameLimiterHooked.load(std::memory_order_acquire)) {
+        if (forceRtClock || !g_frameLimiterWaitHooked.load(std::memory_order_acquire)) {
             const uint32_t rtSeq = g_rtSwapSeq.load(std::memory_order_acquire);
             if (rtSeq != 0u) {
                 curSeq = static_cast<uint64_t>(rtSeq) + 1ULL;
@@ -2449,7 +2474,7 @@ static inline ThreadLocalAnimState& GetTlsAnimState() {
             t.entity_key = 0;
             t.anim = nullptr;
         }
-        new (&tls.posePool) hs_skeletal::PoseCrossfadePool();
+        tls.posePool.ResetInPlace();
         tls.posClockSeq = 0;
         tls.posClockQpc = 0;
         tls.fallbackPosSeq = 0;
@@ -3350,13 +3375,15 @@ static const void* InterpGetFrameCore(const void* animPtr, int32_t playMode, flo
                 finalOut = &cslot.frame;
             }
             const uint32_t blended = hs_skeletal::PoseCrossfadePool::ApplyCrossfade(
-                *pslot, wElems, finalOut->num_elements, nowQpc, g_qpcInvFreq, curAxisX, fastOnly);
+                *pslot, wElems, finalOut->num_elements, nowQpc, g_qpcInvFreq, curAxisX, fastOnly,
+                g_frameEpochQpc.load(std::memory_order_acquire));
             if (blended > 0u) {
                 ++tls.batchCrossfadeFrames;
             }
         }
         if (pslot->blending || simTimeChanged || pslot->last_count == 0u || !isWritable) {
-            hs_skeletal::PoseCrossfadePool::RecordPoseSmart(*pslot, *finalOut, isWritable, nowQpc, curAxisX);
+            hs_skeletal::PoseCrossfadePool::RecordPoseSmart(*pslot, *finalOut, isWritable, nowQpc, curAxisX,
+                g_frameEpochQpc.load(std::memory_order_acquire));
         } else {
             pslot->seen_qpc = nowQpc;
             if (curAxisX) {
@@ -3389,7 +3416,8 @@ static const void* InterpGetFrameCore(const void* animPtr, int32_t playMode, flo
         if (wasSameEntity && channel == AnimChannel::Main && crossfadeSec >= 0.005f && !fastOnly && df) {
             if (hs_skeletal::PoseCrossfadeSlot* pslot = tls.posePool.Find(key)) {
                 if (hs_skeletal::PoseCrossfadePool::TryStartCrossfade(
-                        *pslot, *df, nowQpc, crossfadeSec, animUnseenSec, curAxisX)) {
+                        *pslot, *df, nowQpc, crossfadeSec, animUnseenSec, curAxisX,
+                        g_frameEpochQpc.load(std::memory_order_acquire))) {
                     ++tls.batchCrossfadeStarts;
                 }
             }
@@ -3928,6 +3956,22 @@ static hs_scheduler::FrameOrchestrator& GetFrameOrchestrator() {
 }
 
 extern "C" const void* FastInterpGetFrameMain(const void* animPtr, int32_t playMode, float time, const void* animRenderCmd) {
+    if (animRenderCmd) {
+        const auto* rootCmd = static_cast<const uint8_t*>(animRenderCmd);
+        const uint32_t layer = *reinterpret_cast<const uint32_t*>(rootCmd + 0x60);
+        const uint32_t orient = *reinterpret_cast<const uint32_t*>(rootCmd + 0x64);
+        const float rx = *reinterpret_cast<const float*>(rootCmd + 0x24);
+        const float ry = *reinterpret_cast<const float*>(rootCmd + 0x34);
+        const float rz = *reinterpret_cast<const float*>(rootCmd + 0x44);
+        if (layer < 7u && std::isfinite(rx) && std::isfinite(ry) && std::isfinite(rz)) {
+            tl_curAnimRoot = {rx, ry, rz, orient, layer,
+                static_cast<uint64_t>(g_rtSwapSeq.load(std::memory_order_acquire)), true};
+        } else {
+            tl_curAnimRoot.valid = false;
+        }
+    } else {
+        tl_curAnimRoot.valid = false;
+    }
     if (!animRenderCmd) {
         return g_origAnimGetFrame ? g_origAnimGetFrame(animPtr, playMode, time) : nullptr;
     }
@@ -3955,6 +3999,14 @@ extern "C" const void* FastInterpGetFrameMain(const void* animPtr, int32_t playM
         // on the Main Thread in 0.00px lockstep with FollowCamera, DynamicShadow, and LightMap!
         if (!g_animCmdCtorHooked.load(std::memory_order_relaxed)) {
             InterpolateAnimCmdWorldPos(cmd, animPtr, entityKey, tls, nowQpc, true);
+            const float rx = *reinterpret_cast<const float*>(cmd + 0x24);
+            const float ry = *reinterpret_cast<const float*>(cmd + 0x34);
+            const float rz = *reinterpret_cast<const float*>(cmd + 0x44);
+            if (tl_curAnimRoot.valid && std::isfinite(rx) && std::isfinite(ry) && std::isfinite(rz)) {
+                tl_curAnimRoot.rx = rx; tl_curAnimRoot.ry = ry; tl_curAnimRoot.rz = rz;
+            } else {
+                tl_curAnimRoot.valid = false;
+            }
         }
     }
     // Critical ALT_RENDERPATH safety bypass (exact match with Klei @ 0x1400F5775..0x1400F5786):
@@ -3979,6 +4031,7 @@ extern "C" const void* FastInterpGetFrameMain(const void* animPtr, int32_t playM
 }
 
 extern "C" const void* FastInterpGetFrameUI(const void* animPtr, int32_t playMode, float time, const void* persistentAnimNode) {
+    tl_curAnimRoot.valid = false;
     return InterpGetFrameCore(animPtr, playMode, time, reinterpret_cast<uintptr_t>(persistentAnimNode), AnimChannel::UI);
 }
 
@@ -4656,10 +4709,9 @@ struct FramePacerTls {
     bool    glChecked = false;
     EglGetCurrentContext_t pEglGetCurrentContext = nullptr;
     GlFinish_t             pGlFinish = nullptr;
+    hs_pacer::PacerState pacer{};
     int     gpuSyncCooldown = 0;
     int64_t lastEndQpc = 0;
-    int64_t nextDeadlineQpc = 0;
-    double  spinMarginUs = 950.0;
 
     bool HasGlSync() {
         // Native WGL OpenGL does not suffer ANGLE D3D9's 2-3 frame render-ahead queue;
@@ -4964,26 +5016,17 @@ extern "C" void HookFrameLimiterWait(FrameLimiterObj* fl, uint8_t /*bSleep*/) {
         targetSec = 1.0f / static_cast<float>(fps);
     }
 
+    const bool rtssEnabled = g_optRtssPacer.load(std::memory_order_relaxed);
+    const auto pace = hs_pacer::StepDeadline(
+        tls.pacer, fps, targetSec, fl ? fl->startQpc : 0, nowQpc, g_qpcFreq, rtssEnabled);
     if (targetSec > 0.0005f && targetSec < 0.5f) {
         const int64_t targetTicks = static_cast<int64_t>(
             static_cast<double>(targetSec) * static_cast<double>(g_qpcFreq) + 0.5);
         const int64_t baseStart = (fl && fl->startQpc > 0 && fl->startQpc <= nowQpc) ? fl->startQpc : nowQpc;
 
-        if (g_optRtssPacer.load(std::memory_order_relaxed)) {
-            // Absolute deadline scheduling (RTSS-grade): zero drift, lag-spike snap, zero catch-up burst!
-            if (tls.nextDeadlineQpc == 0) {
-                tls.nextDeadlineQpc = baseStart + targetTicks;
-            } else {
-                tls.nextDeadlineQpc += targetTicks;
-            }
-            if (nowQpc >= tls.nextDeadlineQpc) {
-                tls.nextDeadlineQpc = nowQpc; // Lag spike / VSync cap -> snap cleanly, no burst!
-            } else if ((tls.nextDeadlineQpc - nowQpc) > (targetTicks + (targetTicks >> 2))) {
-                // FPS target raised or resumed from pause -> clamp cleanly to 1 frame
-                int64_t clamped = baseStart + targetTicks;
-                tls.nextDeadlineQpc = (clamped > nowQpc + targetTicks) ? (nowQpc + targetTicks) : clamped;
-            }
-
+        if (rtssEnabled) {
+            // Absolute deadline scheduling is computed by the verified POD core.
+            tls.pacer.nextDeadlineQpc = pace.deadlineQpc;
             const int64_t preGpuDrainQpc = nowQpc;
             if (baseStart > 0 && preGpuDrainQpc >= baseStart) {
                 const float cpuBusyUs = static_cast<float>((preGpuDrainQpc - baseStart) * g_qpcToUs);
@@ -4992,7 +5035,7 @@ extern "C" void HookFrameLimiterWait(FrameLimiterObj* fl, uint8_t /*bSleep*/) {
                 g_lastFrameBusyUs.store(frameCpuBusyUs, std::memory_order_relaxed);
             }
 
-            double remUs = static_cast<double>(tls.nextDeadlineQpc - nowQpc) * g_qpcToUs;
+            double remUs = static_cast<double>(tls.pacer.nextDeadlineQpc - nowQpc) * g_qpcToUs;
 
             // [Reflex-Style Zero-FPS-Loss GPU Queue Drain]:
             // When CPU finishes early (>1.1ms free slack before frame deadline), drain ANGLE's
@@ -5009,7 +5052,7 @@ extern "C" void HookFrameLimiterWait(FrameLimiterObj* fl, uint8_t /*bSleep*/) {
                     const double drainUsD = static_cast<double>(nowQpc - tGpu0) * g_qpcToUs;
                     frameGpuDrainUs = static_cast<uint32_t>(std::clamp(drainUsD, 0.0, 60000000.0));
                     UpdateAtomicEma(g_emaGpuDrainUs, static_cast<float>(drainUsD), 0.06f);
-                    remUs = static_cast<double>(tls.nextDeadlineQpc - nowQpc) * g_qpcToUs;
+                    remUs = static_cast<double>(tls.pacer.nextDeadlineQpc - nowQpc) * g_qpcToUs;
                     InterlockedIncrement64(&g_gpuSyncDrains);
                     if (remUs < 150.0) {
                         tls.gpuSyncCooldown = 60;
@@ -5018,14 +5061,14 @@ extern "C" void HookFrameLimiterWait(FrameLimiterObj* fl, uint8_t /*bSleep*/) {
                 }
             }
 
-            if (remUs > tls.spinMarginUs + 450.0) {
+            if (remUs > tls.pacer.spinMarginUs + 450.0) {
                 HANDLE hTimer = tls.GetHighResTimer();
                 if (hTimer) {
                     // Zero-Contention OS Waitable Timer sleep (~70-85% of idle wait at 0% CPU!)
                     // Never invoke kernel timer for micro-sleeps (<450us) whose Win10 wakeup overshoot
                     // degrades 240Hz 1% Low FPS.
-                    while (remUs > tls.spinMarginUs + 450.0) {
-                        double wantSleepUs = remUs - tls.spinMarginUs;
+                    while (remUs > tls.pacer.spinMarginUs + 450.0) {
+                        double wantSleepUs = remUs - tls.pacer.spinMarginUs;
                         if (wantSleepUs < 450.0) break;
                         if (wantSleepUs > 25000.0) wantSleepUs = 25000.0;
 
@@ -5040,34 +5083,25 @@ extern "C" void HookFrameLimiterWait(FrameLimiterObj* fl, uint8_t /*bSleep*/) {
                         int64_t wakeQpc = NowQpc();
                         double actualUs = static_cast<double>(wakeQpc - sleepStart) * g_qpcToUs;
                         double overshootUs = actualUs - wantSleepUs;
-                        if (overshootUs > -50.0 && overshootUs < 6000.0) {
-                            if (overshootUs > tls.spinMarginUs * 0.65) {
-                                tls.spinMarginUs = tls.spinMarginUs * 0.45 + (overshootUs * 1.40 + 200.0) * 0.55;
-                            } else {
-                                double targetMargin = std::max(550.0, overshootUs * 1.45 + 250.0);
-                                tls.spinMarginUs = tls.spinMarginUs * 0.96 + targetMargin * 0.04;
-                            }
-                            if (tls.spinMarginUs < 500.0) tls.spinMarginUs = 500.0;
-                            if (tls.spinMarginUs > 1950.0) tls.spinMarginUs = 1950.0;
-                        }
+                        hs_pacer::UpdateSpinMargin(tls.pacer, overshootUs);
                         nowQpc = wakeQpc;
-                        remUs = static_cast<double>(tls.nextDeadlineQpc - nowQpc) * g_qpcToUs;
+                        remUs = static_cast<double>(tls.pacer.nextDeadlineQpc - nowQpc) * g_qpcToUs;
                     }
                 } else {
                     // Win7/8 graceful fallback
                     while (remUs > 2000.0) {
                         Sleep(1);
                         nowQpc = NowQpc();
-                        remUs = static_cast<double>(tls.nextDeadlineQpc - nowQpc) * g_qpcToUs;
+                        remUs = static_cast<double>(tls.pacer.nextDeadlineQpc - nowQpc) * g_qpcToUs;
                     }
                 }
             }
             // Yielding precision tail (~0.4ms): _mm_pause() eliminates HT/GPU pipeline contention
-            while ((nowQpc = NowQpc()) < tls.nextDeadlineQpc) {
+            while ((nowQpc = NowQpc()) < tls.pacer.nextDeadlineQpc) {
                 _mm_pause();
             }
-            if ((nowQpc - tls.nextDeadlineQpc) > (targetTicks >> 1)) {
-                tls.nextDeadlineQpc = nowQpc;
+            if ((nowQpc - tls.pacer.nextDeadlineQpc) > (targetTicks >> 1)) {
+                tls.pacer.nextDeadlineQpc = nowQpc;
             }
         } else {
             // Simple Sleep(1) + _mm_pause() fallback when rtss_frame_pacer=0
@@ -5077,13 +5111,13 @@ extern "C" void HookFrameLimiterWait(FrameLimiterObj* fl, uint8_t /*bSleep*/) {
                 frameCpuBusyUs = static_cast<uint32_t>(std::clamp(cpuBusyUs, 0.0f, 60000000.0f));
                 g_lastFrameBusyUs.store(frameCpuBusyUs, std::memory_order_relaxed);
             }
-            const int64_t deadline = baseStart + targetTicks;
+            const int64_t deadline = pace.deadlineQpc;
             while ((nowQpc = NowQpc()) < deadline) {
                 double remUs = static_cast<double>(deadline - nowQpc) * g_qpcToUs;
                 if (remUs > 2000.0) Sleep(1);
                 else _mm_pause();
             }
-            tls.nextDeadlineQpc = 0;
+            tls.pacer.nextDeadlineQpc = 0;
         }
     } else {
         if (fl && fl->startQpc > 0 && nowQpc >= fl->startQpc) {
@@ -5092,11 +5126,12 @@ extern "C" void HookFrameLimiterWait(FrameLimiterObj* fl, uint8_t /*bSleep*/) {
             frameCpuBusyUs = static_cast<uint32_t>(std::clamp(cpuBusyUs, 0.0f, 60000000.0f));
             g_lastFrameBusyUs.store(frameCpuBusyUs, std::memory_order_relaxed);
         }
-        tls.nextDeadlineQpc = 0;
+        tls.pacer.nextDeadlineQpc = 0;
     }
 
     // Publish exact frame start & sequence for RenderThread/GC/TexStream + 1% Low ring & Hitch breakdown
     g_frameStartQpc.store(nowQpc, std::memory_order_release);
+    g_frameEpochQpc.store(nowQpc, std::memory_order_release);
     g_activeWorkStartQpc.store(nowQpc, std::memory_order_release);
     const uint32_t completedFrameSeq = g_frameSeq.fetch_add(1, std::memory_order_release);
     const uint32_t frameUnzUs       = g_frameUnzUs.exchange(0, std::memory_order_acq_rel);
@@ -6257,6 +6292,89 @@ static void HookParticleMgrUpdate(void* mgr, float dt) {
     }
 }
 
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((target("avx2")))
+#endif
+static uint32_t SmoothParticleBatchAvx2(uint32_t first, const float* poolVel, float* cmdPos,
+                                        float* cmdAges, float* cmdAngles, const float* poolAngVel,
+                                        bool hasGroundCollision, float back, float simDtBack) noexcept {
+    const __m256i offsets = _mm256_setr_epi32(0, 3, 6, 9, 12, 15, 18, 21);
+    const __m256i base = _mm256_set1_epi32(static_cast<int>(first * 3u));
+    const __m256i ix = _mm256_add_epi32(base, offsets);
+    const __m256 vx = _mm256_i32gather_ps(poolVel, ix, 4);
+    const __m256 vy = _mm256_i32gather_ps(poolVel + 1, ix, 4);
+    const __m256 vz = _mm256_i32gather_ps(poolVel + 2, ix, 4);
+    const __m256 limit = _mm256_set1_ps(20.0f);
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    __m256 valid = _mm256_and_ps(
+        _mm256_and_ps(_mm256_cmp_ps(_mm256_andnot_ps(sign, vx), limit, _CMP_LE_OQ),
+                      _mm256_cmp_ps(_mm256_andnot_ps(sign, vy), limit, _CMP_LE_OQ)),
+        _mm256_cmp_ps(_mm256_andnot_ps(sign, vz), limit, _CMP_LE_OQ));
+    alignas(32) float ox[8], oy[8], oz[8];
+    const __m256 pxv = _mm256_i32gather_ps(cmdPos, ix, 4);
+    const __m256 pyv = _mm256_i32gather_ps(cmdPos + 1, ix, 4);
+    const __m256 pzv = _mm256_i32gather_ps(cmdPos + 2, ix, 4);
+    if (cmdAges) {
+        alignas(32) int32_t ageMask[8];
+        for (uint32_t lane = 0; lane < 8u; ++lane) {
+            const float age = cmdAges[first + lane];
+            if (!(age > 0.0005f)) {
+                ageMask[lane] = 0;
+            } else {
+                ageMask[lane] = -1;
+                const float interpAge = age - simDtBack;
+                cmdAges[first + lane] = (interpAge > 0.0f) ? interpAge : 0.0f;
+            }
+        }
+        valid = _mm256_and_ps(valid, _mm256_castsi256_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(ageMask))));
+    }
+    if (hasGroundCollision) {
+        const __m256 minY = _mm256_set1_ps(0.0001f);
+        valid = _mm256_and_ps(valid, _mm256_cmp_ps(pyv, minY, _CMP_NLE_UQ));
+    }
+    const __m256 backV = _mm256_set1_ps(back);
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 safeVx = _mm256_blendv_ps(zero, vx, valid);
+    const __m256 safeVy = _mm256_blendv_ps(zero, vy, valid);
+    const __m256 safeVz = _mm256_blendv_ps(zero, vz, valid);
+    __m256 nx = _mm256_sub_ps(pxv, _mm256_mul_ps(backV, safeVx));
+    __m256 ny = _mm256_sub_ps(pyv, _mm256_mul_ps(backV, safeVy));
+    __m256 nz = _mm256_sub_ps(pzv, _mm256_mul_ps(backV, safeVz));
+    if (hasGroundCollision) {
+        const __m256 clampMask = _mm256_cmp_ps(ny, zero, _CMP_LT_OQ);
+        ny = _mm256_blendv_ps(ny, zero, clampMask);
+    }
+    _mm256_store_ps(ox, nx);
+    _mm256_store_ps(oy, ny);
+    _mm256_store_ps(oz, nz);
+    uint32_t smoothed = 0u;
+    for (uint32_t lane = 0; lane < 8u; ++lane) {
+        const int32_t mask = _mm256_movemask_ps(valid) & (1 << lane);
+        if (!mask) continue;
+        const uint32_t i = first + lane;
+        const size_t p = static_cast<size_t>(i) * 3u;
+        cmdPos[p] = ox[lane]; cmdPos[p + 1u] = oy[lane]; cmdPos[p + 2u] = oz[lane];
+        if (cmdAngles && poolAngVel) {
+            const float av = poolAngVel[i];
+            if (std::isfinite(av) && fabsf(av) <= 6.283185f) cmdAngles[i] -= back * av;
+        }
+        ++smoothed;
+    }
+    return smoothed;
+}
+
+static inline bool VfxAvx2Available() noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+    static const bool available = []() noexcept {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2");
+    }();
+    return available;
+#else
+    return false;
+#endif
+}
+
 static inline void SmoothParticleCmdInPlace(
     uint32_t count, const uint8_t* pool,
     float* cmdPos, float* cmdAges, float* cmdAngles,
@@ -6287,7 +6405,14 @@ static inline void SmoothParticleCmdInPlace(
     const float simDtBack = back * g_vfxLastSimDt.load(std::memory_order_relaxed);
 
     uint32_t smoothed = 0;
-    for (uint32_t i = 0; i < count; ++i) {
+    uint32_t i = 0u;
+    if (VfxAvx2Available()) {
+        for (; i + 7u < count; i += 8u) {
+            smoothed += SmoothParticleBatchAvx2(i, poolVel, cmdPos, cmdAges, cmdAngles,
+                                                poolAngVel, hasGroundCollision, back, simDtBack);
+        }
+    }
+    for (; i < count; ++i) {
         // Freshly spawned particles (age == 0 before first ParticleBuffer::Update) must NOT step backward
         if (cmdAges) {
             const float age = cmdAges[i];
@@ -6324,13 +6449,17 @@ static inline void SmoothParticleCmdInPlace(
     if (smoothed > 0) {
         static thread_local uint32_t tl_cmds = 0;
         static thread_local uint64_t tl_parts = 0;
+        static thread_local ULONGLONG tl_nextPublishMs = 0;
         ++tl_cmds;
         tl_parts += smoothed;
-        if (tl_cmds >= 64u) {
+        const ULONGLONG nowMs = GetTickCount64();
+        if (tl_nextPublishMs == 0) tl_nextPublishMs = nowMs + 1000ULL;
+        if (tl_cmds >= 64u || nowMs >= tl_nextPublishMs) {
             InterlockedAdd64(&g_vfxCmdsSmoothed, static_cast<LONG64>(tl_cmds));
             InterlockedAdd64(&g_vfxParticlesSmoothed, static_cast<LONG64>(tl_parts));
             tl_cmds = 0;
             tl_parts = 0;
+            tl_nextPublishMs = nowMs + 1000ULL;
         }
     }
 }
@@ -7067,6 +7196,8 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                          "uniform vec4 HS_SHADOW_BOUNDS;\n"
                          "uniform vec4 HS_SHADOW_CAMR;\n"
                          "uniform vec4 HS_SHADOW_PT;\n"
+                         "uniform vec4 HS_SHADOW_ROOT;\n"
+                         "uniform vec4 HS_SHADOW_TILT;\n"
                          "uniform vec4 HS_HD2D_SHAD_PROJ;\n"
                          "uniform vec4 HS_HD2D_SHAD_DYN;\n"
                          "uniform vec4 HS_WIND_PARAMS;\n"
@@ -7104,40 +7235,39 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                             "\t\t\tgl_Position = vec4(hs_rndc.x, hs_rndc.y, hs_rz, 1.0);\n"
                             "\t\t\tHS_LOCAL_METRES = vec2(1.0, hs_rh);\n"
                             "\t\t} else if (HS_SHADOW_PASS > 0.5) {\n"
-                            "\t\t\tfloat hs_h = clamp(world_pos.y, 0.0, 7.5);\n"
-                            "\t\t\tvec2 hs_anch = MatrixW[3].xz;\n"
+                            "\t\t\tvec3 hs_o = (HS_SHADOW_ROOT.w >= 0.0) ? HS_SHADOW_ROOT.xyz : MatrixW[3].xyz;\n"
+                            "\t\t\tvec3 hs_m1 = MatrixW[1].xyz;\n"
+                            "\t\t\tfloat hs_m1Len = length(hs_m1);\n"
+                            "\t\t\tfloat hs_upCos = (HS_SHADOW_ROOT.w >= 0.0) ? clamp(HS_SHADOW_TILT.z, 0.35, 1.0) : ((hs_m1Len > 1e-4) ? clamp(hs_m1.y / hs_m1Len, 0.35, 1.0) : 1.0);\n"
+                            "\t\t\tfloat hs_dy = world_pos.y - hs_o.y;\n"
+                            "\t\t\tfloat hs_rootY = max(hs_o.y, 0.0);\n"
+                            "\t\t\tfloat hs_h = clamp(max(hs_rootY + ((HS_SHADOW_ROOT.w >= 0.0) ? hs_dy / hs_upCos : max(hs_dy, 0.0) / hs_upCos), 0.0), 0.0, 12.0);\n"
+                            "\t\t\tvec2 hs_anch = hs_o.xz;\n"
                             "\t\t\tvec2 hs_cr = normalize(HS_SHADOW_CAMR.xy + vec2(1e-6, 0.0));\n"
-                            "\t\t\tvec2 hs_cf = vec2(-hs_cr.y, hs_cr.x);\n"
                             "\t\t\tvec2 hs_dir = normalize(HS_HD2D_SHAD_PROJ.xy + vec2(1e-6, 0.0));\n"
-                            "\t\t\tfloat hs_projLen = hs_h * HS_HD2D_SHAD_PROJ.z;\n"
                             "\t\t\tfloat hs_lw = clamp(HS_SHADOW_PT.w, 0.0, 1.0);\n"
-                            "\t\t\ths_lw *= clamp(1.0 - max(MatrixW[3].y - 0.45, 0.0) / 8.5, 0.08, 1.0);\n"
+                            "\t\t\ths_lw *= clamp(1.0 - max(hs_rootY - 0.45, 0.0) / 8.5, 0.08, 1.0);\n"
+                            "\t\t\tfloat hs_pdist = 0.0;\n"
                             "\t\t\tbool hs_cull = false;\n"
                             "\t\t\tif (HS_SHADOW_PT.z > 0.5) {\n"
                             "\t\t\t\tvec2 hs_pd = hs_anch - HS_SHADOW_PT.xy;\n"
-                            "\t\t\t\tfloat hs_pdist = length(hs_pd);\n"
+                            "\t\t\t\tfloat hs_pd2 = dot(hs_pd, hs_pd);\n"
+                            "\t\t\t\ths_pdist = sqrt(hs_pd2);\n"
                             "\t\t\t\tfloat hs_prad = max(HS_SHADOW_PT.z, 1.0);\n"
-                            "\t\t\t\ths_lw = smoothstep(0.28, 0.85, hs_pdist) * (1.0 - smoothstep(hs_prad * 0.80, hs_prad, hs_pdist)) * hs_lw;\n"
-                            "\t\t\t\tif (hs_lw <= 0.008) { hs_cull = true; }\n"
-                            "\t\t\t\telse {\n"
-                            "\t\t\t\t\ths_dir = hs_pd / max(hs_pdist, 0.25);\n"
-                            "\t\t\t\t\tfloat hs_hl = clamp(HS_SHADOW_CAMR.z, 0.35, 10.0);\n"
-                            "\t\t\t\t\tfloat hs_plen = clamp(HS_SHADOW_CAMR.w, 0.50, 1.50);\n"
-                            "\t\t\t\t\tfloat hs_lraw = (hs_pdist * hs_h) / max(hs_hl - hs_h, 0.28 * hs_hl);\n"
-                            "\t\t\t\t\ths_projLen = min(min(hs_lraw * hs_plen, 1.35 * hs_h * hs_plen), max(hs_prad - hs_pdist, 0.0));\n"
-                            "\t\t\t\t}\n"
+                            "\t\t\t\ths_lw *= smoothstep(0.11, 0.25, hs_pdist) * (1.0 - smoothstep(hs_prad * 0.72, hs_prad * 1.02, hs_pdist));\n"
+                            "\t\t\t\tif (hs_lw <= 0.006) { hs_cull = true; }\n"
+                            "\t\t\t\telse { hs_dir = hs_pd * inversesqrt(max(hs_pd2, 0.04)); }\n"
                             "\t\t\t} else if (hs_lw <= 0.005) { hs_cull = true; }\n"
                             "\t\t\tif (hs_cull) {\n"
                             "\t\t\t\tgl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
                             "\t\t\t\tHS_LOCAL_METRES = vec2(0.0, 0.0);\n"
                             "\t\t\t} else {\n"
-                            "\t\t\t\tvec2 hs_perp = vec2(-hs_dir.y, hs_dir.x);\n"
-                            "\t\t\t\tif (dot(hs_perp, hs_cr) + 0.05 * dot(hs_perp, hs_cf) < 0.0) { hs_perp = -hs_perp; }\n"
-                            "\t\t\t\tfloat hs_lx = dot(world_pos.xz - hs_anch, hs_cr);\n"
-                            "\t\t\t\tvec2 hs_flat = (world_pos.xz - hs_cr * hs_lx) + hs_perp * hs_lx;\n"
+                            "\t\t\t\tvec2 hs_mx = MatrixW[0].xz;\n"
+                            "\t\t\t\tvec2 hs_axis = (dot(hs_mx, hs_mx) > 1e-6) ? normalize(hs_mx) : hs_cr;\n"
+                            "\t\t\t\tvec2 hs_tilt = (HS_SHADOW_ROOT.w >= 0.0) ? HS_SHADOW_TILT.xy : ((hs_m1.y > 0.20) ? (hs_m1.xz / max(hs_m1.y, 0.35)) : vec2(0.0));\n"
                             "\t\t\t\tvec2 hs_wvec = vec2(0.0);\n"
                             "\t\t\t\tif (HS_FOLIAGE_CLS > 0.5 && (HS_WIND_PARAMS.y > 0.001 || HS_WIND_PARAMS.z > 0.001)) {\n"
-                            "\t\t\t\t\tfloat hs_wh = max(world_pos.y - MatrixW[3].y, 0.0);\n"
+                            "\t\t\t\t\tfloat hs_wh = hs_dy;\n"
                             "\t\t\t\t\tfloat hs_wph = hs_anch.x * 0.29 + hs_anch.y * 0.21;\n"
                             "\t\t\t\t\tfloat hs_wbz = sin(HS_WIND_PARAMS.x * 1.15 + hs_wph) * 0.65 + sin(HS_WIND_PARAMS.x * 2.03 + hs_wph * 1.70) * 0.35;\n"
                             "\t\t\t\t\tfloat hs_ho = 0.0;\n"
@@ -7147,19 +7277,43 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                             "\t\t\t\t\t\t\tvec2 hs_wcr = normalize(HS_WIND_PLAYER.zw + vec2(1e-6, 0.0));\n"
                             "\t\t\t\t\t\t\tvec2 hs_wdp = hs_anch - HS_WIND_PLAYER.xy;\n"
                             "\t\t\t\t\t\t\tfloat hs_wpd = length(hs_wdp);\n"
-                            "\t\t\t\t\t\t\tfloat hs_wk = (1.0 - smoothstep(0.30, 2.40, hs_wpd)) * clamp(HS_WIND_PARAMS.z, 0.0, 1.5);\n"
-                            "\t\t\t\t\t\t\tfloat hs_side = clamp(dot(hs_wdp, hs_wcr) / 0.55, -1.0, 1.0);\n"
-                            "\t\t\t\t\t\t\ths_ho += hs_side * hs_wk * smoothstep(0.06, 1.10, hs_wh) * 0.34;\n"
+                            "\t\t\t\t\t\t\tfloat hs_wk = (1.0 - smoothstep(0.25, 2.35, hs_wpd)) * clamp(HS_WIND_PARAMS.z, 0.0, 1.5);\n"
+                            "\t\t\t\t\t\t\tfloat hs_side = clamp(dot(hs_wdp, hs_wcr) / 0.85, -1.0, 1.0);\n"
+                            "\t\t\t\t\t\t\ths_ho += hs_side * hs_wk * smoothstep(0.06, 1.10, hs_wh) * 0.28;\n"
                             "\t\t\t\t\t\t}\n"
-                            "\t\t\t\t\t} else {\n"
-                            "\t\t\t\t\t\tfloat hs_b2 = smoothstep(1.00, 3.80, hs_wh);\n"
+                            "\t\t\t\t\t} else if (HS_FOLIAGE_CLS < 2.5) {\n"
+                            "\t\t\t\t\t\tfloat hs_b2 = smoothstep(1.35, 4.20, hs_wh);\n"
                             "\t\t\t\t\t\ths_ho = hs_wbz * (hs_b2 * hs_b2) * clamp(HS_WIND_PARAMS.y, 0.0, 1.5) * (0.18 + 0.025 * min(hs_wh, 8.0));\n"
+                            "\t\t\t\t\t} else {\n"
+                            "\t\t\t\t\t\tfloat hs_bw = smoothstep(0.18, 1.45, hs_wh);\n"
+                            "\t\t\t\t\t\ths_ho = hs_wbz * hs_bw * clamp(HS_WIND_PARAMS.y, 0.0, 1.5) * 0.058;\n"
+                            "\t\t\t\t\t\tif (HS_WIND_PARAMS.w > 0.5 && HS_WIND_PARAMS.z > 0.001) {\n"
+                            "\t\t\t\t\t\t\tvec2 hs_wcr = normalize(HS_WIND_PLAYER.zw + vec2(1e-6, 0.0));\n"
+                            "\t\t\t\t\t\t\tvec2 hs_wdp = hs_anch - HS_WIND_PLAYER.xy;\n"
+                            "\t\t\t\t\t\t\tfloat hs_wpd = length(hs_wdp);\n"
+                            "\t\t\t\t\t\t\tfloat hs_wk = (1.0 - smoothstep(0.25, 1.80, hs_wpd)) * clamp(HS_WIND_PARAMS.z, 0.0, 1.5);\n"
+                            "\t\t\t\t\t\t\tfloat hs_side = clamp(dot(hs_wdp, hs_wcr) / 0.85, -1.0, 1.0);\n"
+                            "\t\t\t\t\t\t\ths_ho += hs_side * hs_wk * hs_bw * 0.085;\n"
+                            "\t\t\t\t\t\t}\n"
                             "\t\t\t\t\t}\n"
-                            "\t\t\t\t\ths_wvec = hs_perp * hs_ho;\n"
+                            "\t\t\t\t\ths_wvec = hs_axis * hs_ho;\n"
                             "\t\t\t\t}\n"
-                            "\t\t\t\tvec2 hs_pxz = hs_flat + hs_dir * hs_projLen + hs_wvec;\n"
+                            "\t\t\t\tvec2 hs_pUp = world_pos.xz - hs_tilt * hs_dy + hs_wvec;\n"
+                            "\t\t\t\tvec3 hs_n = cross(MatrixW[0].xyz, MatrixW[1].xyz);\n"
+                            "\t\t\t\tfloat hs_n2 = dot(hs_n, hs_n);\n"
+                            "\t\t\t\tfloat hs_upCosCam = clamp(HS_SHADOW_TILT.z, 0.35, 1.0);\n"
+                            "\t\t\t\tvec3 hs_camUp = normalize(vec3(HS_SHADOW_TILT.x * hs_upCosCam, hs_upCosCam, HS_SHADOW_TILT.y * hs_upCosCam));\n"
+                            "\t\t\t\tvec3 hs_camFwd = normalize(cross(vec3(HS_SHADOW_CAMR.x, 0.0, HS_SHADOW_CAMR.y), hs_camUp));\n"
+                            "\t\t\t\tbool hs_isBB = (HS_SHADOW_ROOT.w >= -0.5 && HS_SHADOW_ROOT.w < 0.5) || ((hs_n2 > 1e-10) && abs(dot(hs_n * inversesqrt(hs_n2), hs_camFwd)) > 0.94);\n"
+                            "\t\t\t\tfloat hs_lx = dot(hs_pUp - hs_anch, hs_isBB ? hs_cr : hs_axis);\n"
+                            "\t\t\t\tfloat hs_dProj = hs_h * HS_HD2D_SHAD_PROJ.z;\n"
+                            "\t\t\t\tfloat hs_widthScale = 1.0;\n"
+                            "\t\t\t\tif (HS_SHADOW_PT.z > 0.5) { float hs_hl = clamp(HS_SHADOW_CAMR.z, 0.35, 10.0); float hs_plen = clamp(HS_SHADOW_CAMR.w, 0.50, 1.60); float hs_denomRaw = hs_hl - hs_h; float hs_softMargin = max(0.45 * hs_hl, 0.55); float hs_denom = 0.5 * (hs_denomRaw + sqrt(hs_denomRaw * hs_denomRaw + hs_softMargin * hs_softMargin)); float hs_dRay = (hs_h * max(hs_pdist, 0.35)) / max(hs_denom, 0.25); float hs_dRaw = hs_dRay * hs_plen; float hs_dCap = max(HS_SHADOW_PT.z * 1.15 - hs_pdist, 2.5); hs_dProj = hs_dRaw * hs_dCap * inversesqrt(max(hs_dRaw * hs_dRaw + hs_dCap * hs_dCap, 1e-6)); hs_widthScale = 1.0 + clamp(hs_dProj / max(hs_pdist + 1.2, 2.2), 0.0, 0.65); }\n"
+                            "\t\t\t\tvec2 hs_perp = vec2(-hs_dir.y, hs_dir.x);\n"
+                            "\t\t\t\tvec2 hs_wNorm = vec2(-hs_axis.y, hs_axis.x);\n"
+                            "\t\t\t\tvec2 hs_pxz = hs_isBB ? (hs_anch + hs_perp * (hs_lx * hs_widthScale) + hs_dir * hs_dProj) : (hs_pUp + hs_dir * hs_dProj);\n"
                             "\t\t\t\tvec2 hs_ndc = (hs_pxz - HS_SHADOW_BOUNDS.xy) * HS_SHADOW_BOUNDS.z;\n"
-                            "\t\t\t\tfloat hs_hn = hs_h / 7.5;\n"
+                            "\t\t\t\tfloat hs_hn = clamp(hs_h / 10.5, 0.0, 1.0);\n"
                             "\t\t\t\tfloat hs_zk = (HS_SHADOW_BOUNDS.w > 0.5) ? ((1.0 - hs_lw) * 0.92 + hs_hn * 0.08) : hs_hn;\n"
                             "\t\t\t\tgl_Position = vec4(hs_ndc.x, hs_ndc.y, hs_zk * 1.98 - 0.99, 1.0);\n"
                             "\t\t\t\tHS_LOCAL_METRES = vec2(hs_lw, hs_h);\n"
@@ -7176,15 +7330,27 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                             "\t\t\t\tif (HS_WIND_PARAMS.w > 0.5 && HS_WIND_PARAMS.z > 0.001) {\n"
                             "\t\t\t\t\tvec2 hs_wdp = hs_wa - HS_WIND_PLAYER.xy;\n"
                             "\t\t\t\t\tfloat hs_wpd = length(hs_wdp);\n"
-                            "\t\t\t\t\tfloat hs_wk = (1.0 - smoothstep(0.30, 2.40, hs_wpd)) * clamp(HS_WIND_PARAMS.z, 0.0, 1.5);\n"
-                            "\t\t\t\t\tfloat hs_side = clamp(dot(hs_wdp, hs_wcr) / 0.55, -1.0, 1.0);\n"
-                            "\t\t\t\t\ths_bend = hs_side * hs_wk * smoothstep(0.06, 1.10, hs_wh) * 0.34;\n"
+                            "\t\t\t\t\tfloat hs_wk = (1.0 - smoothstep(0.25, 2.35, hs_wpd)) * clamp(HS_WIND_PARAMS.z, 0.0, 1.5);\n"
+                            "\t\t\t\t\tfloat hs_side = clamp(dot(hs_wdp, hs_wcr) / 0.85, -1.0, 1.0);\n"
+                            "\t\t\t\t\ths_bend = hs_side * hs_wk * smoothstep(0.06, 1.10, hs_wh) * 0.28;\n"
                             "\t\t\t\t}\n"
                             "\t\t\t\tworld_pos.xz += hs_wcr * (hs_sw + hs_bend);\n"
-                            "\t\t\t} else {\n"
-                            "\t\t\t\tfloat hs_b2 = smoothstep(1.00, 3.80, hs_wh);\n"
+                            "\t\t\t} else if (HS_FOLIAGE_CLS < 2.5) {\n"
+                            "\t\t\t\tfloat hs_b2 = smoothstep(1.35, 4.20, hs_wh);\n"
                             "\t\t\t\tfloat hs_sw2 = hs_wbz * (hs_b2 * hs_b2) * clamp(HS_WIND_PARAMS.y, 0.0, 1.5) * (0.18 + 0.025 * min(hs_wh, 8.0));\n"
                             "\t\t\t\tworld_pos.xz += hs_wcr * hs_sw2;\n"
+                            "\t\t\t} else {\n"
+                            "\t\t\t\tfloat hs_bw = smoothstep(0.18, 1.45, hs_wh);\n"
+                            "\t\t\t\tfloat hs_sw3 = hs_wbz * hs_bw * clamp(HS_WIND_PARAMS.y, 0.0, 1.5) * 0.058;\n"
+                            "\t\t\t\tfloat hs_bend3 = 0.0;\n"
+                            "\t\t\t\tif (HS_WIND_PARAMS.w > 0.5 && HS_WIND_PARAMS.z > 0.001) {\n"
+                            "\t\t\t\t\tvec2 hs_wdp = hs_wa - HS_WIND_PLAYER.xy;\n"
+                            "\t\t\t\t\tfloat hs_wpd = length(hs_wdp);\n"
+                            "\t\t\t\t\tfloat hs_wk = (1.0 - smoothstep(0.25, 1.80, hs_wpd)) * clamp(HS_WIND_PARAMS.z, 0.0, 1.5);\n"
+                            "\t\t\t\t\tfloat hs_side = clamp(dot(hs_wdp, hs_wcr) / 0.85, -1.0, 1.0);\n"
+                            "\t\t\t\t\ths_bend3 = hs_side * hs_wk * hs_bw * 0.085;\n"
+                            "\t\t\t\t}\n"
+                            "\t\t\t\tworld_pos.xz += hs_wcr * (hs_sw3 + hs_bend3);\n"
                             "\t\t\t}\n"
                             "\t\t\tPS_POS = world_pos.xyz;\n"
                             "\t\t\tgl_Position = mtxPV * world_pos;\n"
@@ -7200,9 +7366,9 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                         static constexpr const char* kStdLocal =
                             "PS_POS = world_pos.xyz;\n"
                             "#ifdef SKINNED\n"
-                            "\tvec3 hs_o = fastanim_xform[3].xyz;\n"
+                            "\tvec3 hs_o = (HS_SHADOW_ROOT.w >= 0.0) ? HS_SHADOW_ROOT.xyz : fastanim_xform[3].xyz;\n"
                             "#else\n"
-                            "\tvec3 hs_o = MatrixW[3].xyz;\n"
+                            "\tvec3 hs_o = (HS_SHADOW_ROOT.w >= 0.0) ? HS_SHADOW_ROOT.xyz : MatrixW[3].xyz;\n"
                             "#endif\n"
                             "\tHS_LOCAL_METRES = vec2(0.0, 1.0);\n"
                             "\tif (HS_SHADOW_PASS > 1.75) {\n"
@@ -7217,40 +7383,43 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                             "\t\tgl_Position = vec4(hs_rndc.x, hs_rndc.y, hs_rz, 1.0);\n"
                             "\t\tHS_LOCAL_METRES = vec2(1.0, hs_rh);\n"
                             "\t} else if (HS_SHADOW_PASS > 0.5) {\n"
-                            "\t\tfloat hs_h = clamp(world_pos.y, 0.0, 7.5);\n"
+                            "\t\t#ifdef SKINNED\n"
+                            "\t\tvec2 hs_mx = fastanim_xform[0].xz;\n"
+                            "\t\tvec3 hs_m1 = fastanim_xform[1].xyz;\n"
+                            "\t\t#else\n"
+                            "\t\tvec2 hs_mx = MatrixW[0].xz;\n"
+                            "\t\tvec3 hs_m1 = MatrixW[1].xyz;\n"
+                            "\t\t#endif\n"
+                            "\t\tfloat hs_m1Len = length(hs_m1);\n"
+                            "\t\tfloat hs_upCos = (HS_SHADOW_ROOT.w >= 0.0) ? clamp(HS_SHADOW_TILT.z, 0.35, 1.0) : ((hs_m1Len > 1e-4) ? clamp(hs_m1.y / hs_m1Len, 0.35, 1.0) : 1.0);\n"
+                            "\t\tfloat hs_dy = world_pos.y - hs_o.y;\n"
+                            "\t\tfloat hs_rootY = max(hs_o.y, 0.0);\n"
+                            "\t\tfloat hs_h = clamp(max(hs_rootY + ((HS_SHADOW_ROOT.w >= 0.0) ? hs_dy / hs_upCos : max(hs_dy, 0.0) / hs_upCos), 0.0), 0.0, 12.0);\n"
                             "\t\tvec2 hs_anch = hs_o.xz;\n"
                             "\t\tvec2 hs_cr = normalize(HS_SHADOW_CAMR.xy + vec2(1e-6, 0.0));\n"
-                            "\t\tvec2 hs_cf = vec2(-hs_cr.y, hs_cr.x);\n"
                             "\t\tvec2 hs_dir = normalize(HS_HD2D_SHAD_PROJ.xy + vec2(1e-6, 0.0));\n"
-                            "\t\tfloat hs_projLen = hs_h * HS_HD2D_SHAD_PROJ.z;\n"
                             "\t\tfloat hs_lw = clamp(HS_SHADOW_PT.w, 0.0, 1.0);\n"
-                            "\t\ths_lw *= clamp(1.0 - max(hs_o.y - 0.45, 0.0) / 8.5, 0.08, 1.0);\n"
+                            "\t\ths_lw *= clamp(1.0 - max(hs_rootY - 0.45, 0.0) / 8.5, 0.08, 1.0);\n"
+                            "\t\tfloat hs_pdist = 0.0;\n"
                             "\t\tbool hs_cull = false;\n"
                             "\t\tif (HS_SHADOW_PT.z > 0.5) {\n"
                             "\t\t\tvec2 hs_pd = hs_anch - HS_SHADOW_PT.xy;\n"
-                            "\t\t\tfloat hs_pdist = length(hs_pd);\n"
+                            "\t\t\tfloat hs_pd2 = dot(hs_pd, hs_pd);\n"
+                            "\t\t\ths_pdist = sqrt(hs_pd2);\n"
                             "\t\t\tfloat hs_prad = max(HS_SHADOW_PT.z, 1.0);\n"
-                            "\t\t\ths_lw = smoothstep(0.28, 0.85, hs_pdist) * (1.0 - smoothstep(hs_prad * 0.80, hs_prad, hs_pdist)) * hs_lw;\n"
-                            "\t\t\tif (hs_lw <= 0.008) { hs_cull = true; }\n"
-                            "\t\t\telse {\n"
-                            "\t\t\t\ths_dir = hs_pd / max(hs_pdist, 0.25);\n"
-                            "\t\t\t\tfloat hs_hl = clamp(HS_SHADOW_CAMR.z, 0.35, 10.0);\n"
-                            "\t\t\t\tfloat hs_plen = clamp(HS_SHADOW_CAMR.w, 0.50, 1.50);\n"
-                            "\t\t\t\tfloat hs_lraw = (hs_pdist * hs_h) / max(hs_hl - hs_h, 0.28 * hs_hl);\n"
-                            "\t\t\t\ths_projLen = min(min(hs_lraw * hs_plen, 1.35 * hs_h * hs_plen), max(hs_prad - hs_pdist, 0.0));\n"
-                            "\t\t\t}\n"
+                            "\t\t\ths_lw *= smoothstep(0.11, 0.25, hs_pdist) * (1.0 - smoothstep(hs_prad * 0.72, hs_prad * 1.02, hs_pdist));\n"
+                            "\t\t\tif (hs_lw <= 0.006) { hs_cull = true; }\n"
+                            "\t\t\telse { hs_dir = hs_pd * inversesqrt(max(hs_pd2, 0.04)); }\n"
                             "\t\t} else if (hs_lw <= 0.005) { hs_cull = true; }\n"
                             "\t\tif (hs_cull) {\n"
                             "\t\t\tgl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
                             "\t\t\tHS_LOCAL_METRES = vec2(0.0, 0.0);\n"
                             "\t\t} else {\n"
-                            "\t\t\tvec2 hs_perp = vec2(-hs_dir.y, hs_dir.x);\n"
-                            "\t\t\tif (dot(hs_perp, hs_cr) + 0.05 * dot(hs_perp, hs_cf) < 0.0) { hs_perp = -hs_perp; }\n"
-                            "\t\t\tfloat hs_lx = dot(world_pos.xz - hs_anch, hs_cr);\n"
-                            "\t\t\tvec2 hs_flat = (world_pos.xz - hs_cr * hs_lx) + hs_perp * hs_lx;\n"
+                            "\t\t\tvec2 hs_axis = (dot(hs_mx, hs_mx) > 1e-6) ? normalize(hs_mx) : hs_cr;\n"
+                            "\t\t\tvec2 hs_tilt = (HS_SHADOW_ROOT.w >= 0.0) ? HS_SHADOW_TILT.xy : ((hs_m1.y > 0.20) ? (hs_m1.xz / max(hs_m1.y, 0.35)) : vec2(0.0));\n"
                             "\t\t\tvec2 hs_wvec = vec2(0.0);\n"
                             "\t\t\tif (HS_FOLIAGE_CLS > 0.5 && (HS_WIND_PARAMS.y > 0.001 || HS_WIND_PARAMS.z > 0.001)) {\n"
-                            "\t\t\t\tfloat hs_wh = max(world_pos.y - hs_o.y, 0.0);\n"
+                            "\t\t\t\tfloat hs_wh = hs_dy;\n"
                             "\t\t\t\tfloat hs_wph = hs_anch.x * 0.29 + hs_anch.y * 0.21;\n"
                             "\t\t\t\tfloat hs_wbz = sin(HS_WIND_PARAMS.x * 1.15 + hs_wph) * 0.65 + sin(HS_WIND_PARAMS.x * 2.03 + hs_wph * 1.70) * 0.35;\n"
                             "\t\t\t\tfloat hs_ho = 0.0;\n"
@@ -7260,19 +7429,47 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                             "\t\t\t\t\t\tvec2 hs_wcr = normalize(HS_WIND_PLAYER.zw + vec2(1e-6, 0.0));\n"
                             "\t\t\t\t\t\tvec2 hs_wdp = hs_anch - HS_WIND_PLAYER.xy;\n"
                             "\t\t\t\t\t\tfloat hs_wpd = length(hs_wdp);\n"
-                            "\t\t\t\t\t\tfloat hs_wk = (1.0 - smoothstep(0.30, 2.40, hs_wpd)) * clamp(HS_WIND_PARAMS.z, 0.0, 1.5);\n"
-                            "\t\t\t\t\t\tfloat hs_side = clamp(dot(hs_wdp, hs_wcr) / 0.55, -1.0, 1.0);\n"
-                            "\t\t\t\t\t\ths_ho += hs_side * hs_wk * smoothstep(0.06, 1.10, hs_wh) * 0.34;\n"
+                            "\t\t\t\t\t\tfloat hs_wk = (1.0 - smoothstep(0.25, 2.35, hs_wpd)) * clamp(HS_WIND_PARAMS.z, 0.0, 1.5);\n"
+                            "\t\t\t\t\t\tfloat hs_side = clamp(dot(hs_wdp, hs_wcr) / 0.85, -1.0, 1.0);\n"
+                            "\t\t\t\t\t\ths_ho += hs_side * hs_wk * smoothstep(0.06, 1.10, hs_wh) * 0.28;\n"
                             "\t\t\t\t\t}\n"
-                            "\t\t\t\t} else {\n"
-                            "\t\t\t\t\tfloat hs_b2 = smoothstep(1.00, 3.80, hs_wh);\n"
+                            "\t\t\t\t} else if (HS_FOLIAGE_CLS < 2.5) {\n"
+                            "\t\t\t\t\tfloat hs_b2 = smoothstep(1.35, 4.20, hs_wh);\n"
                             "\t\t\t\t\ths_ho = hs_wbz * (hs_b2 * hs_b2) * clamp(HS_WIND_PARAMS.y, 0.0, 1.5) * (0.18 + 0.025 * min(hs_wh, 8.0));\n"
+                            "\t\t\t\t} else {\n"
+                            "\t\t\t\t\tfloat hs_bw = smoothstep(0.18, 1.45, hs_wh);\n"
+                            "\t\t\t\t\ths_ho = hs_wbz * hs_bw * clamp(HS_WIND_PARAMS.y, 0.0, 1.5) * 0.058;\n"
+                            "\t\t\t\t\tif (HS_WIND_PARAMS.w > 0.5 && HS_WIND_PARAMS.z > 0.001) {\n"
+                            "\t\t\t\t\t\tvec2 hs_wcr = normalize(HS_WIND_PLAYER.zw + vec2(1e-6, 0.0));\n"
+                            "\t\t\t\t\t\tvec2 hs_wdp = hs_anch - HS_WIND_PLAYER.xy;\n"
+                            "\t\t\t\t\t\tfloat hs_wpd = length(hs_wdp);\n"
+                            "\t\t\t\t\t\tfloat hs_wk = (1.0 - smoothstep(0.25, 1.80, hs_wpd)) * clamp(HS_WIND_PARAMS.z, 0.0, 1.5);\n"
+                            "\t\t\t\t\t\tfloat hs_side = clamp(dot(hs_wdp, hs_wcr) / 0.85, -1.0, 1.0);\n"
+                            "\t\t\t\t\t\ths_ho += hs_side * hs_wk * hs_bw * 0.085;\n"
+                            "\t\t\t\t\t}\n"
                             "\t\t\t\t}\n"
-                            "\t\t\t\ths_wvec = hs_perp * hs_ho;\n"
+                            "\t\t\t\ths_wvec = hs_axis * hs_ho;\n"
                             "\t\t\t}\n"
-                            "\t\t\tvec2 hs_pxz = hs_flat + hs_dir * hs_projLen + hs_wvec;\n"
+                            "\t\t\tvec2 hs_pUp = world_pos.xz - hs_tilt * hs_dy + hs_wvec;\n"
+                            "\t\t\t#ifdef SKINNED\n"
+                            "\t\t\tvec3 hs_n = cross(fastanim_xform[0].xyz, fastanim_xform[1].xyz);\n"
+                            "\t\t\t#else\n"
+                            "\t\t\tvec3 hs_n = cross(MatrixW[0].xyz, MatrixW[1].xyz);\n"
+                            "\t\t\t#endif\n"
+                            "\t\t\tfloat hs_n2 = dot(hs_n, hs_n);\n"
+                            "\t\t\tfloat hs_upCosCam = clamp(HS_SHADOW_TILT.z, 0.35, 1.0);\n"
+                            "\t\t\tvec3 hs_camUp = normalize(vec3(HS_SHADOW_TILT.x * hs_upCosCam, hs_upCosCam, HS_SHADOW_TILT.y * hs_upCosCam));\n"
+                            "\t\t\tvec3 hs_camFwd = normalize(cross(vec3(HS_SHADOW_CAMR.x, 0.0, HS_SHADOW_CAMR.y), hs_camUp));\n"
+                            "\t\t\tbool hs_isBB = (HS_SHADOW_ROOT.w >= -0.5 && HS_SHADOW_ROOT.w < 0.5) || ((hs_n2 > 1e-10) && abs(dot(hs_n * inversesqrt(hs_n2), hs_camFwd)) > 0.94);\n"
+                            "\t\t\tfloat hs_lx = dot(hs_pUp - hs_anch, hs_isBB ? hs_cr : hs_axis);\n"
+                            "\t\t\tfloat hs_dProj = hs_h * HS_HD2D_SHAD_PROJ.z;\n"
+                            "\t\t\tfloat hs_widthScale = 1.0;\n"
+                            "\t\t\tif (HS_SHADOW_PT.z > 0.5) { float hs_hl = clamp(HS_SHADOW_CAMR.z, 0.35, 10.0); float hs_plen = clamp(HS_SHADOW_CAMR.w, 0.50, 1.60); float hs_denomRaw = hs_hl - hs_h; float hs_softMargin = max(0.45 * hs_hl, 0.55); float hs_denom = 0.5 * (hs_denomRaw + sqrt(hs_denomRaw * hs_denomRaw + hs_softMargin * hs_softMargin)); float hs_dRay = (hs_h * max(hs_pdist, 0.35)) / max(hs_denom, 0.25); float hs_dRaw = hs_dRay * hs_plen; float hs_dCap = max(HS_SHADOW_PT.z * 1.15 - hs_pdist, 2.5); hs_dProj = hs_dRaw * hs_dCap * inversesqrt(max(hs_dRaw * hs_dRaw + hs_dCap * hs_dCap, 1e-6)); hs_widthScale = 1.0 + clamp(hs_dProj / max(hs_pdist + 1.2, 2.2), 0.0, 0.65); }\n"
+                            "\t\t\tvec2 hs_perp = vec2(-hs_dir.y, hs_dir.x);\n"
+                            "\t\t\tvec2 hs_wNorm = vec2(-hs_axis.y, hs_axis.x);\n"
+                            "\t\t\tvec2 hs_pxz = hs_isBB ? (hs_anch + hs_perp * (hs_lx * hs_widthScale) + hs_dir * hs_dProj) : (hs_pUp + hs_dir * hs_dProj);\n"
                             "\t\t\tvec2 hs_ndc = (hs_pxz - HS_SHADOW_BOUNDS.xy) * HS_SHADOW_BOUNDS.z;\n"
-                            "\t\t\tfloat hs_hn = hs_h / 7.5;\n"
+                            "\t\t\tfloat hs_hn = clamp(hs_h / 10.5, 0.0, 1.0);\n"
                             "\t\t\tfloat hs_zk = (HS_SHADOW_BOUNDS.w > 0.5) ? ((1.0 - hs_lw) * 0.92 + hs_hn * 0.08) : hs_hn;\n"
                             "\t\t\tgl_Position = vec4(hs_ndc.x, hs_ndc.y, hs_zk * 1.98 - 0.99, 1.0);\n"
                             "\t\t\tHS_LOCAL_METRES = vec2(hs_lw, hs_h);\n"
@@ -7289,15 +7486,27 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                             "\t\t\tif (HS_WIND_PARAMS.w > 0.5 && HS_WIND_PARAMS.z > 0.001) {\n"
                             "\t\t\t\tvec2 hs_wdp = hs_wa - HS_WIND_PLAYER.xy;\n"
                             "\t\t\t\tfloat hs_wpd = length(hs_wdp);\n"
-                            "\t\t\t\tfloat hs_wk = (1.0 - smoothstep(0.30, 2.40, hs_wpd)) * clamp(HS_WIND_PARAMS.z, 0.0, 1.5);\n"
-                            "\t\t\t\tfloat hs_side = clamp(dot(hs_wdp, hs_wcr) / 0.55, -1.0, 1.0);\n"
-                            "\t\t\t\ths_bend = hs_side * hs_wk * smoothstep(0.06, 1.10, hs_wh) * 0.34;\n"
+                            "\t\t\t\tfloat hs_wk = (1.0 - smoothstep(0.25, 2.35, hs_wpd)) * clamp(HS_WIND_PARAMS.z, 0.0, 1.5);\n"
+                            "\t\t\t\tfloat hs_side = clamp(dot(hs_wdp, hs_wcr) / 0.85, -1.0, 1.0);\n"
+                            "\t\t\t\ths_bend = hs_side * hs_wk * smoothstep(0.06, 1.10, hs_wh) * 0.28;\n"
                             "\t\t\t}\n"
                             "\t\t\tworld_pos.xz += hs_wcr * (hs_sw + hs_bend);\n"
-                            "\t\t} else {\n"
-                            "\t\t\tfloat hs_b2 = smoothstep(1.00, 3.80, hs_wh);\n"
+                            "\t\t} else if (HS_FOLIAGE_CLS < 2.5) {\n"
+                            "\t\t\tfloat hs_b2 = smoothstep(1.35, 4.20, hs_wh);\n"
                             "\t\t\tfloat hs_sw2 = hs_wbz * (hs_b2 * hs_b2) * clamp(HS_WIND_PARAMS.y, 0.0, 1.5) * (0.18 + 0.025 * min(hs_wh, 8.0));\n"
                             "\t\t\tworld_pos.xz += hs_wcr * hs_sw2;\n"
+                            "\t\t} else {\n"
+                            "\t\t\tfloat hs_bw = smoothstep(0.18, 1.45, hs_wh);\n"
+                            "\t\t\tfloat hs_sw3 = hs_wbz * hs_bw * clamp(HS_WIND_PARAMS.y, 0.0, 1.5) * 0.058;\n"
+                            "\t\t\tfloat hs_bend3 = 0.0;\n"
+                            "\t\t\tif (HS_WIND_PARAMS.w > 0.5 && HS_WIND_PARAMS.z > 0.001) {\n"
+                            "\t\t\t\tvec2 hs_wdp = hs_wa - HS_WIND_PLAYER.xy;\n"
+                            "\t\t\t\tfloat hs_wpd = length(hs_wdp);\n"
+                            "\t\t\t\tfloat hs_wk = (1.0 - smoothstep(0.25, 1.80, hs_wpd)) * clamp(HS_WIND_PARAMS.z, 0.0, 1.5);\n"
+                            "\t\t\t\tfloat hs_side = clamp(dot(hs_wdp, hs_wcr) / 0.85, -1.0, 1.0);\n"
+                            "\t\t\t\ths_bend3 = hs_side * hs_wk * hs_bw * 0.085;\n"
+                            "\t\t\t}\n"
+                            "\t\t\tworld_pos.xz += hs_wcr * (hs_sw3 + hs_bend3);\n"
                             "\t\t}\n"
                             "\t\tPS_POS = world_pos.xyz;\n"
                             "#ifdef SKINNED\n"
@@ -7341,17 +7550,30 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                 if (posSk != std::string::npos) {
                     static constexpr const char* kSkinProj =
                         "vec4 hs_swp = mat * vec4(POSITION, 1.0);\n"
-                        "\tHS_SHAD_H = clamp(hs_swp.y, 0.0, 7.5);\n"
+                        "\tHS_SHAD_H = clamp(hs_swp.y, 0.0, 10.5);\n"
                         "\tif (HS_HD2D_SHAD_PROJ.w > 0.5) {\n"
                         "\t\tvec2 hs_anch = fastanim_xform[3].xz;\n"
+                        "\t\tvec3 hs_m1 = fastanim_xform[1].xyz;\n"
+                        "\t\tvec2 hs_axis = normalize(fastanim_xform[0].xz + vec2(1e-6, 0.0));\n"
+                        "\t\tvec2 hs_castDir = normalize(HS_HD2D_SHAD_PROJ.xy + vec2(1e-6, 0.0));\n"
+                        "\t\tfloat hs_dy = max(hs_swp.y - fastanim_xform[3].y, 0.0);\n"
+                        "\t\tvec2 hs_tilt = (hs_m1.y > 0.20) ? (hs_m1.xz / max(hs_m1.y, 0.35)) : vec2(0.0);\n"
+                        "\t\tvec2 hs_pUp = hs_swp.xz - hs_tilt * hs_dy;\n"
+                        "\t\tfloat hs_lx = dot(hs_pUp - hs_anch, hs_axis);\n"
+                        "\t\tfloat hs_s = hs_axis.x * hs_castDir.y - hs_axis.y * hs_castDir.x;\n"
+                        "\t\tfloat hs_cross = abs(hs_s);\n"
+                        "\t\tfloat hs_wg = 1.0 - smoothstep(0.22, 0.75, hs_cross);\n"
+                        "\t\tvec2 hs_perp = (hs_s >= 0.0) ? vec2(hs_castDir.y, -hs_castDir.x) : vec2(-hs_castDir.y, hs_castDir.x);\n"
+                        "\t\tvec2 hs_b = normalize(mix(hs_axis, hs_perp, hs_wg) + vec2(1e-6, 0.0));\n"
+                        "\t\tvec2 hs_flat = hs_pUp + (hs_b - hs_axis) * hs_lx;\n"
                         "\t\tfloat hs_wt = HS_HD2D_SHAD_DYN.x;\n"
                         "\t\tfloat hs_ph = hs_anch.x * 0.29 + hs_anch.y * 0.21;\n"
                         "\t\tfloat hs_bz = sin(hs_wt * 1.15 + hs_ph + HS_SHAD_H * 0.14) * 0.65 + sin(hs_wt * 2.03 + hs_ph * 1.70 - HS_SHAD_H * 0.22) * 0.35;\n"
                         "\t\tfloat hs_sw0 = smoothstep(0.60, 3.60, HS_SHAD_H);\n"
                         "\t\tfloat hs_soff = hs_bz * (hs_sw0 * hs_sw0) * clamp(HS_HD2D_SHAD_DYN.y, 0.0, 1.5) * (0.28 + 0.06 * HS_SHAD_H);\n"
-                        "\t\tvec2 hs_perp = vec2(-HS_HD2D_SHAD_PROJ.y, HS_HD2D_SHAD_PROJ.x);\n"
-                        "\t\tvec2 hs_wvec = hs_perp * hs_soff + HS_HD2D_SHAD_PROJ.xy * (hs_soff * 0.35);\n"
-                        "\t\tvec4 hs_sgp = vec4(hs_swp.x + HS_HD2D_SHAD_PROJ.x * HS_SHAD_H * HS_HD2D_SHAD_PROJ.z + hs_wvec.x, 0.06, hs_swp.z + HS_HD2D_SHAD_PROJ.y * HS_SHAD_H * HS_HD2D_SHAD_PROJ.z + hs_wvec.y, 1.0);\n"
+                        "\t\tvec2 hs_wvec = hs_axis * hs_soff;\n"
+                        "\t\tvec2 hs_q = hs_flat + hs_castDir * (HS_SHAD_H * HS_HD2D_SHAD_PROJ.z) + hs_wvec;\n"
+                        "\t\tvec4 hs_sgp = vec4(hs_q.x, 0.06, hs_q.y, 1.0);\n"
                         "\t\tgl_Position = pv * hs_sgp;\n"
                         "\t} else {\n"
                         "\t\tgl_Position = pvw * vec4(POSITION, 1.0);\n"
@@ -7366,17 +7588,30 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                     if (posSemi != std::string::npos) {
                         static constexpr const char* kNsProj =
                             "vec4 hs_swp = MatrixW * vec4(POSITION.xyz, 1.0);\n"
-                            "    HS_SHAD_H = clamp(hs_swp.y, 0.0, 7.5);\n"
+                            "    HS_SHAD_H = clamp(hs_swp.y, 0.0, 10.5);\n"
                             "    if (HS_HD2D_SHAD_PROJ.w > 0.5) {\n"
                             "        vec2 hs_anch = MatrixW[3].xz;\n"
+                            "        vec3 hs_m1 = MatrixW[1].xyz;\n"
+                            "        vec2 hs_axis = normalize(MatrixW[0].xz + vec2(1e-6, 0.0));\n"
+                            "        vec2 hs_castDir = normalize(HS_HD2D_SHAD_PROJ.xy + vec2(1e-6, 0.0));\n"
+                            "        float hs_dy = max(hs_swp.y - MatrixW[3].y, 0.0);\n"
+                            "        vec2 hs_tilt = (hs_m1.y > 0.20) ? (hs_m1.xz / max(hs_m1.y, 0.35)) : vec2(0.0);\n"
+                            "        vec2 hs_pUp = hs_swp.xz - hs_tilt * hs_dy;\n"
+                            "        float hs_lx = dot(hs_pUp - hs_anch, hs_axis);\n"
+                            "        float hs_s = hs_axis.x * hs_castDir.y - hs_axis.y * hs_castDir.x;\n"
+                            "        float hs_cross = abs(hs_s);\n"
+                            "        float hs_wg = 1.0 - smoothstep(0.22, 0.75, hs_cross);\n"
+                            "        vec2 hs_perp = (hs_s >= 0.0) ? vec2(hs_castDir.y, -hs_castDir.x) : vec2(-hs_castDir.y, hs_castDir.x);\n"
+                            "        vec2 hs_b = normalize(mix(hs_axis, hs_perp, hs_wg) + vec2(1e-6, 0.0));\n"
+                            "        vec2 hs_flat = hs_pUp + (hs_b - hs_axis) * hs_lx;\n"
                             "        float hs_wt = HS_HD2D_SHAD_DYN.x;\n"
                             "        float hs_ph = hs_anch.x * 0.29 + hs_anch.y * 0.21;\n"
                             "        float hs_bz = sin(hs_wt * 1.15 + hs_ph + HS_SHAD_H * 0.14) * 0.65 + sin(hs_wt * 2.03 + hs_ph * 1.70 - HS_SHAD_H * 0.22) * 0.35;\n"
                             "        float hs_sw0 = smoothstep(0.60, 3.60, HS_SHAD_H);\n"
                             "        float hs_soff = hs_bz * (hs_sw0 * hs_sw0) * clamp(HS_HD2D_SHAD_DYN.y, 0.0, 1.5) * (0.28 + 0.06 * HS_SHAD_H);\n"
-                            "        vec2 hs_perp = vec2(-HS_HD2D_SHAD_PROJ.y, HS_HD2D_SHAD_PROJ.x);\n"
-                            "        vec2 hs_wvec = hs_perp * hs_soff + HS_HD2D_SHAD_PROJ.xy * (hs_soff * 0.35);\n"
-                            "        vec4 hs_sgp = vec4(hs_swp.x + HS_HD2D_SHAD_PROJ.x * HS_SHAD_H * HS_HD2D_SHAD_PROJ.z + hs_wvec.x, 0.06, hs_swp.z + HS_HD2D_SHAD_PROJ.y * HS_SHAD_H * HS_HD2D_SHAD_PROJ.z + hs_wvec.y, 1.0);\n"
+                            "        vec2 hs_wvec = hs_axis * hs_soff;\n"
+                            "        vec2 hs_q = hs_flat + hs_castDir * (HS_SHAD_H * HS_HD2D_SHAD_PROJ.z) + hs_wvec;\n"
+                            "        vec4 hs_sgp = vec4(hs_q.x, 0.06, hs_q.y, 1.0);\n"
                             "        gl_Position = (MatrixP * MatrixV) * hs_sgp;\n"
                             "    } else {\n"
                             "        mat4 mtxPVW = MatrixP * MatrixV * MatrixW;\n"
@@ -7443,9 +7678,8 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
             static constexpr const char* kBloomShadBody =
                 "if (HS_HD2D_SHAD_PROJ.w > 0.5) {\n"
                 "        float hs_hf = clamp(HS_HD2D_SHAD_DYN.z, 0.0, 1.0);\n"
-                "        float hs_hfade = mix(1.0, 1.0 - 0.62 * smoothstep(0.55, 5.80, HS_SHAD_H), hs_hf);\n"
-                "        float hs_root = smoothstep(0.01, 0.16, HS_SHAD_H);\n"
-                "        float hs_scov = smoothstep(0.16, 0.66, colour.a) * hs_root * hs_hfade;\n"
+                "        float hs_hfade = mix(1.0, 1.0 - 0.18 * smoothstep(2.50, 8.50, HS_SHAD_H), hs_hf);\n"
+                "        float hs_scov = clamp(colour.a, 0.0, 1.0) * hs_hfade;\n"
                 "        gl_FragColor = vec4(0.0, 0.0, hs_scov * 0.06, 0.0);\n"
                 "    } else {\n"
                 "        gl_FragColor.rgba = vec4(0.0, 0.0, 0.0, colour.a);\n"
@@ -7844,13 +8078,12 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                 "\t\t\t\tgl_FragColor = vec4(hs_rrgb * hs_ra, hs_ra);\n"
                 "\t\t\t} else {\n"
                 "\t\t\t\tfloat hs_hf = clamp(HS_HD2D_SHAD_DYN.z, 0.0, 1.0);\n"
-                "\t\t\t\tfloat hs_hfade = mix(1.0, 1.0 - 0.58 * smoothstep(0.60, 5.80, hs_sh), hs_hf);\n"
-                "\t\t\t\tfloat hs_root = smoothstep(0.01, 0.14, hs_sh);\n"
-                "\t\t\t\tfloat hs_cov = smoothstep(0.16, 0.66, hs_sa) * hs_root * hs_hfade * clamp(HS_LOCAL_METRES.x, 0.0, 1.0);\n"
-                "\t\t\t\tif (HS_SHADOW_BOUNDS.w > 0.5 && hs_cov < 0.08) { discard; }\n"
+                "\t\t\t\tfloat hs_hfade = mix(1.0, 1.0 - 0.18 * smoothstep(2.50, 8.50, hs_sh), hs_hf);\n"
+                "\t\t\t\tfloat hs_cov = clamp(hs_sa, 0.0, 1.0) * hs_hfade * clamp(HS_LOCAL_METRES.x, 0.0, 1.0);\n"
+                "\t\t\t\tif (HS_SHADOW_BOUNDS.w > 0.5 && hs_cov < 0.03) { discard; }\n"
                 "\t\t\t\tif (HS_SHADOW_PASS > 1.25) {\n"
                 "\t\t\t\t\tfloat hs_hn = clamp(hs_sh / 7.5, 0.0, 1.0);\n"
-                "\t\t\t\t\tgl_FragColor = vec4((1.0 - hs_hn) * step(0.05, hs_cov), hs_hn * step(0.12, hs_cov), 0.0, 1.0);\n"
+                "\t\t\t\t\tgl_FragColor = vec4(mix(0.08, 1.0, 1.0 - hs_hn) * step(0.02, hs_cov), hs_hn * step(0.06, hs_cov), 0.0, 1.0);\n"
                 "\t\t\t\t} else {\n"
                 "\t\t\t\t\tgl_FragColor = vec4(hs_cov, hs_cov, hs_cov, hs_cov);\n"
                 "\t\t\t\t}\n"
@@ -7941,12 +8174,19 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                 "\t\t\t\t\t\t\tfloat hs_uvs = HS_RECV_BOUNDS.z * 0.5;\n"
                 "\t\t\t\t\t\t\tvec2 hs_dp1 = hs_rperp * (((HS_RECV_BOUNDS.w > 1.5) ? 0.62 : 0.28) * hs_uvs);\n"
                 "\t\t\t\t\t\t\tvec2 hs_dp2 = (HS_RECV_BOUNDS.w > 1.5) ? (hs_rperp * (0.95 * hs_uvs)) : (hs_rdir * (0.22 * hs_uvs));\n"
-                "\t\t\t\t\t\t\tfloat hs_o0 = texture2D(HS_SHADOW_MASK, hs_ruv).r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv).g * 7.5 - hs_py);\n"
-                "\t\t\t\t\t\t\tfloat hs_o1 = texture2D(HS_SHADOW_MASK, hs_ruv + hs_dp1).r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv + hs_dp1).g * 7.5 - hs_py);\n"
-                "\t\t\t\t\t\t\tfloat hs_o2 = texture2D(HS_SHADOW_MASK, hs_ruv - hs_dp1).r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv - hs_dp1).g * 7.5 - hs_py);\n"
-                "\t\t\t\t\t\t\tfloat hs_o3 = texture2D(HS_SHADOW_MASK, hs_ruv + hs_dp2).r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv + hs_dp2).g * 7.5 - hs_py);\n"
-                "\t\t\t\t\t\t\tfloat hs_o4 = texture2D(HS_SHADOW_MASK, hs_ruv - hs_dp2).r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv - hs_dp2).g * 7.5 - hs_py);\n"
-                "\t\t\t\t\t\t\ths_occ = (HS_RECV_BOUNDS.w > 1.5) ? max(hs_o0, max((hs_o1 + hs_o2) * 0.50, min(hs_o3, hs_o4))) : (hs_o0 * 0.40 + (hs_o1 + hs_o2 + hs_o3 + hs_o4) * 0.15);\n"
+                "\t\t\t\t\t\t\tfloat hs_m0 = texture2D(HS_SHADOW_MASK, hs_ruv).r;\n"
+                "\t\t\t\t\t\t\tfloat hs_m1 = texture2D(HS_SHADOW_MASK, hs_ruv + hs_dp1).r;\n"
+                "\t\t\t\t\t\t\tfloat hs_m2 = texture2D(HS_SHADOW_MASK, hs_ruv - hs_dp1).r;\n"
+                "\t\t\t\t\t\t\tfloat hs_m3 = texture2D(HS_SHADOW_MASK, hs_ruv + hs_dp2).r;\n"
+                "\t\t\t\t\t\t\tfloat hs_m4 = texture2D(HS_SHADOW_MASK, hs_ruv - hs_dp2).r;\n"
+                "\t\t\t\t\t\t\tif (max(hs_m0, max(max(hs_m1, hs_m2), max(hs_m3, hs_m4))) > 0.004) {\n"
+                "\t\t\t\t\t\t\t\tfloat hs_o0 = 0.0; if (hs_m0 > 0.004) hs_o0 = hs_m0 * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv).g * 7.5 - hs_py);\n"
+                "\t\t\t\t\t\t\t\tfloat hs_o1 = 0.0; if (hs_m1 > 0.004) hs_o1 = hs_m1 * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv + hs_dp1).g * 7.5 - hs_py);\n"
+                "\t\t\t\t\t\t\t\tfloat hs_o2 = 0.0; if (hs_m2 > 0.004) hs_o2 = hs_m2 * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv - hs_dp1).g * 7.5 - hs_py);\n"
+                "\t\t\t\t\t\t\t\tfloat hs_o3 = 0.0; if (hs_m3 > 0.004) hs_o3 = hs_m3 * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv + hs_dp2).g * 7.5 - hs_py);\n"
+                "\t\t\t\t\t\t\t\tfloat hs_o4 = 0.0; if (hs_m4 > 0.004) hs_o4 = hs_m4 * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv - hs_dp2).g * 7.5 - hs_py);\n"
+                "\t\t\t\t\t\t\t\ths_occ = (HS_RECV_BOUNDS.w > 1.5) ? max(hs_o0, max((hs_o1 + hs_o2) * 0.50, min(hs_o3, hs_o4))) : (hs_o0 * 0.40 + (hs_o1 + hs_o2 + hs_o3 + hs_o4) * 0.15);\n"
+                "\t\t\t\t\t\t\t}\n"
                 "\t\t\t\t\t\t}\n"
                 "\t\t\t\t\t\tfloat hs_rstr = clamp(hs_occ, 0.0, 1.0) * hs_rin * clamp(HS_RECV_TINT.a, 0.0, 1.0);\n"
                 "\t\t\t\t\t\ths_res *= mix(vec3(1.0), clamp(HS_RECV_TINT.rgb, vec3(0.0), vec3(1.0)), clamp(hs_rstr * hs_ink, 0.0, 1.0));\n"
@@ -8142,6 +8382,7 @@ static thread_local int32_t  tl_unpackRowLength   = 0;
 static thread_local int32_t  tl_unpackSkipRows    = 0;
 static thread_local int32_t  tl_unpackSkipPixels  = 0;
 static thread_local uint32_t tl_boundUnpackPbo    = 0u;
+static thread_local bool     tl_unpackStateValid  = false;
 static thread_local std::unordered_map<uint32_t, uint8_t>       tl_hauntShaders;
 static thread_local std::unordered_map<uint32_t, uint8_t>       tl_hauntProgs;
 // Look Matcher RenderThread shader/program role map: 1=COLOURCUBE, 2=UI/Font, 3=HS_VISUAL_FINAL
@@ -8907,6 +9148,8 @@ struct WorldProgInfo {
     int32_t       locSampler0      = -1;
     int32_t       locSampler1      = -1;
     int32_t       locSampler5      = -1;
+    int32_t       locSamplers[6]   = {-1, -1, -1, -1, -1, -1};
+    uint8_t       samplerUnits[6]  = {0u, 1u, 2u, 3u, 4u, 5u};
     uint8_t       samplerUnit0     = 0u;
     uint8_t       samplerUnit1     = 1u;
     uint8_t       samplerUnit5     = 5u;
@@ -8914,6 +9157,8 @@ struct WorldProgInfo {
     int32_t       locShadowBounds     = -1;
     int32_t       locShadowCamR       = -1;
     int32_t       locShadowPt         = -1;
+    int32_t       locShadowRoot       = -1;
+    int32_t       locShadowTilt       = -1;
     int32_t       locShadowMask       = -1;
     int32_t       locShadowHeight     = -1;
     int32_t       locRecvBounds       = -1;
@@ -8953,6 +9198,39 @@ struct WorldProgInfo {
 };
 
 static thread_local hs_world_shadow::WorldShadowEngine   tl_worldShadow;
+static inline bool ResolveValidatedEntityRoot(const float* mat, bool isSkinned,
+                                              const hs_world_shadow::WorldShadowEngine& ws,
+                                              float outRoot[4]) noexcept {
+    if (!mat || !outRoot) return false;
+    outRoot[0] = mat[12]; outRoot[1] = mat[13]; outRoot[2] = mat[14]; outRoot[3] = -1.0f;
+    if (!std::isfinite(mat[12]) || !std::isfinite(mat[13]) || !std::isfinite(mat[14])) return false;
+    if (isSkinned) {
+        outRoot[3] = 0.0f;
+        if (tl_curAnimRoot.valid) {
+            const float dx = mat[12] - tl_curAnimRoot.rx;
+            const float dy = mat[13] - tl_curAnimRoot.ry;
+            const float dz = mat[14] - tl_curAnimRoot.rz;
+            if ((dx * dx + dy * dy + dz * dz) < 64.0f)
+                outRoot[3] = static_cast<float>(tl_curAnimRoot.orient);
+        }
+        return true;
+    }
+    const float symY = std::max(mat[13], 0.0f);
+    const float symFootX = mat[12] - ws.CamTiltX() * symY;
+    const float symFootZ = mat[14] - ws.CamTiltZ() * symY;
+    const uint64_t frameGen = static_cast<uint64_t>(g_rtSwapSeq.load(std::memory_order_acquire));
+    if (tl_curAnimRoot.valid && tl_curAnimRoot.frameGen == frameGen) {
+        const float dx = symFootX - tl_curAnimRoot.rx;
+        const float dz = symFootZ - tl_curAnimRoot.rz;
+        if (dx * dx + dz * dz <= 64.0f) {
+            outRoot[0] = tl_curAnimRoot.rx; outRoot[1] = tl_curAnimRoot.ry;
+            outRoot[2] = tl_curAnimRoot.rz; outRoot[3] = static_cast<float>(tl_curAnimRoot.orient);
+            return true;
+        }
+    }
+    outRoot[0] = symFootX; outRoot[1] = 0.0f; outRoot[2] = symFootZ; outRoot[3] = 3.0f;
+    return true;
+}
 static thread_local hs_water_refl::WaterReflectionEngine tl_waterRefl;
 static thread_local hs_combat::CombatVfxRenderer         tl_combatVfx;
 static thread_local uint32_t                             tl_wsOpsGen = 0;
@@ -9334,9 +9612,9 @@ static inline const hs_world_shadow::ShadowConfig& GetCachedShadowConfig() {
     const int   curFps   = g_currentFps.load(std::memory_order_relaxed);
     static thread_local bool tl_fastEntityRecv1Tap = false;
     if (!tl_fastEntityRecv1Tap) {
-        if (emaGpuMs > 4.5f || curFps >= 144) tl_fastEntityRecv1Tap = true;
+        if (emaGpuMs > 4.5f) tl_fastEntityRecv1Tap = true;
     } else {
-        if (emaGpuMs < 3.5f && curFps < 120) tl_fastEntityRecv1Tap = false;
+        if (emaGpuMs < 3.5f) tl_fastEntityRecv1Tap = false;
     }
     // Zero-compromise visual quality: ALWAYS full 12-tap rotated Poisson shadows & 2048x2048 ShadowVis!
     // Single-FBO deferred unbatched replay makes full quality run at full 240 FPS without quality cuts.
@@ -9361,6 +9639,11 @@ static inline const hs_world_shadow::ShadowConfig& GetCachedShadowConfig() {
     tl_cachedShadowCfg.temporalStride        = tl_shadowStrideThisFrame;
     tl_cachedShadowCfg.fastEntityReceive1Tap = tl_fastEntityRecv1Tap;
     tl_cachedShadowCfg.fastComposite5Tap     = false;
+    const bool giL2Active = g_giMode.load(std::memory_order_relaxed) >= 2 &&
+                            g_giStrength.load(std::memory_order_relaxed) > 0.001f;
+    tl_cachedShadowCfg.needShadowHeight = tl_cachedShadowCfg.entityRecv > 0.001f ||
+        tl_cachedShadowCfg.canopyStrength > 0.001f || giL2Active ||
+        (tl_cachedShadowCfg.soft > 0.03f && tl_cachedShadowCfg.dirStrength > 0.001f);
     return tl_cachedShadowCfg;
 }
 
@@ -9453,7 +9736,11 @@ static inline void SyncWorldShadowEngine() {
         if (isNat) {
             ops.glMultiDrawElementsBaseVertex = reinterpret_cast<hs_world_shadow::GlShadowOps::MultiDrawElementsBaseVertex_t>(
                 g_wglRt.ResolveGlProc("glMultiDrawElementsBaseVertex"));
+            ops.glDrawBuffers = reinterpret_cast<hs_world_shadow::GlShadowOps::DrawBuffers_t>(
+                g_wglRt.ResolveGlProc("glDrawBuffers"));
         }
+        ops.glScissor                  = g_origGlScissor ? g_origGlScissor :
+            (isNat ? reinterpret_cast<hs_world_shadow::GlShadowOps::Scissor_t>(g_wglRt.ResolveGlProc("glScissor")) : nullptr);
         ops.glBindBufferBase           = g_fnGlBindBufferBase;
         ops.glViewport                 = g_origGlViewport;
         ops.glClearColor               = g_origGlClearColor;
@@ -9716,6 +10003,9 @@ static inline void SyncWorldGiEngine() {
         ops.glDepthMask                = g_origGlDepthMask;
         ops.glColorMask                = g_origGlColorMask;
         ops.glGetIntegerv              = g_fnGlGetIntegerv;
+        ops.glGetIntegeri_v            = reinterpret_cast<decltype(ops.glGetIntegeri_v)>(g_wglRt.ResolveGlProc("glGetIntegeri_v"));
+        ops.glGetInteger64i_v          = reinterpret_cast<decltype(ops.glGetInteger64i_v)>(g_wglRt.ResolveGlProc("glGetInteger64i_v"));
+        ops.glBindBufferRange          = reinterpret_cast<decltype(ops.glBindBufferRange)>(g_wglRt.ResolveGlProc("glBindBufferRange"));
         ops.glDispatchCompute          = g_fnGlDispatchCompute;
         ops.glMemoryBarrier            = g_fnGlMemoryBarrier;
         ops.glBindImageTexture         = g_fnGlBindImageTexture;
@@ -9798,9 +10088,10 @@ static inline void EnsureWorldGiL2Composite() {
         }
     }
 
+    const bool glCacheOk = IsGlCacheOperational();
     const bool ran = tl_worldGi.RunL2WorldGround(
         primaryFbo, tl_curVp, tl_worldShadow.CurPV(), camX, camZ,
-        shTex, shBounds, gcfg, a0, sampleTimer);
+        shTex, shBounds, tl_worldShadow.ShadowContentGen(), gcfg, a0, sampleTimer, &GetSyncedGlCache(), glCacheOk, glCacheOk);
     if (ran) {
         tl_glCache.ResetBindingsOnly();
         ClearLazyBatchBindings();
@@ -9843,7 +10134,8 @@ static inline void RunGiPreUiIfNeeded(bool fromSwap = false) {
     const auto a0 = BuildGiSavedAttrib0();
     const auto& gcfg = GetCachedGiConfig();
 
-    const bool ran = tl_worldGi.RunL1PreUi(targetFbo, targetW, targetH, gcfg, a0, sampleTimer);
+    const bool glCacheOk = IsGlCacheOperational();
+    const bool ran = tl_worldGi.RunL1PreUi(targetFbo, targetW, targetH, gcfg, a0, sampleTimer, &GetSyncedGlCache(), glCacheOk, glCacheOk);
     if (ran) {
         tl_glCache.ResetBindingsOnly();
         ClearLazyBatchBindings();
@@ -9920,7 +10212,20 @@ static inline void RunGpuClarityPreUiIfNeeded(bool fromSwap = false) {
 
     hs_gpu_clarity::KnownGlState known{};
     known.drawFbo = static_cast<int32_t>(curActualFbo);
-    known.readFbo = static_cast<int32_t>(curActualFbo);
+    known.readFbo = static_cast<int32_t>(tl_curReadFbo);
+    if (g_nativeGlActive.load(std::memory_order_acquire) && g_fnGlGetIntegeri_v) {
+        int32_t imageState[6] = { -1, -1, -1, -1, -1, -1 };
+        constexpr uint32_t kImageStateNames[6] = {
+            0x8F3Au, 0x8F3Bu, 0x8F3Cu, 0x8F3Du, 0x8F3Eu, 0x906Eu
+        };
+        for (uint32_t i = 0; i < 6u; ++i) g_fnGlGetIntegeri_v(kImageStateNames[i], 0u, &imageState[i]);
+        known.image0Binding = imageState[0];
+        known.image0Level = imageState[1];
+        known.image0Layered = imageState[2];
+        known.image0Layer = imageState[3];
+        known.image0Access = imageState[4];
+        known.image0Format = imageState[5];
+    }
     if (IsGlCacheOperational()) {
         const auto& glc = GetSyncedGlCache();
         if (glc.curProgram != hs_gl_cache::kInvalidId) {
@@ -10199,10 +10504,10 @@ static inline void FlushDeferredWorldShadowsIfPending() {
     };
 
     if (hasShU) {
-        uint32_t pArr[8]{};
+        uint32_t pArr[32]{};
         uint32_t pCnt = 0u;
         const int64_t t0 = IsRtWorldXrayActive() ? NowQpc() : 0;
-        tl_worldShadow.FlushDeferredUnbatchedShadows(GetCachedShadowConfig(), saved, glc, pArr, 8u, &pCnt);
+        tl_worldShadow.FlushDeferredUnbatchedShadows(GetCachedShadowConfig(), saved, glc, pArr, 32u, &pCnt);
         if (t0 != 0) {
             const int64_t t1 = NowQpc();
             if (t1 > t0) tl_rtShUnbQpc += (t1 - t0);
@@ -10211,10 +10516,10 @@ static inline void FlushDeferredWorldShadowsIfPending() {
     }
 
     if (hasRfU) {
-        uint32_t pArr[8]{};
+        uint32_t pArr[32]{};
         uint32_t pCnt = 0u;
         const int64_t t0 = IsRtWorldXrayActive() ? NowQpc() : 0;
-        tl_waterRefl.FlushDeferredUnbatchedRefl(GetCachedWaterReflConfig(), saved, glc, pArr, 8u, &pCnt);
+        tl_waterRefl.FlushDeferredUnbatchedRefl(GetCachedWaterReflConfig(), saved, glc, pArr, 32u, &pCnt);
         if (t0 != 0) {
             const int64_t t1 = NowQpc();
             if (t1 > t0) tl_rtReflUnbQpc += (t1 - t0);
@@ -10280,7 +10585,8 @@ static inline bool TryRecordDeferredUnbDraw(const RtHotTlsPointers& tls,
                                             bool mirrorShadow,
                                             bool mirrorRefl,
                                             float entityWx,
-                                            float entityWz) noexcept {
+                                            float entityWz,
+                                            const float* entityRoot) noexcept {
     if (!wp || !wp->canDeferUnbShadow || !wp->hasMatrixW || !g_origGlUniform3fv) return false;
     hs_sprite_batch::AttribState a0{}, a1{}, a2{}, a3{};
     bool a0En = false, a1En = false, a2En = false, a3En = false;
@@ -10302,6 +10608,8 @@ static inline bool TryRecordDeferredUnbDraw(const RtHotTlsPointers& tls,
     d.locShadowBounds = wp->locShadowBounds;
     d.locShadowCamR   = wp->locShadowCamR;
     d.locShadowPt     = wp->locShadowPt;
+    d.locShadowRoot   = wp->locShadowRoot;
+    d.locShadowTilt   = wp->locShadowTilt;
     d.vboId           = tls.sb->BoundArrayBuf();
     d.iboId           = isIndexed ? tls.sb->BoundElemBuf() : 0u;
     d.attr0.buffer     = a0.buffer;
@@ -10320,13 +10628,11 @@ static inline bool TryRecordDeferredUnbDraw(const RtHotTlsPointers& tls,
     d.attr1.pointer    = a1.pointer;
     d.attr1.valid      = a1.valid;
     d.attr1.enabled    = a1En;
-    d.texUnit0        = wp->samplerUnit0;
-    d.texUnit1        = wp->samplerUnit1;
-    d.texUnit5        = wp->samplerUnit5;
     d.isIndexed       = isIndexed ? 1u : 0u;
-    d.tex0            = (d.texUnit0 < 32u) ? tl_boundTex2d[d.texUnit0] : 0u;
-    d.tex1            = (d.texUnit1 < 32u) ? tl_boundTex2d[d.texUnit1] : 0u;
-    d.tex5            = (wp->locSampler5 >= 0 && d.texUnit5 < 32u) ? tl_boundTex2d[d.texUnit5] : 0u;
+    for (uint32_t si = 0; si < 6u; ++si) {
+        d.texUnits[si] = wp->samplerUnits[si];
+        d.tex[si] = d.texUnits[si] < 32u ? tl_boundTex2d[d.texUnits[si]] : 0u;
+    }
     d.mode            = mode;
     d.first           = first;
     d.count           = count;
@@ -10350,8 +10656,8 @@ static inline bool TryRecordDeferredUnbDraw(const RtHotTlsPointers& tls,
         d.hasOceanBlend = 1u;
     }
     d.foliageCls = (wp->lastFoliageCls >= 0.0f) ? wp->lastFoliageCls : 0.0f;
-    d.entityWx   = entityWx;
-    d.entityWz   = entityWz;
+    if (entityRoot) std::memcpy(d.entityRoot, entityRoot, sizeof(d.entityRoot));
+    else { d.entityRoot[0] = entityWx; d.entityRoot[1] = 0.0f; d.entityRoot[2] = entityWz; d.entityRoot[3] = 3.0f; }
 
     if (mirrorShadow) {
         tls.ws->RecordUnbatchedShadowDraw(d);
@@ -10527,7 +10833,8 @@ static __declspec(noinline) void ApplyDrawFrameShadowHints(const RtHotTlsPointer
     }
     const auto& ws = *tls.ws;
     tls.sb->SetShadowHints(fc.scfg->skipNightmare, ws.HasCamRight(),
-                           ws.CamRightX(), ws.CamRightZ(), fc.scfg->minHeight);
+                           ws.CamRightX(), ws.CamRightZ(), fc.scfg->minHeight,
+                           ws.HasCamTilt(), ws.CamTiltX(), ws.CamTiltZ());
     float crX = 0.70710678f, crZ = -0.70710678f;
     ResolveWindCamRight(crX, crZ);
     fc.windCamRightX = crX;
@@ -10950,6 +11257,11 @@ static __declspec(noinline) void SyncSpriteBatcherSlow(uint32_t gen) {
         ops.glDrawElements             = g_origGlDrawElements;
         ops.glDrawElementsBaseVertex   = g_fnGlDrawElementsBaseVertex;
         ops.glGetIntegerv              = g_fnGlGetIntegerv;
+        ops.glGetIntegeri_v            = g_nativeGlActive.load(std::memory_order_acquire)
+            ? reinterpret_cast<hs_sprite_batch::GlBatchOps::GetIntegeri_v_t>(g_wglRt.ResolveGlProc("glGetIntegeri_v"))
+            : nullptr;
+        ops.glBlendFuncSeparate        = g_fnGlBlendFuncSeparate;
+        ops.glBlendEquationSeparate    = g_fnGlBlendEquationSeparate;
         ops.glGetBufferParameteriv     = g_fnGlGetBufferParameteriv;
         ops.glGetBufferSubData         = g_fnGlGetBufferSubData;
         ops.onPostFlushRestore         = &OnSpriteBatchPostFlush;
@@ -10978,6 +11290,7 @@ static __declspec(noinline) void SyncSpriteBatcherSlow(uint32_t gen) {
         g_elasticGpuRingIndices.load(std::memory_order_relaxed),
         g_elasticGpuRingInsts.load(std::memory_order_relaxed));
     sb.SetDeferHostRestore(IsGlCacheOperational());
+    sb.SetCanaryStrictMode(g_optSpriteBatch.load(std::memory_order_relaxed));
     const bool want = g_spriteBatchActive.load(std::memory_order_acquire) &&
                       g_optSpriteBatch.load(std::memory_order_relaxed);
     if (sb.IsEnabled() != want) {
@@ -11115,8 +11428,11 @@ static inline void SyncUiBatcher() {
     }
     const bool want = g_spriteBatchActive.load(std::memory_order_acquire) &&
                       g_optSpriteBatch.load(std::memory_order_relaxed);
-    if (tl_uiBatcher.IsEnabled() != want) {
-        tl_uiBatcher.SetEnabled(want);
+    const bool storageReady = !want || tl_uiBatcher.EnsureStorage();
+    if (want && !storageReady) LogMsg("[UI_BATCH] storage prewarm failed; retaining vanilla UI path");
+    const bool effectiveWant = want && storageReady;
+    if (tl_uiBatcher.IsEnabled() != effectiveWant) {
+        tl_uiBatcher.SetEnabled(effectiveWant);
     }
 }
 
@@ -11728,6 +12044,7 @@ static uint32_t WINAPI HookEglMakeCurrent(void* dpy, void* draw, void* read, voi
             tl_unpackSkipRows    = 0;
             tl_unpackSkipPixels  = 0;
             tl_boundUnpackPbo    = 0u;
+            tl_unpackStateValid  = false;
             if (prevCtx != nullptr) {
                 SaveActiveContextProgTables(prevCtx);
             }
@@ -11756,6 +12073,19 @@ static uint32_t WINAPI HookEglMakeCurrent(void* dpy, void* draw, void* read, voi
                 g_hd2dStateGen.fetch_add(1, std::memory_order_release);
             }
             if (ctx != nullptr && g_fnGlGetIntegerv) {
+                int32_t unpackPbo = 0, unpackAlignment = 4, unpackRowLength = 0;
+                int32_t unpackSkipRows = 0, unpackSkipPixels = 0;
+                g_fnGlGetIntegerv(0x88EFu /* GL_PIXEL_UNPACK_BUFFER_BINDING */, &unpackPbo);
+                g_fnGlGetIntegerv(0x0CF5u /* GL_UNPACK_ALIGNMENT */, &unpackAlignment);
+                g_fnGlGetIntegerv(0x0CF2u /* GL_UNPACK_ROW_LENGTH */, &unpackRowLength);
+                g_fnGlGetIntegerv(0x0CF3u /* GL_UNPACK_SKIP_ROWS */, &unpackSkipRows);
+                g_fnGlGetIntegerv(0x0CF4u /* GL_UNPACK_SKIP_PIXELS */, &unpackSkipPixels);
+                tl_boundUnpackPbo = unpackPbo > 0 ? static_cast<uint32_t>(unpackPbo) : 0u;
+                tl_unpackAlignment = unpackAlignment;
+                tl_unpackRowLength = unpackRowLength;
+                tl_unpackSkipRows = unpackSkipRows;
+                tl_unpackSkipPixels = unpackSkipPixels;
+                tl_unpackStateValid = true;
                 int32_t drvFbo = 0;
                 g_fnGlGetIntegerv(0x8CA6u /* GL_FRAMEBUFFER_BINDING */, &drvFbo);
                 const uint32_t offFbo = GetDxgiFlip().OffscreenFbo();
@@ -11808,6 +12138,7 @@ static uint32_t WINAPI HookEglMakeCurrent(void* dpy, void* draw, void* read, voi
 }
 
 static uint32_t WINAPI HookEglSwapBuffers(void* dpy, void* surface) {
+    tl_curAnimRoot.valid = false;
     RegisterRenderThreadForHitchSampler();
     RenderWorkPhaseScope phaseScope(6u);
     FlushSpriteBatchIfPending(hs_sprite_batch::FlushReason::End);
@@ -11887,7 +12218,20 @@ static uint32_t WINAPI HookEglSwapBuffers(void* dpy, void* surface) {
         auto& flip = GetDxgiFlip();
         if (flip.IsActive()) {
             const int32_t interval = g_pendingSwapInterval.load(std::memory_order_relaxed);
-            rc = flip.Present(interval) ? 1u : 0u;
+            hs_dxgi_flip::KnownPresentGlState known{};
+            if (IsGlCacheOperational() && g_nativeIatBound.load(std::memory_order_acquire) &&
+                tl_glCache.curContext != nullptr) {
+                if (tl_curReadFbo != 0u && tl_curBoundFbo != 0u) {
+                    known.fboValid = true;
+                    known.readFbo = tl_curReadFbo;
+                    known.drawFbo = tl_curBoundFbo;
+                }
+                if (tl_glCache.caps[3] >= 0) {
+                    known.scissorValid = true;
+                    known.scissorEnabled = tl_glCache.caps[3] != 0;
+                }
+            }
+            rc = flip.Present(interval, known) ? 1u : 0u;
         } else {
             rc = (g_wglRt.pSwapBuffers && g_nativeGameHdc && g_wglRt.pSwapBuffers(g_nativeGameHdc)) ? 1u : 0u;
         }
@@ -11924,6 +12268,12 @@ static uint32_t WINAPI HookEglSwapBuffers(void* dpy, void* surface) {
         } else if (g_vbPool.HasEntries()) {
             g_vbPool.ResetAndRelease(true);
         }
+    }
+    g_elasticSafeFrameObserved.store(true, std::memory_order_release);
+    if (g_elasticTrimPending.exchange(false, std::memory_order_acq_rel) &&
+        g_vbPoolHooked.load(std::memory_order_acquire) &&
+        g_optVbPool.load(std::memory_order_relaxed)) {
+        g_vbPool.TrimExcessReady(8u);
     }
     return rc;
 }
@@ -12442,6 +12792,10 @@ static void WINAPI HookGlUniform1i(int32_t location, int32_t x) {
     }
     EnsureUiDstProgramBoundAndSyncCache();
     if (tl_curWorldProg && location >= 0 && x >= 0 && x < 32) {
+        for (uint32_t si = 0; si < 6u; ++si) {
+            if (location == tl_curWorldProg->locSamplers[si])
+                tl_curWorldProg->samplerUnits[si] = static_cast<uint8_t>(x);
+        }
         if (location == tl_curWorldProg->locSampler0)      tl_curWorldProg->samplerUnit0 = static_cast<uint8_t>(x);
         else if (location == tl_curWorldProg->locSampler1) tl_curWorldProg->samplerUnit1 = static_cast<uint8_t>(x);
         else if (location == tl_curWorldProg->locSampler5) tl_curWorldProg->samplerUnit5 = static_cast<uint8_t>(x);
@@ -12847,12 +13201,18 @@ static inline bool TryHandleSpriteBatchDraw(const RtHotTlsPointers& tls,
     if (!fc.valid) {
         RefreshDrawFrameCache(tls);
     }
+    float batchEntityRoot[4] = {0.0f, 0.0f, 0.0f, -1.0f};
+    const float* batchEntityRootPtr = nullptr;
+    if (const float* matrixW = tls.sb->CurrentMatrixW()) {
+        if (ResolveValidatedEntityRoot(matrixW, false, *tls.ws, batchEntityRoot))
+            batchEntityRootPtr = batchEntityRoot;
+    }
     if (fc.isBloomProg && tl_bloomLegacyShadowActive) {
         return false;
     }
     if (!fc.anyFx) {
         const int64_t sbT0 = IsRtWorldXrayActive() ? NowQpc() : 0;
-        const bool batched = dispatchBatch(0u, 0.0f, 0.0f);
+        const bool batched = dispatchBatch(0u, 0.0f, 0.0f, batchEntityRootPtr);
         if (sbT0 != 0) {
             const int64_t sbT1 = NowQpc();
             if (sbT1 > sbT0) tl_rtSbTryQpc += (sbT1 - sbT0);
@@ -12888,7 +13248,7 @@ static inline bool TryHandleSpriteBatchDraw(const RtHotTlsPointers& tls,
         }
     }
     const int64_t sbT0 = IsRtWorldXrayActive() ? NowQpc() : 0;
-    const bool batched = dispatchBatch(fCls, swayBase, wakeBase);
+    const bool batched = dispatchBatch(fCls, swayBase, wakeBase, batchEntityRootPtr);
     if (sbT0 != 0) {
         const int64_t sbT1 = NowQpc();
         if (sbT1 > sbT0) tl_rtSbTryQpc += (sbT1 - sbT0);
@@ -13081,6 +13441,7 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
     SyncSpriteBatcher();
     if (tl_curWorldProg) {
         if (tl_curWorldProg->role == WorldProgRole::Ground) {
+            tl_curAnimRoot.valid = false;
             tls.ws->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.cvfx->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.wr->OnGroundDraw(tl_curBoundFbo, tl_curVp);
@@ -13088,6 +13449,7 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
                 SyncWaterReflUniforms(false);
             }
         } else if (tl_curWorldProg->role == WorldProgRole::Ocean) {
+            tl_curAnimRoot.valid = false;
             tls.ws->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.cvfx->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.wr->OnOceanDraw(tl_curBoundFbo, tl_curVp);
@@ -13100,8 +13462,8 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
             RecordStencilBypassDraw(tls, (count > 0) ? static_cast<uint32_t>(count) : 0u);
         } else if (TryHandleSpriteBatchDraw(
                 tls,
-                [&](uint8_t fCls, float swayBase, float wakeBase) {
-                    return sb.TryBatchDrawArrays(mode, first, count, fCls, swayBase, wakeBase);
+                [&](uint8_t fCls, float swayBase, float wakeBase, const float* entityRoot) {
+                    return sb.TryBatchDrawArrays(mode, first, count, fCls, swayBase, wakeBase, entityRoot);
                 },
                 "DA", mode, first, count)) {
             return;
@@ -13122,6 +13484,7 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
     bool mirrorShadow = false;
     bool mirrorRefl   = false;
     float mirrorEntX = 0.0f, mirrorEntZ = 0.0f;
+    float entityRoot[4] = {0.0f, 0.0f, 0.0f, -1.0f};
     if (tl_curWorldProg && tl_curWorldProg->canCastShadow) {
         auto& fc = tl_drawFrameCache;
         if (!fc.valid) {
@@ -13133,6 +13496,7 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
             ? (tl_curWorldProg->hasXform ? tl_curWorldProg->lastXform : nullptr)
             : (tl_curWorldProg->hasMatrixW ? tl_curWorldProg->lastMatrixW : nullptr);
         const bool isStand = (mat != nullptr) && hs_world_shadow::IsStandingMatrix(mat);
+        const bool hasEntityRoot = ResolveValidatedEntityRoot(mat, tl_curWorldProg->isSkinned, *tls.ws, entityRoot);
         if (tl_curWorldProg->locFoliageCls >= 0 && g_origGlUniform1f) {
             // Hard-exclude skinned & haunted programs (players, mobs, bosses) from foliage deformation!
             const float wantCls = (isStand && !tl_curWorldProg->isSkinned && !tl_curWorldProg->isHaunted &&
@@ -13154,10 +13518,11 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
                     tls.ws->IsInsideWorldPass(tl_curBoundFbo) &&
                     tl_curWorldProg->lastParamsY <= 0.35f &&
                     (!scfg.skipNightmare || tl_curWorldProg->lastColorAlpha >= 0.72f) &&
-                    tls.ws->IsEntityInsideUnbatchedShadowBox(mat[12], mat[14])) {
+                    hasEntityRoot && entityRoot[3] != 1.0f && entityRoot[3] != 2.0f &&
+                    tls.ws->IsEntityInsideUnbatchedShadowBox(entityRoot[0], entityRoot[2], scfg.stretch)) {
                     mirrorShadow = true;
-                    mirrorEntX   = mat[12];
-                    mirrorEntZ   = mat[14];
+                    mirrorEntX   = entityRoot[0];
+                    mirrorEntZ   = entityRoot[2];
                 }
             }
             EnsureWorldGiL2Composite();
@@ -13201,7 +13566,7 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
         if ((mirrorShadow || mirrorRefl) && tl_curWorldProg) {
             const bool deferred = TryRecordDeferredUnbDraw(
                 tls, tl_curWorldProg, false, mode, first, count, 0u, nullptr,
-                mirrorShadow, mirrorRefl, mirrorEntX, mirrorEntZ);
+                mirrorShadow, mirrorRefl, mirrorEntX, mirrorEntZ, entityRoot);
             if (!deferred) {
                 if (mirrorShadow) {
                     const auto& scfg = tl_drawFrameCache.scfg ? *tl_drawFrameCache.scfg : GetCachedShadowConfig();
@@ -13213,7 +13578,8 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
                         tl_curWorldProg->locShadowCamR,
                         scfg, saved, GetSyncedGlCache(),
                         [&]() { g_origGlDrawArrays(mode, first, count); },
-                        tl_curWorldProg->locShadowPt, true, mirrorEntX, mirrorEntZ);
+                        tl_curWorldProg->locShadowPt, true, mirrorEntX, mirrorEntZ,
+                        tl_curWorldProg->locShadowRoot, tl_curWorldProg->locShadowTilt, entityRoot);
                     if (shT0 != 0) {
                         const int64_t shT1 = NowQpc();
                         if (shT1 > shT0) tl_rtShUnbQpc += (shT1 - shT0);
@@ -13261,6 +13627,7 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
     SyncSpriteBatcher();
     if (tl_curWorldProg) {
         if (tl_curWorldProg->role == WorldProgRole::Ground) {
+            tl_curAnimRoot.valid = false;
             tls.ws->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.cvfx->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.wr->OnGroundDraw(tl_curBoundFbo, tl_curVp);
@@ -13268,6 +13635,7 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
                 SyncWaterReflUniforms(false);
             }
         } else if (tl_curWorldProg->role == WorldProgRole::Ocean) {
+            tl_curAnimRoot.valid = false;
             tls.ws->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.cvfx->OnGroundOrOceanDraw(tl_curBoundFbo, tl_curVp);
             tls.wr->OnOceanDraw(tl_curBoundFbo, tl_curVp);
@@ -13280,8 +13648,8 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
             RecordStencilBypassDraw(tls, (count > 0) ? static_cast<uint32_t>(count) : 0u);
         } else if (TryHandleSpriteBatchDraw(
                 tls,
-                [&](uint8_t fCls, float swayBase, float wakeBase) {
-                    return sb.TryBatchDrawElements(mode, count, type, indices, fCls, swayBase, wakeBase);
+                [&](uint8_t fCls, float swayBase, float wakeBase, const float* entityRoot) {
+                    return sb.TryBatchDrawElements(mode, count, type, indices, fCls, swayBase, wakeBase, entityRoot);
                 },
                 "DE", mode, static_cast<int32_t>(type), count)) {
             return;
@@ -13302,6 +13670,7 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
     bool mirrorShadow = false;
     bool mirrorRefl   = false;
     float mirrorEntX = 0.0f, mirrorEntZ = 0.0f;
+    float entityRoot[4] = {0.0f, 0.0f, 0.0f, -1.0f};
     if (tl_curWorldProg && tl_curWorldProg->canCastShadow) {
         auto& fc = tl_drawFrameCache;
         if (!fc.valid) {
@@ -13313,6 +13682,7 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
             ? (tl_curWorldProg->hasXform ? tl_curWorldProg->lastXform : nullptr)
             : (tl_curWorldProg->hasMatrixW ? tl_curWorldProg->lastMatrixW : nullptr);
         const bool isStand = (mat != nullptr) && hs_world_shadow::IsStandingMatrix(mat);
+        const bool hasEntityRoot = ResolveValidatedEntityRoot(mat, tl_curWorldProg->isSkinned, *tls.ws, entityRoot);
         if (tl_curWorldProg->locFoliageCls >= 0 && g_origGlUniform1f) {
             // Hard-exclude skinned & haunted programs (players, mobs, bosses) from foliage deformation!
             const float wantCls = (isStand && !tl_curWorldProg->isSkinned && !tl_curWorldProg->isHaunted &&
@@ -13334,10 +13704,11 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
                     tls.ws->IsInsideWorldPass(tl_curBoundFbo) &&
                     tl_curWorldProg->lastParamsY <= 0.35f &&
                     (!scfg.skipNightmare || tl_curWorldProg->lastColorAlpha >= 0.72f) &&
-                    tls.ws->IsEntityInsideUnbatchedShadowBox(mat[12], mat[14])) {
+                    hasEntityRoot && entityRoot[3] != 1.0f && entityRoot[3] != 2.0f &&
+                    tls.ws->IsEntityInsideUnbatchedShadowBox(entityRoot[0], entityRoot[2], scfg.stretch)) {
                     mirrorShadow = true;
-                    mirrorEntX   = mat[12];
-                    mirrorEntZ   = mat[14];
+                    mirrorEntX   = entityRoot[0];
+                    mirrorEntZ   = entityRoot[2];
                 }
             }
             EnsureWorldGiL2Composite();
@@ -13381,7 +13752,7 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
         if ((mirrorShadow || mirrorRefl) && tl_curWorldProg) {
             const bool deferred = TryRecordDeferredUnbDraw(
                 tls, tl_curWorldProg, true, mode, 0, count, type, indices,
-                mirrorShadow, mirrorRefl, mirrorEntX, mirrorEntZ);
+                mirrorShadow, mirrorRefl, mirrorEntX, mirrorEntZ, entityRoot);
             if (!deferred) {
                 if (mirrorShadow) {
                     const auto& scfg = tl_drawFrameCache.scfg ? *tl_drawFrameCache.scfg : GetCachedShadowConfig();
@@ -13393,7 +13764,8 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
                         tl_curWorldProg->locShadowCamR,
                         scfg, saved, GetSyncedGlCache(),
                         [&]() { g_origGlDrawElements(mode, count, type, indices); },
-                        tl_curWorldProg->locShadowPt, true, mirrorEntX, mirrorEntZ);
+                        tl_curWorldProg->locShadowPt, true, mirrorEntX, mirrorEntZ,
+                        tl_curWorldProg->locShadowRoot, tl_curWorldProg->locShadowTilt, entityRoot);
                     if (shT0 != 0) {
                         const int64_t shT1 = NowQpc();
                         if (shT1 > shT0) tl_rtShUnbQpc += (shT1 - shT0);
@@ -13426,6 +13798,7 @@ static void WINAPI HookGlBindFramebuffer(uint32_t target, uint32_t framebuffer) 
     FlushSpriteBatchIfPending(hs_sprite_batch::FlushReason::End);
     if ((target == 0x8D40u /*GL_FRAMEBUFFER*/ || target == 0x8CA9u /*GL_DRAW_FRAMEBUFFER*/) &&
         framebuffer != tl_curBoundFbo) {
+        tl_curAnimRoot.valid = false;
         FlushDeferredWorldShadowsIfPending();
     }
     CommitLazyBatchBindings();
@@ -13984,10 +14357,12 @@ static void WINAPI HookGlTexImage2D(uint32_t target, int32_t level, int32_t inte
     }
     const int64_t glT0 = tl_inAsyncTexJob ? NowQpc() : 0;
     bool usedPbo = false;
-    if (isNat && pixels != nullptr) {
+    if (isNat && pixels != nullptr && tl_unpackStateValid) {
         SyncPboTexRing();
         usedPbo = tl_pboTexRing.TryUploadTexImage2D(
-            g_origGlTexImage2D, target, level, internalformat, width, height, border, format, type, pixels);
+            g_origGlTexImage2D, target, level, internalformat, width, height, border, format, type, pixels,
+            hs_pbo_tex::UnpackState{tl_boundUnpackPbo, tl_unpackRowLength, tl_unpackSkipRows,
+                                    tl_unpackSkipPixels, tl_unpackAlignment});
     }
     if (!usedPbo) {
         g_origGlTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
@@ -14023,10 +14398,13 @@ static void WINAPI HookGlCompressedTexImage2D(uint32_t target, int32_t level, ui
     if (g_origGlCompressedTexImage2D) {
         const int64_t glT0 = tl_inAsyncTexJob ? NowQpc() : 0;
         bool usedPbo = false;
-        if (data != nullptr && imageSize > 0 && g_nativeGlActive.load(std::memory_order_acquire)) {
+        if (data != nullptr && imageSize > 0 && tl_unpackStateValid &&
+            g_nativeGlActive.load(std::memory_order_acquire)) {
             SyncPboTexRing();
             usedPbo = tl_pboTexRing.TryUploadCompressedTexImage2D(
-                g_origGlCompressedTexImage2D, target, level, internalformat, width, height, border, imageSize, data);
+                g_origGlCompressedTexImage2D, target, level, internalformat, width, height, border, imageSize, data,
+                hs_pbo_tex::UnpackState{tl_boundUnpackPbo, tl_unpackRowLength, tl_unpackSkipRows,
+                                        tl_unpackSkipPixels, tl_unpackAlignment});
         }
         if (!usedPbo) {
             g_origGlCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data);
@@ -14401,6 +14779,50 @@ static uint32_t RevertColourCubeTexelFetchOnly(uint32_t program) {
     return reverted;
 }
 
+static hs_gl_binary::ProgramBinaryCache& GetGlProgramBinaryCache() {
+    static const std::wstring root = [] {
+        wchar_t base[1024]{};
+        const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, static_cast<DWORD>(sizeof(base) / sizeof(base[0])));
+        if (n == 0u || n >= sizeof(base) / sizeof(base[0])) return std::wstring{};
+        std::wstring path(base, n);
+        path += L"\\DST_HyperSmooth\\shader_cache";
+        return path;
+    }();
+    static hs_gl_binary::ProgramBinaryCache cache(root, !root.empty());
+    return cache;
+}
+
+static bool BuildGlProgramBinaryKey(uint32_t program, hs_gl_binary::Digest& outKey) {
+    if (!g_fnGlGetShaderiv || !g_wglRt.pGlGetString) return false;
+    const auto attached = tl_progAttachedShaders.find(program);
+    if (attached == tl_progAttachedShaders.end() || attached->second.empty()) return false;
+    hs_gl_binary::KeyInput input{};
+    for (uint32_t shader : attached->second) {
+        const auto source = tl_shaderSources.find(shader);
+        if (source == tl_shaderSources.end() || source->second.currentSource.empty()) return false;
+        int32_t type = 0;
+        g_fnGlGetShaderiv(shader, 0x8B4Fu /*GL_SHADER_TYPE*/, &type);
+        if (type == 0) return false;
+        input.stages.emplace_back(static_cast<uint32_t>(type), source->second.currentSource);
+    }
+    auto glString = [](uint32_t name) -> std::string {
+        using GetString_t = const uint8_t* (WINAPI*)(uint32_t);
+        auto fn = reinterpret_cast<GetString_t>(g_wglRt.pGlGetString);
+        const uint8_t* value = fn ? fn(name) : nullptr;
+        return value ? std::string(reinterpret_cast<const char*>(value)) : std::string{};
+    };
+    input.glslVersion = glString(0x8B8Cu /*GL_SHADING_LANGUAGE_VERSION*/);
+    input.vendor = glString(0x1F00u);
+    input.renderer = glString(0x1F01u);
+    input.glVersion = glString(0x1F02u);
+    input.driverVersion = input.glVersion;
+    input.gameVersion = "DSTClient";
+    input.pluginVersion = "HyperSmooth-2.9.7-beta1";
+    input.attributeBindings = "POS2D_UV=0;HS_BATCH_CMULT=5;HS_BATCH_CADD=6;HS_BATCH_WPOS=7";
+    outKey = hs_gl_binary::MakeKey(input);
+    return hs_gl_binary::ValidKey(outKey);
+}
+
 static void WINAPI HookGlLinkProgram(uint32_t program) {
     g_kleiRenderCacheEpoch.fetch_add(1u, std::memory_order_release);
     if (tl_worldShadow.HasDeferredUnbatchedDraws() || tl_waterRefl.HasDeferredUnbatchedDraws()) {
@@ -14424,8 +14846,23 @@ static void WINAPI HookGlLinkProgram(uint32_t program) {
         g_fnGlBindAttribLocation(program, 6u, "HS_BATCH_CADD");
         g_fnGlBindAttribLocation(program, 7u, "HS_BATCH_WPOS");
     }
+    hs_gl_binary::Digest binaryKey{};
+    uint32_t cachedBinaryFormat = 0u;
+    std::vector<uint8_t> cachedBinary;
+    bool binaryCandidate = g_nativeGlActive.load(std::memory_order_acquire) && g_wglRt.hasProgramBinary &&
+                           program != 0u && g_wglRt.pGlProgramBinary && g_fnGlGetProgramiv &&
+                           BuildGlProgramBinaryKey(program, binaryKey) &&
+                           GetGlProgramBinaryCache().TryLoad(binaryKey, cachedBinaryFormat, cachedBinary);
+    bool linkedByBinary = false;
+    if (binaryCandidate && !cachedBinary.empty() && cachedBinary.size() <= INT_MAX) {
+        g_wglRt.pGlProgramBinary(program, cachedBinaryFormat, cachedBinary.data(), static_cast<int32_t>(cachedBinary.size()));
+        int32_t binaryLinkStatus = 0;
+        g_fnGlGetProgramiv(program, 0x8B82u /*GL_LINK_STATUS*/, &binaryLinkStatus);
+        linkedByBinary = (binaryLinkStatus != 0);
+        if (!linkedByBinary) GetGlProgramBinaryCache().SourceFallback();
+    }
     const int64_t t0 = (g_inGameplay.load(std::memory_order_relaxed) != 0) ? NowQpc() : 0;
-    if (g_origGlLinkProgram) {
+    if (!linkedByBinary && g_origGlLinkProgram) {
         g_origGlLinkProgram(program);
     }
     if (t0 != 0) {
@@ -14464,6 +14901,21 @@ static void WINAPI HookGlLinkProgram(uint32_t program) {
                 g_fnGlGetProgramInfoLog(program, static_cast<int32_t>(sizeof(infoLog) - 1), &logLen, infoLog);
                 LogMsg("[WARN][GL] Program %u link FAILED (nativeGl=%d): %.400s",
                        program, g_nativeGlActive.load(std::memory_order_relaxed) ? 1 : 0, infoLog);
+            }
+        }
+    }
+    if (!linkedByBinary && linkedOk && g_nativeGlActive.load(std::memory_order_acquire) &&
+        g_wglRt.hasProgramBinary && g_wglRt.pGlGetProgramBinary && g_fnGlGetProgramiv &&
+        BuildGlProgramBinaryKey(program, binaryKey)) {
+        int32_t binaryLength = 0;
+        g_fnGlGetProgramiv(program, 0x8741u /*GL_PROGRAM_BINARY_LENGTH*/, &binaryLength);
+        if (binaryLength > 0 && binaryLength <= static_cast<int32_t>(hs_gl_binary::kMaxPayload)) {
+            std::vector<uint8_t> bytes(static_cast<size_t>(binaryLength));
+            int32_t written = 0;
+            uint32_t format = 0u;
+            g_wglRt.pGlGetProgramBinary(program, binaryLength, &written, &format, bytes.data());
+            if (written > 0 && written <= binaryLength) {
+                GetGlProgramBinaryCache().Store(binaryKey, format, bytes.data(), static_cast<size_t>(written));
             }
         }
     }
@@ -14637,10 +15089,17 @@ static void WINAPI HookGlLinkProgram(uint32_t program) {
         winfo.locSampler0      = g_fnGlGetUniformLocation(program, "SAMPLER[0]");
         winfo.locSampler1      = g_fnGlGetUniformLocation(program, "SAMPLER[1]");
         winfo.locSampler5      = g_fnGlGetUniformLocation(program, "SAMPLER[5]");
+        for (uint32_t si = 0; si < 6u; ++si) {
+            char samplerName[24];
+            snprintf(samplerName, sizeof(samplerName), "SAMPLER[%u]", si);
+            winfo.locSamplers[si] = g_fnGlGetUniformLocation(program, samplerName);
+        }
         winfo.locShadowPass    = g_fnGlGetUniformLocation(program, "HS_SHADOW_PASS");
         winfo.locShadowBounds  = g_fnGlGetUniformLocation(program, "HS_SHADOW_BOUNDS");
         winfo.locShadowCamR    = g_fnGlGetUniformLocation(program, "HS_SHADOW_CAMR");
         winfo.locShadowPt      = g_fnGlGetUniformLocation(program, "HS_SHADOW_PT");
+        winfo.locShadowRoot    = g_fnGlGetUniformLocation(program, "HS_SHADOW_ROOT");
+        winfo.locShadowTilt    = g_fnGlGetUniformLocation(program, "HS_SHADOW_TILT");
         winfo.locShadowMask    = g_fnGlGetUniformLocation(program, "HS_SHADOW_MASK");
         winfo.locShadowHeight  = g_fnGlGetUniformLocation(program, "HS_SHADOW_HEIGHT");
         winfo.locRecvBounds    = g_fnGlGetUniformLocation(program, "HS_RECV_BOUNDS");
@@ -15316,6 +15775,7 @@ static void WINAPI HookGlDeleteProgram(uint32_t program) {
 static thread_local double g_tlsLastPostProcUs = 0.0;
 
 static void HookGameRender(void* self, void* renderData) {
+    tl_curAnimRoot.valid = false;
     RegisterRenderThreadForHitchSampler();
     RenderWorkPhaseScope phaseScope(3u);
     g_tlsLastPostProcUs = 0.0;
@@ -15359,13 +15819,18 @@ static void HookGameRender(void* self, void* renderData) {
             tl_shadowCadenceWorld = shadowWorld;
         }
         uint32_t stride = tl_shadowCadence.Stride();
-        if (!g_optSpriteBatch.load(std::memory_order_relaxed) &&
-            g_inGameplay.load(std::memory_order_acquire) != 0) {
-            // Single-FBO deferred unbatched replay keeps 2048^2 shadows responsive at 120Hz (8.3ms @ 240FPS)
-            // with zero 30Hz temporal dragging!
+        if (g_inGameplay.load(std::memory_order_acquire) != 0) {
             const int curFps = g_currentFps.load(std::memory_order_relaxed);
-            const uint32_t minUnbatchedStride = (curFps >= 140) ? 2u : 1u;
-            if (stride < minUnbatchedStride) stride = minUnbatchedStride;
+            if (!g_optSpriteBatch.load(std::memory_order_relaxed)) {
+                // Single-FBO deferred unbatched replay keeps 2048^2 shadows responsive at 120Hz (8.3ms @ 240FPS)
+                const uint32_t minUnbatchedStride = (curFps >= 140) ? 2u : 1u;
+                if (stride < minUnbatchedStride) stride = minUnbatchedStride;
+            } else if (adaptShadows) {
+                // Shadow V3 High-FPS Dual-Cadence: cap idle/steady shadow refresh at ~80-90Hz on 180-240Hz displays
+                // (CanReuseCachedShadowMap immediately invalidates on zoom change, sun jump, or moving torch!)
+                const uint32_t minHiFpsStride = (curFps >= 180) ? 3u : ((curFps >= 105) ? 2u : 1u);
+                if (stride < minHiFpsStride) stride = minHiFpsStride;
+            }
         }
         tl_shadowStrideThisFrame = stride;
     }
@@ -15430,12 +15895,16 @@ static void HookGameRender(void* self, void* renderData) {
                     tl_lastSchedTierChanges = curChanges;
                     const auto sl = pool.GetSleepStats();
                     const uint64_t iboHits = tl_spriteBatcher.IboSpanCacheHits();
-                    LogMsg("[SCHED] tier=%s jobs=%u w=%u/%u sleep=%u wake=%u iboSpanHits=%llu emaJob=%.0fns prep=%.1fus disp=%.1fus exec=%.1fus wait=%.1fus merge=%.1fus",
+                    LogMsg("[SCHED] tier=%s jobs=%u w=%u/%u sleep=%u wake=%u iboSpanHits=%llu emaJob=%.0fns maxBucketUs=%llu useful=%u/%u/%u prep=%.1fus disp=%.1fus exec=%.1fus wait=%.1fus merge=%.1fus",
                            hs_scheduler::ExecTierName(pool.CurrentExecTier()),
                            bd.jobCount, bd.activeWorkers, pool.NumShards(),
                            sl.lastSleepHits, sl.lastWakeups,
                            static_cast<unsigned long long>(iboHits),
                            pool.EmaJobNs(),
+                           static_cast<unsigned long long>(pool.LastMaxBucketUs()),
+                           pool.LastUsefulWork().usefulJobs,
+                           pool.LastUsefulWork().nonEmptyBuckets,
+                           pool.LastUsefulWork().totalJobs,
                            bd.prepUs, bd.dispUs, bd.execUs, bd.waitUs, bd.mergeUs);
                 }
             }
@@ -17317,6 +17786,7 @@ static void InstallGlIatHooks() {
         g_fnGlBindAttribLocation = reinterpret_cast<GlBindAttribLocation_t>(GetProcAddress(hGles, "glBindAttribLocation"));
         g_fnGlGetAttribLocation  = reinterpret_cast<GlGetAttribLocation_t>(GetProcAddress(hGles, "glGetAttribLocation"));
         g_fnGlGetIntegerv        = reinterpret_cast<GlGetIntegerv_t>(GetProcAddress(hGles, "glGetIntegerv"));
+        g_fnGlGetIntegeri_v      = reinterpret_cast<GlGetIntegeri_v_t>(GetProcAddress(hGles, "glGetIntegeri_v"));
         g_fnGlGetUniformLocation = reinterpret_cast<GlGetUniformLocation_t>(GetProcAddress(hGles, "glGetUniformLocation"));
         g_fnGlGetProgramiv       = reinterpret_cast<GlGetProgramiv_t>(GetProcAddress(hGles, "glGetProgramiv"));
         g_fnGlCreateShader       = reinterpret_cast<GlCreateShader_t>(GetProcAddress(hGles, "glCreateShader"));
@@ -17592,26 +18062,32 @@ static DWORD WINAPI HookFsGetFileAttributesW(LPCWSTR lpFileName) {
     GetAsyncSave().FlushPendingForPath(lpFileName);
     if (g_fsNegCacheActive.load(std::memory_order_acquire) &&
         g_optFsNegCache.load(std::memory_order_relaxed)) {
-        uint64_t h1 = 0, h2 = 0;
-        if (hs_fs_neg::IsCacheableReadOnlyAssetPath(lpFileName, &h1, &h2)) {
+        if (hs_fs_neg::IsCacheableReadOnlyAssetPath(lpFileName)) {
             InterlockedIncrement64(&g_fsNegQueries);
             const uint64_t now = static_cast<uint64_t>(NowQpc());
-            if (g_fsNegCache.Lookup(h1, h2, now)) {
+            if (g_fsNegCache.Lookup(lpFileName, now)) {
                 InterlockedIncrement64(&g_fsNegHits);
                 SetLastError(ERROR_FILE_NOT_FOUND);
                 return INVALID_FILE_ATTRIBUTES;
             }
+            const uint64_t epoch = g_fsNegCache.CaptureEpoch();
             const DWORD res = g_origGetFileAttributesW(lpFileName);
             const DWORD err = GetLastError();
             if (res == INVALID_FILE_ATTRIBUTES &&
                 (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)) {
-                g_fsNegCache.Insert(h1, h2, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL);
+                g_fsNegCache.InsertIfEpoch(lpFileName, epoch, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL, err);
             }
             SetLastError(err);
             return res;
         }
     }
     return g_origGetFileAttributesW(lpFileName);
+}
+
+static bool CacheAnsiPathToWide(const char* path, wchar_t* out, int outCount) noexcept {
+    if (!path || !out || outCount <= 0) return false;
+    const int n = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, path, -1, out, outCount);
+    return n > 0 && hs_fs_neg::IsCacheableReadOnlyAssetPath(out);
 }
 
 static bool ModeHasWriteIntentA(const char* mode) {
@@ -17649,32 +18125,32 @@ static bool IsMsvcrEnoent(DWORD lastErr) {
 static BOOL WINAPI HookFsMoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) {
     GetAsyncSave().FlushPendingForPath(a);
     GetAsyncSave().FlushPendingForPath(b);
-    g_fsNegCache.InvalidateAll();
+    auto mutation = g_fsNegCache.BeginMutation();
     return g_origMoveFileExW ? g_origMoveFileExW(a, b, f) : FALSE;
 }
 
 static BOOL WINAPI HookFsCopyFileW(LPCWSTR a, LPCWSTR b, BOOL f) {
     GetAsyncSave().FlushPendingForPath(a);
     GetAsyncSave().FlushPendingForPath(b);
-    g_fsNegCache.InvalidateAll();
+    auto mutation = g_fsNegCache.BeginMutation();
     return g_origCopyFileW ? g_origCopyFileW(a, b, f) : FALSE;
 }
 
 static BOOL WINAPI HookFsDeleteFileW(LPCWSTR a) {
     GetAsyncSave().FlushPendingForPath(a);
-    g_fsNegCache.InvalidateAll();
+    auto mutation = g_fsNegCache.BeginMutation();
     return g_origDeleteFileW ? g_origDeleteFileW(a) : FALSE;
 }
 
 static BOOL WINAPI HookFsCreateDirectoryW(LPCWSTR a, LPSECURITY_ATTRIBUTES sa) {
     GetAsyncSave().FlushPendingForPath(a);
-    g_fsNegCache.InvalidateAll();
+    auto mutation = g_fsNegCache.BeginMutation();
     return g_origCreateDirectoryW ? g_origCreateDirectoryW(a, sa) : FALSE;
 }
 
 static BOOL WINAPI HookFsRemoveDirectoryW(LPCWSTR a) {
     GetAsyncSave().FlushPendingForDirPattern(a);
-    g_fsNegCache.InvalidateAll();
+    auto mutation = g_fsNegCache.BeginMutation();
     return g_origRemoveDirectoryW ? g_origRemoveDirectoryW(a) : FALSE;
 }
 
@@ -17685,7 +18161,7 @@ static HANDLE WINAPI HookFsFindFirstFileW(LPCWSTR lpFileName, LPWIN32_FIND_DATAW
 
 static BOOL WINAPI HookFsSetCurrentDirectoryW(LPCWSTR a) {
     GetAsyncSave().FlushAll();
-    g_fsNegCache.InvalidateAll();
+    auto mutation = g_fsNegCache.BeginMutation();
     return g_origSetCurrentDirectoryW ? g_origSetCurrentDirectoryW(a) : FALSE;
 }
 
@@ -17693,20 +18169,26 @@ static HANDLE WINAPI HookFsCreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess
                                        LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition,
                                        DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
     GetAsyncSave().FlushPendingForPath(lpFileName);
-    if ((dwDesiredAccess & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE)) != 0 ||
-        dwCreationDisposition != OPEN_EXISTING) {
-        g_fsNegCache.InvalidateAll();
+    const bool mutates = ((dwDesiredAccess & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE)) != 0 ||
+                          dwCreationDisposition != OPEN_EXISTING);
+    if (mutates) {
+        auto mutation = g_fsNegCache.BeginMutation();
+        return g_origCreateFileW ? g_origCreateFileW(lpFileName, dwDesiredAccess, dwShareMode,
+                                                       lpSecurityAttributes, dwCreationDisposition,
+                                                       dwFlagsAndAttributes, hTemplateFile)
+                                 : INVALID_HANDLE_VALUE;
     }
     return g_origCreateFileW ? g_origCreateFileW(lpFileName, dwDesiredAccess, dwShareMode,
-                                                  lpSecurityAttributes, dwCreationDisposition,
-                                                  dwFlagsAndAttributes, hTemplateFile)
+                                                   lpSecurityAttributes, dwCreationDisposition,
+                                                   dwFlagsAndAttributes, hTemplateFile)
                              : INVALID_HANDLE_VALUE;
 }
 
 static int __cdecl HookFsOpenA(const char* path, int oflag, int pmode) {
     GetAsyncSave().FlushPendingForAnsiPath(path);
     if ((oflag & 0x0303) != 0) {
-        g_fsNegCache.InvalidateAll();
+        auto mutation = g_fsNegCache.BeginMutation();
+        return g_origMsvcrOpen ? g_origMsvcrOpen(path, oflag, pmode) : -1;
     }
     return g_origMsvcrOpen ? g_origMsvcrOpen(path, oflag, pmode) : -1;
 }
@@ -17715,27 +18197,29 @@ static FILE* __cdecl HookFsFopen(const char* path, const char* mode) {
     if (!g_origMsvcrFopen) return nullptr;
     GetAsyncSave().FlushPendingForAnsiPath(path);
     if (ModeHasWriteIntentA(mode)) {
-        g_fsNegCache.InvalidateAll();
+        auto mutation = g_fsNegCache.BeginMutation();
         return g_origMsvcrFopen(path, mode);
     }
     if (g_fsNegCacheActive.load(std::memory_order_acquire) &&
         g_optFsNegCache.load(std::memory_order_relaxed) &&
         mode && (strcmp(mode, "r") == 0 || strcmp(mode, "rb") == 0)) {
-        uint64_t h1 = 0, h2 = 0;
-        if (hs_fs_neg::IsCacheableReadOnlyAssetPathA(path, &h1, &h2)) {
+        wchar_t cachePath[hs_fs_neg::kMaxPathLen + 1]{};
+        if (CacheAnsiPathToWide(path, cachePath, static_cast<int>(sizeof(cachePath) / sizeof(cachePath[0])))) {
             InterlockedIncrement64(&g_fsNegQueries);
             const uint64_t now = static_cast<uint64_t>(NowQpc());
-            if (g_fsNegCache.Lookup(h1, h2, now)) {
+            if (g_fsNegCache.Lookup(cachePath, now)) {
                 InterlockedIncrement64(&g_fsNegHits);
                 SetMsvcrErrno(ENOENT);
                 SetLastError(ERROR_FILE_NOT_FOUND);
                 return nullptr;
             }
+            const uint64_t epoch = g_fsNegCache.CaptureEpoch();
             FILE* f = g_origMsvcrFopen(path, mode);
             if (!f) {
                 const DWORD err = GetLastError();
                 if (IsMsvcrEnoent(err)) {
-                    g_fsNegCache.Insert(h1, h2, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL);
+                    g_fsNegCache.InsertIfEpoch(cachePath, epoch, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL,
+                                               (err == ERROR_PATH_NOT_FOUND) ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND);
                 }
             }
             return f;
@@ -17754,8 +18238,8 @@ static FILE* __cdecl HookFsWfopen(const wchar_t* path, const wchar_t* mode) {
             DWORD winErr = 0;
             // Synchronous verified atomic commit (per-path mutex + unique temp file + FlushFileBuffers + MoveFileExW):
             // NEVER fabricate success before disk durability is verified!
+            auto mutation = g_fsNegCache.BeginMutation();
             if (GetAsyncSave().CommitSyncAtomic(path, capData, capSize, &winErr)) {
-                g_fsNegCache.InvalidateAll();
                 return kAsyncSentinelFile;
             }
             g_asyncSaveFallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -17770,27 +18254,28 @@ static FILE* __cdecl HookFsWfopen(const wchar_t* path, const wchar_t* mode) {
     }
     GetAsyncSave().FlushPendingForPath(path);
     if (ModeHasWriteIntentW(mode)) {
-        g_fsNegCache.InvalidateAll();
+        auto mutation = g_fsNegCache.BeginMutation();
         return g_origMsvcrWfopen(path, mode);
     }
     if (g_fsNegCacheActive.load(std::memory_order_acquire) &&
         g_optFsNegCache.load(std::memory_order_relaxed) &&
         mode && (wcscmp(mode, L"r") == 0 || wcscmp(mode, L"rb") == 0)) {
-        uint64_t h1 = 0, h2 = 0;
-        if (hs_fs_neg::IsCacheableReadOnlyAssetPath(path, &h1, &h2)) {
+        if (hs_fs_neg::IsCacheableReadOnlyAssetPath(path)) {
             InterlockedIncrement64(&g_fsNegQueries);
             const uint64_t now = static_cast<uint64_t>(NowQpc());
-            if (g_fsNegCache.Lookup(h1, h2, now)) {
+            if (g_fsNegCache.Lookup(path, now)) {
                 InterlockedIncrement64(&g_fsNegHits);
                 SetMsvcrErrno(ENOENT);
                 SetLastError(ERROR_FILE_NOT_FOUND);
                 return nullptr;
             }
+            const uint64_t epoch = g_fsNegCache.CaptureEpoch();
             FILE* f = g_origMsvcrWfopen(path, mode);
             if (!f) {
                 const DWORD err = GetLastError();
                 if (IsMsvcrEnoent(err)) {
-                    g_fsNegCache.Insert(h1, h2, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL);
+                    g_fsNegCache.InsertIfEpoch(path, epoch, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL,
+                                               (err == ERROR_PATH_NOT_FOUND) ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND);
                 }
             }
             return f;
@@ -17817,26 +18302,27 @@ static int __cdecl HookFsWfopenS(FILE** pFile, const wchar_t* path, const wchar_
     if (!g_origMsvcrWfopenS) return EINVAL;
     GetAsyncSave().FlushPendingForPath(path);
     if (ModeHasWriteIntentW(mode)) {
-        g_fsNegCache.InvalidateAll();
+        auto mutation = g_fsNegCache.BeginMutation();
         return g_origMsvcrWfopenS(pFile, path, mode);
     }
     if (g_fsNegCacheActive.load(std::memory_order_acquire) &&
         g_optFsNegCache.load(std::memory_order_relaxed) &&
         pFile && mode && (wcscmp(mode, L"r") == 0 || wcscmp(mode, L"rb") == 0)) {
-        uint64_t h1 = 0, h2 = 0;
-        if (hs_fs_neg::IsCacheableReadOnlyAssetPath(path, &h1, &h2)) {
+        if (hs_fs_neg::IsCacheableReadOnlyAssetPath(path)) {
             InterlockedIncrement64(&g_fsNegQueries);
             const uint64_t now = static_cast<uint64_t>(NowQpc());
-            if (g_fsNegCache.Lookup(h1, h2, now)) {
+            if (g_fsNegCache.Lookup(path, now)) {
                 *pFile = nullptr;
                 InterlockedIncrement64(&g_fsNegHits);
                 SetMsvcrErrno(ENOENT);
                 SetLastError(ERROR_FILE_NOT_FOUND);
                 return ENOENT;
             }
+            const uint64_t epoch = g_fsNegCache.CaptureEpoch();
             const int rc = g_origMsvcrWfopenS(pFile, path, mode);
             if (rc == ENOENT) {
-                g_fsNegCache.Insert(h1, h2, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL);
+                g_fsNegCache.InsertIfEpoch(path, epoch, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL,
+                                           ERROR_FILE_NOT_FOUND);
             }
             return rc;
         }
@@ -17849,19 +18335,22 @@ static int __cdecl HookFsStat64(const char* path, void* buf) {
     GetAsyncSave().FlushPendingForAnsiPath(path);
     if (g_fsNegCacheActive.load(std::memory_order_acquire) &&
         g_optFsNegCache.load(std::memory_order_relaxed)) {
-        uint64_t h1 = 0, h2 = 0;
-        if (hs_fs_neg::IsCacheableReadOnlyAssetPathA(path, &h1, &h2)) {
+        wchar_t cachePath[hs_fs_neg::kMaxPathLen + 1]{};
+        if (CacheAnsiPathToWide(path, cachePath, static_cast<int>(sizeof(cachePath) / sizeof(cachePath[0])))) {
             InterlockedIncrement64(&g_fsNegQueries);
             const uint64_t now = static_cast<uint64_t>(NowQpc());
-            if (g_fsNegCache.Lookup(h1, h2, now)) {
+            if (g_fsNegCache.Lookup(cachePath, now)) {
                 InterlockedIncrement64(&g_fsNegHits);
                 SetMsvcrErrno(ENOENT);
                 SetLastError(ERROR_FILE_NOT_FOUND);
                 return -1;
             }
+            const uint64_t epoch = g_fsNegCache.CaptureEpoch();
             const int rc = g_origMsvcrStat64(path, buf);
-            if (rc == -1 && IsMsvcrEnoent(GetLastError())) {
-                g_fsNegCache.Insert(h1, h2, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL);
+            const DWORD err = GetLastError();
+            if (rc == -1 && IsMsvcrEnoent(err)) {
+                g_fsNegCache.InsertIfEpoch(cachePath, epoch, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL,
+                                           (err == ERROR_PATH_NOT_FOUND) ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND);
             }
             return rc;
         }
@@ -17874,19 +18363,22 @@ static int __cdecl HookFsStat64i32(const char* path, void* buf) {
     GetAsyncSave().FlushPendingForAnsiPath(path);
     if (g_fsNegCacheActive.load(std::memory_order_acquire) &&
         g_optFsNegCache.load(std::memory_order_relaxed)) {
-        uint64_t h1 = 0, h2 = 0;
-        if (hs_fs_neg::IsCacheableReadOnlyAssetPathA(path, &h1, &h2)) {
+        wchar_t cachePath[hs_fs_neg::kMaxPathLen + 1]{};
+        if (CacheAnsiPathToWide(path, cachePath, static_cast<int>(sizeof(cachePath) / sizeof(cachePath[0])))) {
             InterlockedIncrement64(&g_fsNegQueries);
             const uint64_t now = static_cast<uint64_t>(NowQpc());
-            if (g_fsNegCache.Lookup(h1, h2, now)) {
+            if (g_fsNegCache.Lookup(cachePath, now)) {
                 InterlockedIncrement64(&g_fsNegHits);
                 SetMsvcrErrno(ENOENT);
                 SetLastError(ERROR_FILE_NOT_FOUND);
                 return -1;
             }
+            const uint64_t epoch = g_fsNegCache.CaptureEpoch();
             const int rc = g_origMsvcrStat64i32(path, buf);
-            if (rc == -1 && IsMsvcrEnoent(GetLastError())) {
-                g_fsNegCache.Insert(h1, h2, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL);
+            const DWORD err = GetLastError();
+            if (rc == -1 && IsMsvcrEnoent(err)) {
+                g_fsNegCache.InsertIfEpoch(cachePath, epoch, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL,
+                                           (err == ERROR_PATH_NOT_FOUND) ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND);
             }
             return rc;
         }
@@ -17899,19 +18391,21 @@ static int __cdecl HookFsWstat64i32(const wchar_t* path, void* buf) {
     GetAsyncSave().FlushPendingForPath(path);
     if (g_fsNegCacheActive.load(std::memory_order_acquire) &&
         g_optFsNegCache.load(std::memory_order_relaxed)) {
-        uint64_t h1 = 0, h2 = 0;
-        if (hs_fs_neg::IsCacheableReadOnlyAssetPath(path, &h1, &h2)) {
+        if (hs_fs_neg::IsCacheableReadOnlyAssetPath(path)) {
             InterlockedIncrement64(&g_fsNegQueries);
             const uint64_t now = static_cast<uint64_t>(NowQpc());
-            if (g_fsNegCache.Lookup(h1, h2, now)) {
+            if (g_fsNegCache.Lookup(path, now)) {
                 InterlockedIncrement64(&g_fsNegHits);
                 SetMsvcrErrno(ENOENT);
                 SetLastError(ERROR_FILE_NOT_FOUND);
                 return -1;
             }
+            const uint64_t epoch = g_fsNegCache.CaptureEpoch();
             const int rc = g_origMsvcrWstat64i32(path, buf);
-            if (rc == -1 && IsMsvcrEnoent(GetLastError())) {
-                g_fsNegCache.Insert(h1, h2, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL);
+            const DWORD err = GetLastError();
+            if (rc == -1 && IsMsvcrEnoent(err)) {
+                g_fsNegCache.InsertIfEpoch(path, epoch, now, static_cast<uint64_t>(g_qpcFreq) * 15ULL,
+                                           (err == ERROR_PATH_NOT_FOUND) ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND);
             }
             return rc;
         }
@@ -17921,7 +18415,9 @@ static int __cdecl HookFsWstat64i32(const wchar_t* path, void* buf) {
 
 static void FlushClientSavesOnShutdown() noexcept {
     if (auto* p = g_asyncSavePtr.load(std::memory_order_acquire)) {
-        p->ShutdownAndFlush();
+        if (!p->ShutdownAndFlushResult(30000u)) {
+            LogMsg("[WARN][ASYNC_SAVE] ShutdownAndFlushResult failed or timed out; pending worker state retained");
+        }
     }
 }
 
@@ -19176,7 +19672,7 @@ int LuaHyperSmoothSetFoliageAnchors(void* L) {
         const float wx = static_cast<float>(g_luaToNumber(L, base + 0));
         const float wz = static_cast<float>(g_luaToNumber(L, base + 1));
         const int cls  = static_cast<int>(g_luaToNumber(L, base + 2));
-        if (cls == 1 || cls == 2) {
+        if (cls == 1 || cls == 2 || cls == 3) {
             if (g_foliageStage.Insert(wx, wz, static_cast<uint8_t>(cls))) {
                 ++accepted;
             }
@@ -20247,7 +20743,7 @@ static int __cdecl LuaHyperSmoothSetPlayerMoveState(void* L) {
 }
 
 // Unified Main-Thread PLL Snapshot-Timeline Camera Target Smoother:
-// HyperSmooth_SmoothCameraTarget(rx, ry, rz, resetFlag) -> sx, sy, sz, active
+// HyperSmooth_SmoothCameraTarget(rx, ry, rz, resetFlag) -> sx, sy, sz, active, did_snap
 // Evaluates on the EXACT same Main-Thread frame clock (g_frameSeq) and SmoothTimelineTable as
 // HookAnimRenderCmdCtor, DynamicShadow, and LightMap -> 0.00px character-vs-camera phase error!
 static int __cdecl LuaHyperSmoothSmoothCameraTarget(void* L) {
@@ -20269,8 +20765,11 @@ static int __cdecl LuaHyperSmoothSmoothCameraTarget(void* L) {
         g_luaPushNumber(L, static_cast<double>(rx));
         g_luaPushNumber(L, static_cast<double>(ry));
         g_luaPushNumber(L, static_cast<double>(rz));
-        if (g_luaPushBoolean) g_luaPushBoolean(L, 0);
-        return g_luaPushBoolean ? 4 : 3;
+        if (g_luaPushBoolean) {
+            g_luaPushBoolean(L, 0);
+            g_luaPushBoolean(L, 0);
+        }
+        return g_luaPushBoolean ? 5 : 3;
     }
 
     uint64_t frameSeq = 0;
@@ -20291,8 +20790,11 @@ static int __cdecl LuaHyperSmoothSmoothCameraTarget(void* L) {
     g_luaPushNumber(L, static_cast<double>(sx));
     g_luaPushNumber(L, static_cast<double>(sy));
     g_luaPushNumber(L, static_cast<double>(sz));
-    if (g_luaPushBoolean) g_luaPushBoolean(L, active ? 1 : 0);
-    return g_luaPushBoolean ? 4 : 3;
+    if (g_luaPushBoolean) {
+        g_luaPushBoolean(L, active ? 1 : 0);
+        g_luaPushBoolean(L, camSt.didHardSnap ? 1 : 0);
+    }
+    return g_luaPushBoolean ? 5 : 3;
 }
 
 static int __cdecl LuaHyperSmoothGetCrashReportPath(void* L) {
@@ -21560,6 +22062,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
         InitClientSimTickPointers(textStart, textSize);
 
         size_t flPatchIdx = static_cast<size_t>(-1);
+        size_t flWaitPatchIdx = static_cast<size_t>(-1);
         g_patchAddr = FindPatternInText(textStart, textSize, kSigFrameLimiter, sizeof(kSigFrameLimiter));
         if (g_patchAddr) {
             LogMsg("Found FrameLimiter::SetTargetFrameTime @ %p & FrameLimiter::Wait @ %p",
@@ -21579,6 +22082,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
                          "Hooked FrameLimiter::Wait @ %p -> Zero-Contention RTSS Waitable-Timer Pacer (rtss=%d, 1%%Low telemetry)",
                          static_cast<void*>(g_patchAddr + 0x10), optRtssPacer ? 1 : 0);
                 wp.logMsg = msg;
+                flWaitPatchIdx = patches.size();
                 patches.push_back(std::move(wp));
             }
 
@@ -21606,9 +22110,14 @@ DWORD WINAPI WorkerProc(LPVOID) {
         auto isApplied = [&](size_t idx) -> bool {
             return idx != static_cast<size_t>(-1) && idx < patches.size() && patches[idx].applied;
         };
-        if (isApplied(flPatchIdx)) {
-            g_frameLimiterHooked.store(true, std::memory_order_release);
+        if (isApplied(flWaitPatchIdx)) {
+            g_frameLimiterWaitHooked.store(true, std::memory_order_release);
         }
+        if (isApplied(flPatchIdx)) {
+            g_frameLimiterSetTargetHooked.store(true, std::memory_order_release);
+        }
+        g_frameLimiterHooked.store(g_frameLimiterWaitHooked.load(std::memory_order_acquire),
+                                   std::memory_order_release);
         if (isApplied(g_clientComp2PatchIdx)) {
             g_clientCompress2Hooked.store(true, std::memory_order_release);
         }
@@ -22051,6 +22560,15 @@ DWORD WINAPI WorkerProc(LPVOID) {
             }
         }
         if ((tickCounter % 4) == 0) {
+            const auto elasticSnap = CaptureElasticHostSnapshot();
+            const uint8_t sampledPressure = hs_elastic_pool::SampleElasticPressure(
+                g_elasticControllerState, elasticSnap);
+            const bool safeFrameObserved = g_elasticSafeFrameObserved.exchange(false, std::memory_order_acq_rel);
+            const bool trimAtSafeFrame = hs_elastic_pool::AdvanceElasticController(
+                g_elasticControllerState, sampledPressure, safeFrameObserved);
+            g_elasticPressureLevel.store(g_elasticControllerState.pressureLevel, std::memory_order_relaxed);
+            g_elasticPressureSampled.store(true, std::memory_order_release);
+            if (trimAtSafeFrame) g_elasticTrimPending.store(true, std::memory_order_release);
             ApplyElasticPoolPlan(false);
         }
         if ((tickCounter & 1u) == 0u) {

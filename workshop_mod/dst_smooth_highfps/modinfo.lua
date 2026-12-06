@@ -470,6 +470,22 @@ configuration_options = {
         default = true,
     },
     {
+        name = "panel_scale",
+        label = L("局内面板显示大小", "In-Game Panel Scale"),
+        hover = L("自由缩放局内控制面板（高分屏 2K/4K 可调大至 115%-150%，小屏可缩至 80%-90%；局内也可在「系统」页实时微调）",
+                  "Resize the in-game control panel (scale up to 115%-150% on 2K/4K monitors or down to 80%-90% on compact displays; also adjustable live in the System tab)"),
+        options = {
+            { description = "75%",  data = 0.75 },
+            { description = "85%",  data = 0.85 },
+            { description = "90%",  data = 0.90 },
+            { description = L("100% (默认)", "100% (Default)"), data = 1.00 },
+            { description = "115%", data = 1.15 },
+            { description = "130%", data = 1.30 },
+            { description = "150%", data = 1.50 },
+        },
+        default = 1.00,
+    },
+    {
         name = "auto_60hz_sim",
         label = L("[双端高刷] 自动协商 60Hz 逻辑刻", "[Synced] Auto-Negotiate 60Hz SimTick"),
         hover = L("纯被动安全开关：连接官方/公共服时 100% 保持原版 30Hz 零改动；仅在连接开启 60Hz 的 HyperCore 服务端时自动切换双端 60Hz",

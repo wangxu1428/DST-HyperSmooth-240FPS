@@ -392,6 +392,14 @@ inline DxgiProbeResult ProbeDxgiFlipSupport(FlipMode mode, hs_native_gl::WglRunt
     return out;
 }
 
+struct KnownPresentGlState {
+    bool     fboValid = false;
+    uint32_t readFbo = 0u;
+    uint32_t drawFbo = 0u;
+    bool     scissorValid = false;
+    bool     scissorEnabled = false;
+};
+
 class DxgiFlipPresenter {
 public:
     DxgiFlipPresenter() = default;
@@ -504,12 +512,13 @@ public:
         desc.Scaling            = DXGI_SCALING_STRETCH;
         desc.SwapEffect         = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         desc.AlphaMode          = DXGI_ALPHA_MODE_IGNORE;
-        desc.Flags              = allowTearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+        desc.Flags              = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                                  (allowTearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
 
         hr = fac2->CreateSwapChainForHwnd(d3dDevice_, gameHwnd, &desc, nullptr, nullptr, &swapChain_);
-        if (FAILED(hr) && allowTearing_) {
+        if (FAILED(hr) && desc.Flags != 0u) {
             allowTearing_ = false;
-            desc.Flags    = 0u;
+            desc.Flags = 0u;
             hr = fac2->CreateSwapChainForHwnd(d3dDevice_, gameHwnd, &desc, nullptr, nullptr, &swapChain_);
         }
         if (FAILED(hr)) {
@@ -532,6 +541,12 @@ public:
         gameHwnd_       = gameHwnd;
         width_          = w;
         height_         = h;
+        IDXGISwapChain2* swapChain2 = nullptr;
+        if (SUCCEEDED(swapChain_->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(&swapChain2))) && swapChain2) {
+            swapChain2->SetMaximumFrameLatency(1);
+            frameLatencyWaitable_ = swapChain2->GetFrameLatencyWaitableObject();
+            swapChain2->Release();
+        }
         bufferCount_    = desc.BufferCount;
         swapEffect_     = desc.SwapEffect;
         swapChainFlags_ = desc.Flags;
@@ -554,22 +569,27 @@ public:
         }
         if (!gl_.Resolve(rt)) {
             outReason = "gl_interop_procs_missing";
+            Shutdown(true);
             return false;
         }
 
         hInteropDev_ = gl_.wglDXOpenDeviceNV(d3dDevice_);
         if (!hInteropDev_) {
             outReason = "wglDXOpenDeviceNV_failed";
+            Shutdown(true);
             return false;
         }
 
         // Refresh client rect in case window resized between CreateWindowSurface and MakeCurrent.
         uint32_t curW = width_, curH = height_;
         if (QueryClientSize(gameHwnd_, curW, curH) && (curW != width_ || curH != height_)) {
-            if (SUCCEEDED(swapChain_->ResizeBuffers(bufferCount_, curW, curH, DXGI_FORMAT_R8G8B8A8_UNORM, swapChainFlags_))) {
-                width_  = curW;
-                height_ = curH;
+            if (FAILED(swapChain_->ResizeBuffers(bufferCount_, curW, curH, DXGI_FORMAT_R8G8B8A8_UNORM, swapChainFlags_))) {
+                outReason = "resize_before_gl_init_failed";
+                Shutdown(true);
+                return false;
             }
+            width_ = curW;
+            height_ = curH;
         }
 
         int32_t prevTex = 0, prevRbo = 0, prevDrawFbo = 0, prevReadFbo = 0;
@@ -588,6 +608,7 @@ public:
             if (ctex)  gl_.glDeleteTextures(1, &ctex);
             if (dsRbo) gl_.glDeleteRenderbuffers(1, &dsRbo);
             ReleaseGlResources(true);
+            Shutdown(true);
             outReason = "gen_offscreen_fbo_failed";
             return false;
         }
@@ -621,6 +642,7 @@ public:
             gl_.glDeleteTextures(1, &ctex);
             gl_.glDeleteRenderbuffers(1, &dsRbo);
             ReleaseGlResources(true);
+            Shutdown(true);
             return false;
         }
 
@@ -635,6 +657,7 @@ public:
             gl_.glBindFramebuffer(kGlDrawFramebuffer, static_cast<uint32_t>(prevDrawFbo));
             gl_.glBindFramebuffer(kGlReadFramebuffer, static_cast<uint32_t>(prevReadFbo));
             ReleaseGlResources(true);
+            Shutdown(true);
             return false;
         }
 
@@ -670,7 +693,7 @@ public:
     }
 
     // Hardware VRAM Y-flip blit (offscreenFbo -> interopFbo) -> D3D11 CopyResource -> DXGI Flip Present!
-    bool Present(int32_t swapInterval) noexcept {
+    bool Present(int32_t swapInterval, const KnownPresentGlState& knownGlState = {}, bool zeroTearing = false) noexcept {
         if (!IsActive() || !swapChain_ || !d3dCtx_ || !hInteropDev_ || !hInteropObj_) {
             return false;
         }
@@ -685,9 +708,16 @@ public:
         if (!offFbo || !interopFbo_) return false;
 
         int32_t prevReadFbo = 0, prevDrawFbo = 0;
-        gl_.glGetIntegerv(kGlReadFramebufferBinding, &prevReadFbo);
-        gl_.glGetIntegerv(kGlDrawFramebufferBinding, &prevDrawFbo);
-        const bool wasScissor = (gl_.glIsEnabled(kGlScissorTest) != 0u);
+        if (knownGlState.fboValid) {
+            prevReadFbo = static_cast<int32_t>(knownGlState.readFbo);
+            prevDrawFbo = static_cast<int32_t>(knownGlState.drawFbo);
+        } else {
+            gl_.glGetIntegerv(kGlReadFramebufferBinding, &prevReadFbo);
+            gl_.glGetIntegerv(kGlDrawFramebufferBinding, &prevDrawFbo);
+        }
+        const bool wasScissor = knownGlState.scissorValid
+            ? knownGlState.scissorEnabled
+            : (gl_.glIsEnabled(kGlScissorTest) != 0u);
         if (wasScissor) {
             gl_.glDisable(kGlScissorTest);
         }
@@ -724,10 +754,10 @@ public:
         d3dCtx_->CopyResource(backBuf, sharedTex_);
         backBuf->Release();
 
-        const uint32_t syncInt = (swapInterval > 0)
+        const uint32_t syncInt = zeroTearing ? 1u : ((swapInterval > 0)
             ? static_cast<uint32_t>(std::min<int32_t>(swapInterval, 4))
-            : 0u;
-        uint32_t flags = (syncInt == 0u && allowTearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+            : 0u);
+        uint32_t flags = (!zeroTearing && syncInt == 0u && allowTearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
         hr = swapChain_->Present(syncInt, flags);
         if (hr == DXGI_ERROR_INVALID_CALL && (flags & DXGI_PRESENT_ALLOW_TEARING) != 0u) {
             hr = swapChain_->Present(0u, 0u);
@@ -737,7 +767,7 @@ public:
 
         // If window resized during this frame, resize offscreen/swapchain cleanly for the next frame.
         if (curW != width_ || curH != height_) {
-            ResizeInternal(curW, curH);
+            if (!ResizeInternal(curW, curH)) return false;
         }
 
         return SUCCEEDED(hr);
@@ -785,6 +815,7 @@ public:
     void Shutdown(bool glContextCurrent) noexcept {
         ReleaseGlResources(glContextCurrent);
         swapChainReady_.store(false, std::memory_order_release);
+        if (frameLatencyWaitable_) { CloseHandle(frameLatencyWaitable_); frameLatencyWaitable_ = nullptr; }
         if (swapChain_) {
             swapChain_->Release();
             swapChain_ = nullptr;
@@ -859,6 +890,10 @@ public:
         return true;
     }
 
+    HANDLE   FrameLatencyWaitableObject() const noexcept { return frameLatencyWaitable_; }
+    bool WaitForFrameSlot(DWORD timeoutMs = 4u) const noexcept {
+        return frameLatencyWaitable_ && WaitForSingleObject(frameLatencyWaitable_, timeoutMs) == WAIT_OBJECT_0;
+    }
     bool     IsSwapChainReady() const noexcept { return swapChainReady_.load(std::memory_order_acquire); }
     bool     IsActive()         const noexcept { return swapChainReady_.load(std::memory_order_acquire) && glReady_.load(std::memory_order_acquire) && offscreenFbo_.load(std::memory_order_acquire) != 0u; }
     uint32_t OffscreenFbo()     const noexcept { return offscreenFbo_.load(std::memory_order_acquire); }
@@ -969,13 +1004,11 @@ private:
 
         HRESULT hr = swapChain_->ResizeBuffers(bufferCount_, newW, newH, DXGI_FORMAT_R8G8B8A8_UNORM, swapChainFlags_);
         if (FAILED(hr)) {
-            // Attempt to restore interop target at previous size so rendering can continue.
-            std::string ignore;
-            CreateInteropTarget(width_, height_, ignore);
             gl_.glBindTexture(kGlTexture2D, static_cast<uint32_t>(prevTex));
             gl_.glBindRenderbuffer(kGlRenderbuffer, static_cast<uint32_t>(prevRbo));
             gl_.glBindFramebuffer(kGlDrawFramebuffer, static_cast<uint32_t>(prevDrawFbo));
             gl_.glBindFramebuffer(kGlReadFramebuffer, static_cast<uint32_t>(prevReadFbo));
+            Shutdown(true);
             return false;
         }
 
@@ -998,7 +1031,7 @@ private:
         gl_.glBindFramebuffer(kGlDrawFramebuffer, (prevDrawFbo == 0) ? offFbo : static_cast<uint32_t>(prevDrawFbo));
         gl_.glBindFramebuffer(kGlReadFramebuffer, (prevReadFbo == 0) ? offFbo : static_cast<uint32_t>(prevReadFbo));
 
-        if (!interopOk) return false;
+        if (!interopOk) { Shutdown(true); return false; }
 
         width_  = newW;
         height_ = newH;
@@ -1014,6 +1047,7 @@ private:
     ID3D11Device*        d3dDevice_    = nullptr;
     ID3D11DeviceContext* d3dCtx_       = nullptr;
     IDXGISwapChain1*     swapChain_    = nullptr;
+    HANDLE               frameLatencyWaitable_ = nullptr;
     ID3D11Texture2D*     sharedTex_    = nullptr;
 
     RawGlProcs           gl_{};

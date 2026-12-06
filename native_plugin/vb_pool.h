@@ -110,10 +110,53 @@ public:
 
     void SetLimits(size_t maxBytes, size_t maxCount, uint64_t idleEvictFrames) noexcept {
         AcquireSRWLockExclusive(&lock_);
-        maxPooledBytes_  = std::max<size_t>(maxBytes, 8u * 1024u * 1024u);
-        maxPooledCount_  = std::max<size_t>(maxCount, 128u);
-        idleEvictFrames_ = std::max<uint64_t>(idleEvictFrames, 120u);
+        maxPooledBytes_  = maxBytes;
+        maxPooledCount_  = maxCount;
+        idleEvictFrames_ = idleEvictFrames;
         ReleaseSRWLockExclusive(&lock_);
+    }
+
+    // Drops at most maxDropsPerCall Ready buffers that exceed the current limits.
+    // Retired (in-flight), active, and otherwise referenced buffers are never touched.
+    size_t TrimExcessReady(size_t maxDropsPerCall = 8u) noexcept {
+        size_t dropped = 0u;
+        while (dropped < maxDropsPerCall) {
+            uint32_t id = 0u;
+            GlBufferOps::DeleteBuffers_t delFn = nullptr;
+            GlBufferOps::CacheInvalidate_t invFn = nullptr;
+            void* cbCtx = nullptr;
+
+            AcquireSRWLockExclusive(&lock_);
+            if (pooledBytes_ <= maxPooledBytes_ && pooledCount_ <= maxPooledCount_) {
+                ReleaseSRWLockExclusive(&lock_);
+                break;
+            }
+            delFn = ops_.glDeleteBuffers;
+            invFn = ops_.onInvalidateBuffer;
+            cbCtx = ops_.callbackCtx;
+            if (!delFn) {
+                ReleaseSRWLockExclusive(&lock_);
+                break;
+            }
+            for (auto mapIt = ready_.begin(); mapIt != ready_.end(); ++mapIt) {
+                auto& entries = mapIt->second;
+                if (entries.empty()) continue;
+                const ReadyEntry entry = entries.back();
+                entries.pop_back();
+                id = entry.id;
+                pooledBytes_ -= std::min(pooledBytes_, mapIt->first.cap);
+                if (pooledCount_ > 0u) --pooledCount_;
+                ++evicted_;
+                if (entries.empty()) ready_.erase(mapIt);
+                break;
+            }
+            ReleaseSRWLockExclusive(&lock_);
+            if (id == 0u) break;
+            if (invFn) invFn(id, cbCtx);
+            delFn(1, &id);
+            ++dropped;
+        }
+        return dropped;
     }
 
     size_t MaxPooledBytes() noexcept {
@@ -224,7 +267,8 @@ public:
         const ActiveEntry entry = it->second;
         activeMap_.erase(it);
 
-        if (pooledBytes_ + entry.cap <= maxPooledBytes_ && pooledCount_ < maxPooledCount_) {
+        if (entry.cap <= maxPooledBytes_ && pooledBytes_ <= maxPooledBytes_ - entry.cap &&
+            pooledCount_ < maxPooledCount_) {
             retiredRing_.push_back(RetiredEntry{id, entry.target, entry.glUsage, entry.cap, curFrame_});
             pooledBytes_ += entry.cap;
             ++pooledCount_;

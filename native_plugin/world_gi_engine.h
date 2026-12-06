@@ -43,6 +43,8 @@
 #include <string>
 #include <vector>
 
+#include "gl_state_cache.h"
+
 namespace hs_world_gi {
 
 inline constexpr uint32_t kMaxGiLights     = 32u;
@@ -51,6 +53,42 @@ inline constexpr uint32_t kMaxGiExtraWalls = 4096u;
 inline constexpr float    kL2HalfExtent    = 32.0f; // 64x64m world grid
 inline constexpr int32_t  kL2GridRes       = 256;   // 0.25m per texel (4x4 texels per 1m DST wall)
 inline constexpr int32_t  kL2CascadeAtlas  = 512;   // 256*2 == 128*4 == 64*8 == 32*16 == 512
+
+struct GiWallBins {
+    std::vector<uint32_t> ranges;  // 256 (start,count) pairs
+    std::vector<uint32_t> indices;
+};
+
+inline bool BuildGiWallBins(const float* walls, uint32_t wallCount,
+                            float centerX, float centerZ, GiWallBins& out) {
+    out.ranges.assign(512u, 0u);
+    out.indices.clear();
+    if (!walls || wallCount == 0u) return true;
+    std::vector<std::vector<uint32_t>> bins(256u);
+    constexpr float kGridMinOffset = -kL2HalfExtent;
+    constexpr float kCell = (2.0f * kL2HalfExtent) / 16.0f;
+    for (uint32_t wi = 0u; wi < wallCount; ++wi) {
+        const float wx = walls[wi * 4u + 0u], wz = walls[wi * 4u + 1u];
+        const float r = (std::max)(walls[wi * 4u + 2u], 0.35f);
+        const float pad = r * 0.94f + 0.60f;
+        const float loX = wx - pad, hiX = wx + pad, loZ = wz - pad, hiZ = wz + pad;
+        const float gridLoX = centerX + kGridMinOffset, gridLoZ = centerZ + kGridMinOffset;
+        const float gridHiX = gridLoX + 2.0f * kL2HalfExtent, gridHiZ = gridLoZ + 2.0f * kL2HalfExtent;
+        if (hiX < gridLoX || loX > gridHiX || hiZ < gridLoZ || loZ > gridHiZ) continue;
+        const int x0 = std::clamp(static_cast<int>(std::floor((loX - gridLoX) / kCell)), 0, 15);
+        const int x1 = std::clamp(static_cast<int>(std::floor((hiX - gridLoX) / kCell)), 0, 15);
+        const int z0 = std::clamp(static_cast<int>(std::floor((loZ - gridLoZ) / kCell)), 0, 15);
+        const int z1 = std::clamp(static_cast<int>(std::floor((hiZ - gridLoZ) / kCell)), 0, 15);
+        for (int z = z0; z <= z1; ++z) for (int x = x0; x <= x1; ++x)
+            bins[static_cast<size_t>(z * 16 + x)].push_back(wi);
+    }
+    for (size_t b = 0u; b < bins.size(); ++b) {
+        out.ranges[b * 2u] = static_cast<uint32_t>(out.indices.size());
+        out.ranges[b * 2u + 1u] = static_cast<uint32_t>(bins[b].size());
+        out.indices.insert(out.indices.end(), bins[b].begin(), bins[b].end());
+    }
+    return true;
+}
 
 // OpenGL constants (self-contained, no GL header dependency)
 inline constexpr uint32_t kGlComputeShader            = 0x91B9u;
@@ -85,7 +123,10 @@ inline constexpr uint32_t kGlTextureWrapS             = 0x2802u;
 inline constexpr uint32_t kGlTextureWrapT             = 0x2803u;
 inline constexpr uint32_t kGlArrayBuffer              = 0x8892u;
 inline constexpr uint32_t kGlArrayBufferBinding       = 0x8894u;
-inline constexpr uint32_t kGlShaderStorageBuffer      = 0x90D2u;
+inline constexpr uint32_t kGlShaderStorageBuffer       = 0x90D2u;
+inline constexpr uint32_t kGlShaderStorageBufferBinding = 0x90D3u;
+inline constexpr uint32_t kGlShaderStorageBufferStart   = 0x90D4u;
+inline constexpr uint32_t kGlShaderStorageBufferSize    = 0x90D5u;
 inline constexpr uint32_t kGlStaticDraw               = 0x88E4u;
 inline constexpr uint32_t kGlDynamicDraw              = 0x88E8u;
 inline constexpr uint32_t kGlTriangleStrip            = 0x0005u;
@@ -204,6 +245,9 @@ struct GlGiOps {
     using DepthMask_t                = void (WINAPI*)(uint8_t);
     using ColorMask_t                = void (WINAPI*)(uint8_t, uint8_t, uint8_t, uint8_t);
     using GetIntegerv_t              = void (WINAPI*)(uint32_t, int32_t*);
+    using GetIntegeriV_t             = void (WINAPI*)(uint32_t, uint32_t, int32_t*);
+    using GetInteger64iV_t            = void (WINAPI*)(uint32_t, uint32_t, int64_t*);
+    using BindBufferRange_t            = void (WINAPI*)(uint32_t, uint32_t, uint32_t, intptr_t, intptr_t);
     using DispatchCompute_t          = void (WINAPI*)(uint32_t, uint32_t, uint32_t);
     using MemoryBarrier_t            = void (WINAPI*)(uint32_t);
     using BindImageTexture_t         = void (WINAPI*)(uint32_t, uint32_t, int32_t, uint8_t, int32_t, uint32_t, uint32_t);
@@ -269,6 +313,9 @@ struct GlGiOps {
     DepthMask_t                glDepthMask                = nullptr;
     ColorMask_t                glColorMask                = nullptr;
     GetIntegerv_t              glGetIntegerv              = nullptr;
+    GetIntegeriV_t             glGetIntegeri_v            = nullptr;
+    GetInteger64iV_t           glGetInteger64i_v          = nullptr;
+    BindBufferRange_t          glBindBufferRange          = nullptr;
     DispatchCompute_t          glDispatchCompute          = nullptr;
     MemoryBarrier_t            glMemoryBarrier            = nullptr;
     BindImageTexture_t         glBindImageTexture         = nullptr;
@@ -445,16 +492,17 @@ layout(binding = 0) uniform sampler2D uShadowHeight;
 layout(binding = 6) uniform sampler2D uPrevIrradiance;
 
 layout(std430, binding = 6) readonly buffer HsWallSsbo {
-    vec4 bExtraWalls[];
+    uint bWallData[];
 };
 
 uniform vec4 uGridBounds;     // (centerX, centerZ, invWorldSpan, halfExtent)
 uniform vec4 uShadowBounds;   // (shCenterX, shCenterZ, shInvWorldSpan, hasShadowHeight)
 uniform vec4 uCounts;         // (lightCount, wallCount, extraWallCount, bounceGain)
 uniform vec4 uPrevGridBounds; // (prevCenterX, prevCenterZ, prevInvSpan, hasPrevIrr)
+uniform int uBinIndexOffset;
+uniform int uWallDataOffset;
 uniform vec4 uLightPos[32];   // (wx, wz, radius, intensity)
 uniform vec4 uLightCol[32];   // (r, g, b, 0)
-uniform vec4 uWallPos[128];   // (wx, wz, radius, 0)
 
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
@@ -481,27 +529,19 @@ void main() {
         }
     }
 
-    // 2A. Legacy uniform walls (up to 128)
-    int wCount = clamp(int(uCounts.y + 0.5), 0, 128);
+    // 2. Conservative 16x16 spatial wall bins (one 4m cell per 16x16 workgroup)
+    int binIdx = clamp(gid.y >> 4, 0, 15) * 16 + clamp(gid.x >> 4, 0, 15);
+    uint rangeBase = uint(binIdx) * 2u;
+    uint binStart = bWallData[rangeBase];
+    uint binCount = bWallData[rangeBase + 1u];
     float occ = 0.0;
     float minWallBoxDist = 100.0;
-    for (int i = 0; i < 128; ++i) {
-        if (i >= wCount) break;
-        vec4 wp = uWallPos[i];
-        float r = max(wp.z, 0.35);
-        vec2 dd = abs(worldXZ - wp.xy) - vec2(r * 0.94);
-        float boxDist = length(max(dd, 0.0)) + min(max(dd.x, dd.y), 0.0);
-        minWallBoxDist = min(minWallBoxDist, boxDist);
-        float wallOcc = 1.0 - smoothstep(-0.06, 0.08, boxDist);
-        occ = max(occ, wallOcc);
-    }
-
-    // 2B. Extended SSBO walls (up to 4,096 walls for mega-bases)
-    int exCount = clamp(int(uCounts.z + 0.5), 0, 4096);
-    for (int i = 0; i < exCount; ++i) {
-        vec4 wp = bExtraWalls[i];
-        float r = max(wp.z, 0.35);
-        vec2 dd = abs(worldXZ - wp.xy) - vec2(r * 0.94);
+    for (uint j = 0u; j < binCount; ++j) {
+        uint wi = bWallData[uint(uBinIndexOffset) + binStart + j];
+        uint wpBase = uint(uWallDataOffset) + wi * 4u;
+        vec2 wp = vec2(uintBitsToFloat(bWallData[wpBase]), uintBitsToFloat(bWallData[wpBase + 1u]));
+        float r = max(uintBitsToFloat(bWallData[wpBase + 2u]), 0.35);
+        vec2 dd = abs(worldXZ - wp) - vec2(r * 0.94);
         float boxDist = length(max(dd, 0.0)) + min(max(dd.x, dd.y), 0.0);
         minWallBoxDist = min(minWallBoxDist, boxDist);
         float wallOcc = 1.0 - smoothstep(-0.06, 0.08, boxDist);
@@ -907,7 +947,10 @@ public:
                     int32_t vpH,
                     const GiConfig& cfg,
                     const SavedAttrib0& hostAttr0,
-                    bool allowTimerQuery) noexcept {
+                    bool allowTimerQuery,
+                    const hs_gl_cache::ThreadState* glCache = nullptr,
+                    bool glCacheTrusted = false,
+                    bool blendCacheTrusted = false) noexcept {
         if (cfg.mode < 1 || !std::isfinite(cfg.strength) || cfg.strength <= 0.001f) {
             ReleaseIfIdle();
             return false;
@@ -926,7 +969,7 @@ public:
         }
 
         // Capture exact host GL state BEFORE any GL mutation (gl_state_cache=0 invariant!)
-        const SavedHostState host = CaptureHostState();
+        const SavedHostState host = CaptureHostState(glCache, glCacheTrusted, blendCacheTrusted);
 
         if (!EnsureL1Resources(vpW, vpH)) {
             RestoreHostState(host, &hostAttr0);
@@ -1022,9 +1065,13 @@ public:
                           float camZ,
                           uint32_t shadowHeightTex,
                           const float shadowBounds[4],
+                           uint32_t shadowContentGen,
                           const GiConfig& cfg,
                           const SavedAttrib0& hostAttr0,
-                          bool allowTimerQuery) noexcept {
+                          bool allowTimerQuery,
+                           const hs_gl_cache::ThreadState* glCache = nullptr,
+                           bool glCacheTrusted = false,
+                           bool blendCacheTrusted = false) noexcept {
         if (cfg.mode < 2 || !std::isfinite(cfg.strength) || cfg.strength <= 0.001f) {
             l2Active_ = false;
             l2GpuMs_  = 0.0f;
@@ -1046,7 +1093,7 @@ public:
         }
 
         // Capture exact host GL state BEFORE any GL mutation (gl_state_cache=0 invariant!)
-        const SavedHostState host = CaptureHostState();
+        const SavedHostState host = CaptureHostState(glCache, glCacheTrusted, blendCacheTrusted);
 
         if (!EnsureL2Resources()) {
             RestoreHostState(host, &hostAttr0);
@@ -1059,16 +1106,6 @@ public:
             return false;
         }
 
-        if (allowTimerQuery) {
-            HarvestTimerQueries();
-        }
-        const bool canQuery = allowTimerQuery && ops_.HasTimerQuery() && EnsureQueries();
-        uint32_t curQuery = 0u;
-        if (canQuery) {
-            curQuery = queries_[querySlot_];
-            ops_.glBeginQuery(kGlTimeElapsed, curQuery);
-        }
-
         // Snap grid center to 1.0m (4 base texels = 1 Cascade-1 probe) -> zero camera pan shimmer
         const float safeCx = std::isfinite(camX) ? camX : 0.0f;
         const float safeCz = std::isfinite(camZ) ? camZ : 0.0f;
@@ -1079,8 +1116,8 @@ public:
         // Pack uniform arrays for lights (max 32) and walls (max 128)
         const uint32_t lCnt = std::min(cfg.lightCount, kMaxGiLights);
         const uint32_t wCnt = std::min(cfg.wallCount, kMaxGiWalls);
-        float lightPos[kMaxGiLights * 4u];
-        float lightCol[kMaxGiLights * 4u];
+        float lightPos[kMaxGiLights * 4u]{};
+        float lightCol[kMaxGiLights * 4u]{};
         for (uint32_t i = 0u; i < lCnt; ++i) {
             const auto& l = cfg.lights[i];
             lightPos[i * 4u + 0u] = l.wx;
@@ -1092,35 +1129,91 @@ public:
             lightCol[i * 4u + 2u] = std::clamp(l.b, 0.0f, 3.0f);
             lightCol[i * 4u + 3u] = 0.0f;
         }
-        float wallPos[kMaxGiWalls * 4u];
+        const uint32_t exCnt = std::min(extraWallsCount_, kMaxGiExtraWalls);
+        const uint32_t totalWallCount = wCnt + exCnt;
+        wallInputCpu_.clear();
+        wallInputCpu_.reserve(static_cast<size_t>(totalWallCount) * 4u);
+        uint32_t wallSig = 2166136261u;
+        auto appendWall = [&](float wx, float wz, float radius, float extra) {
+            const float row[4] = { wx, wz, radius, extra };
+            const uint8_t* bytes = reinterpret_cast<const uint8_t*>(row);
+            for (size_t bi = 0u; bi < sizeof(row); ++bi) wallSig = (wallSig ^ bytes[bi]) * 16777619u;
+            wallInputCpu_.insert(wallInputCpu_.end(), row, row + 4u);
+        };
         for (uint32_t i = 0u; i < wCnt; ++i) {
             const auto& w = cfg.walls[i];
-            wallPos[i * 4u + 0u] = w.wx;
-            wallPos[i * 4u + 1u] = w.wz;
-            wallPos[i * 4u + 2u] = std::clamp(w.radius, 0.25f, 3.0f);
-            wallPos[i * 4u + 3u] = 0.0f;
+            appendWall(w.wx, w.wz, std::clamp(w.radius, 0.25f, 3.0f), 0.0f);
+        }
+        for (uint32_t i = 0u; i < exCnt; ++i) {
+            const float* w = extraWallsCpu_.data() + static_cast<size_t>(i) * 4u;
+            appendWall(w[0], w[1], w[2], w[3]);
+        }
+        wallSig ^= extraWallsGen_ + 0x9e3779b9u + (wallSig << 6) + (wallSig >> 2);
+        const bool rebuildWallBins = cachedWallSnapX_ != snapCx || cachedWallSnapZ_ != snapCz ||
+                                     cachedWallSig_ != wallSig || cachedExtraWallsGen_ != extraWallsGen_;
+        if (rebuildWallBins) {
+            BuildGiWallBins(wallInputCpu_.data(), totalWallCount, snapCx, snapCz, wallBins_);
+            wallSsboCpu_.assign(512u + wallBins_.indices.size() + wallInputCpu_.size(), 0u);
+            std::copy(wallBins_.ranges.begin(), wallBins_.ranges.end(), wallSsboCpu_.begin());
+            const size_t indexOffset = 512u;
+            std::copy(wallBins_.indices.begin(), wallBins_.indices.end(), wallSsboCpu_.begin() + indexOffset);
+            const size_t wallOffset = indexOffset + wallBins_.indices.size();
+            if (!wallInputCpu_.empty()) {
+                std::memcpy(wallSsboCpu_.data() + wallOffset, wallInputCpu_.data(), wallInputCpu_.size() * sizeof(float));
+            }
+            cachedWallSnapX_ = snapCx; cachedWallSnapZ_ = snapCz;
+            cachedWallSig_ = wallSig; cachedExtraWallsGen_ = extraWallsGen_;
+            wallSsboDirty_ = true;
+        }
+        LARGE_INTEGER nowQpc{};
+        QueryPerformanceCounter(&nowQpc);
+        LARGE_INTEGER qpcFreq{};
+        QueryPerformanceFrequency(&qpcFreq);
+        const double qpcFrequency = (qpcFreq.QuadPart > 0) ? static_cast<double>(qpcFreq.QuadPart) : 1.0;
+        const double elapsedMs = lastComputeQpc_ > 0 ?
+            (static_cast<double>(nowQpc.QuadPart - lastComputeQpc_) * 1000.0 / qpcFrequency) : 1.0e9;
+        bool lightStateMatches = (lastLightCount_ == lCnt);
+        for (uint32_t i = 0u; i < lCnt && lightStateMatches; ++i) {
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                if (std::fabs(lightPos[i * 4u + k] - lastLightPos_[i * 4u + k]) >= 0.02f ||
+                    std::fabs(lightCol[i * 4u + k] - lastLightCol_[i * 4u + k]) >= 0.02f) lightStateMatches = false;
+            }
+        }
+        bool shadowStateMatches = (shadowHeightTex == lastShadowHeightTex_);
+        if (shadowStateMatches && shadowBounds) {
+            for (uint32_t i = 0u; i < 4u; ++i) if (std::fabs(shadowBounds[i] - lastShadowBounds_[i]) >= 0.02f) shadowStateMatches = false;
+        }
+        const bool skipCompute = hasPrevIrr_ && texIrradiance_ != 0u &&
+            snapCx == lastSnapCx_ && snapCz == lastSnapCz_ && wallSig == lastWallSig_ &&
+            lightStateMatches && shadowStateMatches && shadowContentGen == lastShadowContentGen_ && cfg.mode == lastMode_ &&
+            cfg.strength == lastConfigStrength_ && l2Str == lastStrength_ && elapsedMs < 16.5;
+        if (allowTimerQuery && !skipCompute) HarvestTimerQueries();
+        const bool canQuery = !skipCompute && allowTimerQuery && ops_.HasTimerQuery() && EnsureQueries();
+        uint32_t curQuery = 0u;
+        if (canQuery) {
+            curQuery = queries_[querySlot_];
+            ops_.glBeginQuery(kGlTimeElapsed, curQuery);
         }
 
-        // ---- Compute Pass 1 (GI 2.0): Build EmissiveGrid + OccluderGrid (SSBO 4096 walls + 1-Frame Multi-Bounce) ----
-        const uint32_t exCnt = extraWallsCount_;
-        if (extraWallsUploadedGen_ != extraWallsGen_ && ssboWalls_ != 0u) {
-            ops_.glBindBuffer(kGlShaderStorageBuffer, ssboWalls_);
-            if (!extraWallsCpu_.empty()) {
-                ops_.glBufferData(kGlShaderStorageBuffer,
-                                  static_cast<intptr_t>(extraWallsCpu_.size() * sizeof(float)),
-                                  extraWallsCpu_.data(), kGlDynamicDraw);
-            }
-            ops_.glBindBuffer(kGlShaderStorageBuffer, 0u);
-            extraWallsUploadedGen_ = extraWallsGen_;
+        // ---- Compute Pass 1 (GI 2.0): Build EmissiveGrid + OccluderGrid (conservative 16x16 wall bins) ----
+
+        if (!skipCompute) {
+        ops_.glBindBuffer(kGlShaderStorageBuffer, ssboWalls_);
+        if (wallSsboDirty_) {
+            ops_.glBufferData(kGlShaderStorageBuffer,
+                              static_cast<intptr_t>(wallSsboCpu_.size() * sizeof(uint32_t)),
+                              wallSsboCpu_.data(), kGlDynamicDraw);
+            wallSsboDirty_ = false;
         }
-        if (ssboWalls_ != 0u) {
-            ops_.glBindBufferBase(kGlShaderStorageBuffer, 6u, ssboWalls_);
-        }
+        ops_.glBindBuffer(kGlShaderStorageBuffer, 0u);
+        ops_.glBindBufferBase(kGlShaderStorageBuffer, 6u, ssboWalls_);
 
         ops_.glUseProgram(progCsBuildGrid_);
         if (locBuildGridBounds_ >= 0) {
             ops_.glUniform4f(locBuildGridBounds_, snapCx, snapCz, invWorldSpan, kL2HalfExtent);
         }
+        if (locBuildBinIndexOffset_ >= 0) ops_.glUniform1i(locBuildBinIndexOffset_, 512);
+        if (locBuildWallDataOffset_ >= 0) ops_.glUniform1i(locBuildWallDataOffset_, static_cast<int32_t>(512u + wallBins_.indices.size()));
         if (locBuildShadowBounds_ >= 0) {
             if (shadowHeightTex != 0u && shadowBounds) {
                 ops_.glUniform4f(locBuildShadowBounds_, shadowBounds[0], shadowBounds[1], shadowBounds[2], 1.0f);
@@ -1131,8 +1224,8 @@ public:
         if (locBuildCounts_ >= 0) {
             ops_.glUniform4f(locBuildCounts_,
                              static_cast<float>(lCnt),
-                             static_cast<float>(wCnt),
-                             static_cast<float>(exCnt),
+                             static_cast<float>(totalWallCount),
+                             0.0f,
                              0.38f);
         }
         if (locBuildPrevBounds_ >= 0) {
@@ -1143,9 +1236,6 @@ public:
         if (lCnt > 0u) {
             if (locBuildLightPos_ >= 0) ops_.glUniform4fv(locBuildLightPos_, static_cast<int32_t>(lCnt), lightPos);
             if (locBuildLightCol_ >= 0) ops_.glUniform4fv(locBuildLightCol_, static_cast<int32_t>(lCnt), lightCol);
-        }
-        if (wCnt > 0u && locBuildWallPos_ >= 0) {
-            ops_.glUniform4fv(locBuildWallPos_, static_cast<int32_t>(wCnt), wallPos);
         }
         ops_.glActiveTexture(kGlTexture0);
         ops_.glBindTexture(kGlTexture2D, shadowHeightTex);
@@ -1239,7 +1329,7 @@ public:
             ops_.glUniform4f(locResGridBounds_, snapCx, snapCz, invWorldSpan, kL2HalfExtent);
         }
         if (locResCounts_ >= 0) {
-            ops_.glUniform4f(locResCounts_, static_cast<float>(lCnt), static_cast<float>(wCnt), static_cast<float>(exCnt), 0.0f);
+            ops_.glUniform4f(locResCounts_, static_cast<float>(lCnt), static_cast<float>(totalWallCount), 0.0f, 0.0f);
         }
         if (lCnt > 0u && locResLightPos_ >= 0) {
             ops_.glUniform4fv(locResLightPos_, static_cast<int32_t>(lCnt), lightPos);
@@ -1259,6 +1349,17 @@ public:
             hasPrevIrr_ = true;
         }
         ++l2Dispatches_;
+        lastSnapCx_ = snapCx; lastSnapCz_ = snapCz;
+        lastWallSig_ = wallSig; lastMode_ = cfg.mode; lastStrength_ = l2Str; lastConfigStrength_ = cfg.strength;
+        lastLightCount_ = lCnt;
+        std::memcpy(lastLightPos_, lightPos, sizeof(lightPos));
+        std::memcpy(lastLightCol_, lightCol, sizeof(lightCol));
+        lastShadowHeightTex_ = shadowHeightTex;
+        lastShadowContentGen_ = shadowContentGen;
+        if (shadowBounds) std::memcpy(lastShadowBounds_, shadowBounds, sizeof(lastShadowBounds_));
+        else std::memset(lastShadowBounds_, 0, sizeof(lastShadowBounds_));
+        lastComputeQpc_ = nowQpc.QuadPart;
+        }
 
         // ---- World-Space Ground Composite onto PrimaryRT (via curPV_, strictly BEFORE standing entities) ----
         ops_.glBindFramebuffer(kGlFramebuffer, primaryFbo);
@@ -1325,9 +1426,15 @@ private:
         int32_t tex0           = 0;
         int32_t tex1           = 0;
         int32_t tex2           = 0;
+        int32_t tex3           = 0;
+        int32_t tex4           = 0;
         int32_t tex5           = 0;
         int32_t tex6           = 0;
         int32_t arrayBuf       = 0;
+        int32_t ssbo6          = 0;
+        int32_t ssboGeneric    = 0;
+        int64_t ssbo6Start     = 0;
+        int64_t ssbo6Size      = 0;
         int32_t colorMask[4]   = { 1, 1, 1, 1 };
         int32_t depthMask      = 1;
         int32_t blendEqRgb     = static_cast<int32_t>(kGlFuncAdd);
@@ -1343,39 +1450,68 @@ private:
         bool    stencilTest    = false;
     };
 
-    SavedHostState CaptureHostState() noexcept {
+    SavedHostState CaptureHostState(const hs_gl_cache::ThreadState* glCache,
+                                    bool glCacheTrusted, bool blendCacheTrusted) noexcept {
         SavedHostState s{};
+        const bool trust = glCache && glCacheTrusted;
         ops_.glGetIntegerv(kGlDrawFramebufferBinding, &s.drawFbo);
         ops_.glGetIntegerv(kGlReadFramebufferBinding, &s.readFbo);
-        ops_.glGetIntegerv(kGlCurrentProgram, &s.program);
-        ops_.glGetIntegerv(kGlViewport, s.vp);
-        ops_.glGetIntegerv(kGlActiveTexture, &s.activeTex);
-        ops_.glGetIntegerv(kGlArrayBufferBinding, &s.arrayBuf);
-        ops_.glGetIntegerv(kGlColorWritemask, s.colorMask);
-        ops_.glGetIntegerv(kGlDepthWritemask, &s.depthMask);
-        ops_.glGetIntegerv(kGlBlendEquationRgb, &s.blendEqRgb);
-        ops_.glGetIntegerv(kGlBlendEquationAlpha, &s.blendEqAlpha);
-        ops_.glGetIntegerv(kGlBlendSrcRgb, &s.blendSrcRgb);
-        ops_.glGetIntegerv(kGlBlendDstRgb, &s.blendDstRgb);
-        ops_.glGetIntegerv(kGlBlendSrcAlpha, &s.blendSrcAlpha);
-        ops_.glGetIntegerv(kGlBlendDstAlpha, &s.blendDstAlpha);
-        if (ops_.glIsEnabled) {
-            s.blend       = (ops_.glIsEnabled(kGlBlend) != 0);
-            s.depthTest   = (ops_.glIsEnabled(kGlDepthTest) != 0);
-            s.cullFace    = (ops_.glIsEnabled(kGlCullFace) != 0);
-            s.scissorTest = (ops_.glIsEnabled(kGlScissorTest) != 0);
-            s.stencilTest = (ops_.glIsEnabled(kGlStencilTest) != 0);
+        if (trust && glCache->curProgram != hs_gl_cache::kInvalidId) s.program = static_cast<int32_t>(glCache->curProgram);
+        else ops_.glGetIntegerv(kGlCurrentProgram, &s.program);
+        if (trust && glCache->vpValid) std::memcpy(s.vp, glCache->vp, sizeof(s.vp));
+        else ops_.glGetIntegerv(kGlViewport, s.vp);
+        if (trust && glCache->activeUnit >= 0) s.activeTex = static_cast<int32_t>(kGlTexture0) + glCache->activeUnit;
+        else ops_.glGetIntegerv(kGlActiveTexture, &s.activeTex);
+        if (trust && glCache->boundArrayBuf != hs_gl_cache::kInvalidId) s.arrayBuf = static_cast<int32_t>(glCache->boundArrayBuf);
+        else ops_.glGetIntegerv(kGlArrayBufferBinding, &s.arrayBuf);
+        if (computeSupported_ && ops_.glGetIntegeri_v) {
+            ops_.glGetIntegerv(kGlShaderStorageBufferBinding, &s.ssboGeneric);
+            ops_.glGetIntegeri_v(kGlShaderStorageBufferBinding, 6u, &s.ssbo6);
+            if (s.ssbo6 != 0 && ops_.glGetInteger64i_v) {
+                ops_.glGetInteger64i_v(kGlShaderStorageBufferStart, 6u, &s.ssbo6Start);
+                ops_.glGetInteger64i_v(kGlShaderStorageBufferSize, 6u, &s.ssbo6Size);
+            }
         }
-        ops_.glActiveTexture(kGlTexture0);
-        ops_.glGetIntegerv(kGlTextureBinding2D, &s.tex0);
-        ops_.glActiveTexture(kGlTexture0 + 1u);
-        ops_.glGetIntegerv(kGlTextureBinding2D, &s.tex1);
-        ops_.glActiveTexture(kGlTexture0 + 2u);
-        ops_.glGetIntegerv(kGlTextureBinding2D, &s.tex2);
-        ops_.glActiveTexture(kGlTexture0 + 5u);
-        ops_.glGetIntegerv(kGlTextureBinding2D, &s.tex5);
-        ops_.glActiveTexture(kGlTexture0 + 6u);
-        ops_.glGetIntegerv(kGlTextureBinding2D, &s.tex6);
+        if (trust && glCache->colorMask >= 0) {
+            const int32_t mask = glCache->colorMask;
+            for (int i = 0; i < 4; ++i) s.colorMask[i] = (mask >> i) & 1;
+        } else ops_.glGetIntegerv(kGlColorWritemask, s.colorMask);
+        if (trust && glCache->depthMask >= 0) s.depthMask = glCache->depthMask;
+        else ops_.glGetIntegerv(kGlDepthWritemask, &s.depthMask);
+        if (trust && blendCacheTrusted && glCache->blendEq != hs_gl_cache::kInvalidId) {
+            s.blendEqRgb = s.blendEqAlpha = static_cast<int32_t>(glCache->blendEq);
+        } else {
+            ops_.glGetIntegerv(kGlBlendEquationRgb, &s.blendEqRgb);
+            ops_.glGetIntegerv(kGlBlendEquationAlpha, &s.blendEqAlpha);
+        }
+        if (trust && blendCacheTrusted && glCache->blendSrc != hs_gl_cache::kInvalidId && glCache->blendDst != hs_gl_cache::kInvalidId) {
+            s.blendSrcRgb = s.blendSrcAlpha = static_cast<int32_t>(glCache->blendSrc);
+            s.blendDstRgb = s.blendDstAlpha = static_cast<int32_t>(glCache->blendDst);
+        } else {
+            ops_.glGetIntegerv(kGlBlendSrcRgb, &s.blendSrcRgb);
+            ops_.glGetIntegerv(kGlBlendDstRgb, &s.blendDstRgb);
+            ops_.glGetIntegerv(kGlBlendSrcAlpha, &s.blendSrcAlpha);
+            ops_.glGetIntegerv(kGlBlendDstAlpha, &s.blendDstAlpha);
+        }
+        auto cap = [&](uint32_t glCap, size_t cacheIdx) noexcept {
+            if (trust && cacheIdx < hs_gl_cache::kNumCaps && glCache->caps[cacheIdx] >= 0) return glCache->caps[cacheIdx] != 0;
+            return ops_.glIsEnabled && ops_.glIsEnabled(glCap) != 0;
+        };
+        s.blend = cap(kGlBlend, 0u);
+        s.depthTest = cap(kGlDepthTest, 1u);
+        s.cullFace = cap(kGlCullFace, 2u);
+        s.scissorTest = cap(kGlScissorTest, 3u);
+        s.stencilTest = cap(kGlStencilTest, 4u);
+        auto getTex = [&](uint32_t unit, int32_t& dst) noexcept {
+            if (trust && unit < hs_gl_cache::kMaxTexUnits && glCache->boundTex2D[unit] != hs_gl_cache::kInvalidId) {
+                dst = static_cast<int32_t>(glCache->boundTex2D[unit]);
+            } else {
+                ops_.glActiveTexture(kGlTexture0 + unit);
+                ops_.glGetIntegerv(kGlTextureBinding2D, &dst);
+            }
+        };
+        getTex(0u, s.tex0); getTex(1u, s.tex1); getTex(2u, s.tex2);
+        getTex(3u, s.tex3); getTex(4u, s.tex4); getTex(5u, s.tex5); getTex(6u, s.tex6);
         return s;
     }
 
@@ -1428,10 +1564,23 @@ private:
             ops_.glDisableVertexAttribArray(0u);
             ops_.glBindBuffer(kGlArrayBuffer, static_cast<uint32_t>(s.arrayBuf));
         }
+        if (computeSupported_ && ops_.glGetIntegeri_v && ops_.glBindBufferBase && ops_.glBindBuffer) {
+            if (s.ssbo6 != 0 && s.ssbo6Start >= 0 && s.ssbo6Size > 0 && ops_.glGetInteger64i_v && ops_.glBindBufferRange) {
+                ops_.glBindBufferRange(kGlShaderStorageBuffer, 6u, static_cast<uint32_t>(s.ssbo6),
+                                       static_cast<intptr_t>(s.ssbo6Start), static_cast<intptr_t>(s.ssbo6Size));
+            } else {
+                ops_.glBindBufferBase(kGlShaderStorageBuffer, 6u, static_cast<uint32_t>(s.ssbo6));
+            }
+            ops_.glBindBuffer(kGlShaderStorageBuffer, static_cast<uint32_t>(s.ssboGeneric));
+        }
         ops_.glActiveTexture(kGlTexture0 + 6u);
         ops_.glBindTexture(kGlTexture2D, static_cast<uint32_t>(s.tex6));
         ops_.glActiveTexture(kGlTexture0 + 5u);
         ops_.glBindTexture(kGlTexture2D, static_cast<uint32_t>(s.tex5));
+        ops_.glActiveTexture(kGlTexture0 + 4u);
+        ops_.glBindTexture(kGlTexture2D, static_cast<uint32_t>(s.tex4));
+        ops_.glActiveTexture(kGlTexture0 + 3u);
+        ops_.glBindTexture(kGlTexture2D, static_cast<uint32_t>(s.tex3));
         ops_.glActiveTexture(kGlTexture0 + 2u);
         ops_.glBindTexture(kGlTexture2D, static_cast<uint32_t>(s.tex2));
         ops_.glActiveTexture(kGlTexture0 + 1u);
@@ -1685,10 +1834,11 @@ private:
             locBuildGridBounds_   = ops_.glGetUniformLocation(progCsBuildGrid_, "uGridBounds");
             locBuildShadowBounds_ = ops_.glGetUniformLocation(progCsBuildGrid_, "uShadowBounds");
             locBuildCounts_       = ops_.glGetUniformLocation(progCsBuildGrid_, "uCounts");
+            locBuildBinIndexOffset_ = ops_.glGetUniformLocation(progCsBuildGrid_, "uBinIndexOffset");
+            locBuildWallDataOffset_ = ops_.glGetUniformLocation(progCsBuildGrid_, "uWallDataOffset");
             locBuildPrevBounds_   = ops_.glGetUniformLocation(progCsBuildGrid_, "uPrevGridBounds");
             locBuildLightPos_     = ops_.glGetUniformLocation(progCsBuildGrid_, "uLightPos");
             locBuildLightCol_     = ops_.glGetUniformLocation(progCsBuildGrid_, "uLightCol");
-            locBuildWallPos_      = ops_.glGetUniformLocation(progCsBuildGrid_, "uWallPos");
 
             locJfaStep_           = ops_.glGetUniformLocation(progJfaStep_, "uJumpStep");
             locJfaWorldSpan_      = ops_.glGetUniformLocation(progJfaSdf_,  "uWorldSpan");
@@ -1728,6 +1878,7 @@ private:
                 ops_.glBufferData(kGlShaderStorageBuffer, static_cast<intptr_t>(sizeof(zeroWalls)), zeroWalls, kGlDynamicDraw);
                 ops_.glBindBuffer(kGlShaderStorageBuffer, 0u);
                 extraWallsUploadedGen_ = 0u;
+                wallSsboDirty_ = true;
             }
             if (ops_.logFn) {
                 ops_.logFn("[VISUAL][GI_L2] GI 2.0 Ready (8-Pass JFA Euclidean SDF + Direction-First 4-Tap Bilinear RC + 4096-Wall SSBO + 1-Frame Multi-Bounce)");
@@ -1792,6 +1943,13 @@ private:
         delTex(texPrevIrr_);
         if (ssboWalls_) { ops_.glDeleteBuffers(1, &ssboWalls_); ssboWalls_ = 0u; }
         hasPrevIrr_ = false;
+        lastComputeQpc_ = 0;
+        lastSnapCx_ = lastSnapCz_ = 1.0e30f;
+        lastWallSig_ = 0u;
+        cachedWallSnapX_ = cachedWallSnapZ_ = 1.0e30f;
+        cachedWallSig_ = 0u;
+        cachedExtraWallsGen_ = 0xFFFFFFFFu;
+        wallSsboDirty_ = true;
         extraWallsUploadedGen_ = 0u;
     }
 
@@ -1824,6 +1982,18 @@ private:
         texCascA_ = texCascB_ = texIrradiance_ = texPrevIrr_ = 0u;
         ssboWalls_ = 0u;
         hasPrevIrr_ = false;
+        lastComputeQpc_ = 0;
+        lastSnapCx_ = lastSnapCz_ = 1.0e30f;
+        lastWallSig_ = 0u;
+        lastLightCount_ = 0u;
+        lastShadowHeightTex_ = 0u;
+        lastShadowContentGen_ = 0u;
+        lastConfigStrength_ = -1.0f;
+        std::memset(lastShadowBounds_, 0, sizeof(lastShadowBounds_));
+        cachedWallSnapX_ = cachedWallSnapZ_ = 1.0e30f;
+        cachedWallSig_ = 0u;
+        cachedExtraWallsGen_ = 0xFFFFFFFFu;
+        wallSsboDirty_ = true;
         extraWallsUploadedGen_ = 0u;
         l1SceneW_ = l1SceneH_ = 0;
     }
@@ -1880,6 +2050,16 @@ private:
     uint32_t texIrradiance_ = 0u;
     uint32_t texPrevIrr_    = 0u;
     uint32_t ssboWalls_     = 0u;
+    int32_t  locBuildBinIndexOffset_ = -1;
+    int32_t  locBuildWallDataOffset_ = -1;
+    std::vector<float> wallInputCpu_;
+    std::vector<uint32_t> wallSsboCpu_;
+    GiWallBins wallBins_;
+    float cachedWallSnapX_ = 1.0e30f;
+    float cachedWallSnapZ_ = 1.0e30f;
+    uint32_t cachedWallSig_ = 0u;
+    uint32_t cachedExtraWallsGen_ = 0xFFFFFFFFu;
+    bool     wallSsboDirty_ = true;
 
     uint32_t progCsBuildGrid_      = 0u;
     int32_t  locBuildGridBounds_   = -1;
@@ -1888,7 +2068,6 @@ private:
     int32_t  locBuildPrevBounds_   = -1;
     int32_t  locBuildLightPos_     = -1;
     int32_t  locBuildLightCol_     = -1;
-    int32_t  locBuildWallPos_      = -1;
 
     uint32_t progJfaSeed_     = 0u;
     uint32_t progJfaStep_     = 0u;
@@ -1916,6 +2095,18 @@ private:
     uint32_t           extraWallsCount_       = 0u;
     uint32_t           extraWallsGen_         = 0u;
     uint32_t           extraWallsUploadedGen_ = 0u;
+    int64_t            lastComputeQpc_ = 0;
+    float              lastSnapCx_ = 1.0e30f, lastSnapCz_ = 1.0e30f;
+    uint32_t           lastWallSig_ = 0u;
+    uint32_t           lastLightCount_ = 0u;
+    float              lastLightPos_[kMaxGiLights * 4u]{};
+    float              lastLightCol_[kMaxGiLights * 4u]{};
+    uint32_t           lastShadowHeightTex_ = 0u;
+    uint32_t           lastShadowContentGen_ = 0u;
+    float              lastShadowBounds_[4]{};
+    int                lastMode_ = -1;
+    float              lastStrength_ = -1.0f;
+    float              lastConfigStrength_ = -1.0f;
     uint64_t           l2Dispatches_          = 0ULL;
 
     uint32_t queries_[4]    = { 0u, 0u, 0u, 0u };

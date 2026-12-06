@@ -194,6 +194,10 @@ using GlGetFloatv_t              = void (WINAPI*)(uint32_t, float*);
 using GlTexParameterf_t          = void (WINAPI*)(uint32_t, uint32_t, float);
 using GlFinish_t                 = void (WINAPI*)();
 
+using GlProgramParameteri_t = void (WINAPI*)(uint32_t, uint32_t, int32_t);
+using GlGetProgramBinary_t = void (WINAPI*)(uint32_t, int32_t, int32_t*, uint32_t*, void*);
+using GlProgramBinary_t = void (WINAPI*)(uint32_t, uint32_t, const void*, int32_t);
+
 struct WglRuntime {
     HMODULE                 hOpengl32 = nullptr;
     HMODULE                 hGdi32    = nullptr;
@@ -223,6 +227,10 @@ struct WglRuntime {
     GlGetFloatv_t           pGlGetFloatv     = nullptr;
     GlTexParameterf_t       pGlTexParameterf = nullptr;
     GlFinish_t              pGlFinish        = nullptr;
+    GlProgramParameteri_t   pGlProgramParameteri = nullptr;
+    GlGetProgramBinary_t    pGlGetProgramBinary = nullptr;
+    GlProgramBinary_t       pGlProgramBinary = nullptr;
+    bool                    hasProgramBinary = false;
 
     int                            chosenArbPixelFormat = 0;
     PIXELFORMATDESCRIPTOR          chosenArbPfd{};
@@ -275,6 +283,16 @@ struct WglRuntime {
             p = hOpengl32 ? reinterpret_cast<void*>(GetProcAddress(hOpengl32, name)) : nullptr;
         }
         return p;
+    }
+
+    void ResolveProgramBinaryProcs(bool arbExtension, int glMajor, int glMinor) noexcept {
+        pGlProgramParameteri = reinterpret_cast<GlProgramParameteri_t>(ResolveGlProc("glProgramParameteri"));
+        if (!pGlProgramParameteri) pGlProgramParameteri = reinterpret_cast<GlProgramParameteri_t>(ResolveGlProc("glProgramParameteriARB"));
+        pGlGetProgramBinary = reinterpret_cast<GlGetProgramBinary_t>(ResolveGlProc("glGetProgramBinary"));
+        pGlProgramBinary = reinterpret_cast<GlProgramBinary_t>(ResolveGlProc("glProgramBinary"));
+        hasProgramBinary = hs_gpu_compat::HasProgramBinaryCapability(
+            arbExtension, glMajor, glMinor, pGlProgramParameteri != nullptr,
+            pGlGetProgramBinary != nullptr, pGlProgramBinary != nullptr);
     }
 
     void ResolveWglArbProcsOnCurrent() noexcept {
@@ -354,6 +372,7 @@ struct ProbeResult {
     bool        hasInstancedDraw  = false;
     bool        hasBaseVertex     = false;
     bool        hasBindlessTexture = false;
+    bool        hasProgramBinary = false;
     bool        isNvidiaVendor    = false;
     bool        hasNonUniformBindless = false;
     bool        ccTexelFetchReady = false;
@@ -929,6 +948,8 @@ inline ProbeResult ProbeNativeEs2Support(BackendMode mode,
 
     out.glMajor = glMaj;
     out.glMinor = glMin;
+    rt.ResolveProgramBinaryProcs(ContainsExtensionToken(sExts, "GL_ARB_get_program_binary"), glMaj, glMin);
+    out.hasProgramBinary = rt.hasProgramBinary;
     out.hasAniso = ContainsExtensionToken(sExts, "GL_EXT_texture_filter_anisotropic") ||
                    ContainsExtensionToken(sExts, "GL_ARB_texture_filter_anisotropic");
     out.hasMapBufferRange = ContainsExtensionToken(sExts, "GL_ARB_map_buffer_range") ||

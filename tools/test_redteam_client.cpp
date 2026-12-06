@@ -59,6 +59,27 @@
     } \
 } while (0)
 
+static hs_sprite_batch::GlBatchOps::GetIntegerv_t g_testSpritePrevGetInt = nullptr;
+static void ConfigureSpriteBatchStateTestOps(hs_sprite_batch::GlBatchOps& ops) {
+    g_testSpritePrevGetInt = ops.glGetIntegerv;
+    ops.glGetIntegerv = [](uint32_t pname, int32_t* p) WINAPI {
+        if (!p) return;
+        switch (pname) {
+            case 0x80C9u: *p = 0x0302; return; // GL_BLEND_SRC_RGB = SRC_ALPHA
+            case 0x80C8u: *p = 0x0303; return; // GL_BLEND_DST_RGB
+            case 0x80CBu: *p = 1; return;       // GL_BLEND_SRC_ALPHA = ONE
+            case 0x80CAu: *p = 0x0303; return; // GL_BLEND_DST_ALPHA
+            case 0x8009u: case 0x883Du: *p = 0x8006; return; // FUNC_ADD
+            case 0x90D3u: *p = 0; return;       // SSBO generic binding
+            default: if (g_testSpritePrevGetInt) g_testSpritePrevGetInt(pname, p); else *p = 0; return;
+        }
+    };
+    if (!ops.glGetIntegeri_v) ops.glGetIntegeri_v = [](uint32_t, uint32_t, int32_t* p) WINAPI { if (p) *p = 0; };
+    if (!ops.glBindBufferBase) ops.glBindBufferBase = [](uint32_t, uint32_t, uint32_t) WINAPI {};
+    if (!ops.glBlendFuncSeparate) ops.glBlendFuncSeparate = [](uint32_t, uint32_t, uint32_t, uint32_t) WINAPI {};
+    if (!ops.glBlendEquationSeparate) ops.glBlendEquationSeparate = [](uint32_t, uint32_t) WINAPI {};
+}
+
 struct FakeFrameLimiter {
     uint64_t pad0;
     float targetDt; // +0x08 (exact match with DST FrameLimiter)
@@ -104,6 +125,29 @@ static float ComputeRealDtGcBudgetSec(float actualDt) {
 }
 
 int main() {
+    // Shadow rewrite contract: compatibility height encoding, pitch-invariant height, conditional point-source anchor, and perpendicular billboard width.
+    {
+        using namespace hs_world_shadow;
+        CHECK(std::strstr(kShadowBatchFs, "clamp(h/7.5") != nullptr);
+        CHECK(std::strstr(kShadowBatchFs16, "step(0.06,cov)") != nullptr);
+        CHECK(std::strstr(kShadowBatchVs, "refXZ=isBB?anch:pUp") != nullptr);
+        CHECK(std::strstr(kShadowBatchVs, "splay=") == nullptr);
+        CHECK(std::strstr(kShadowBatchVs, "upCos") != nullptr);
+        CHECK(std::strstr(kShadowBatchVs, "aboveL") == nullptr);
+        CHECK(std::strstr(kShadowBatchVs, "perp=vec2(-castDir.y,castDir.x)") != nullptr);
+        CHECK(std::strstr(kShadowBatchGpuVs, "pUp=vec2(wx,wz)-tiltV*dy+axis*ho") != nullptr);
+        CHECK(std::strstr(kShadowBatchGpuVs, "refXZ=isBB?anch:pUp") != nullptr);
+        CHECK(std::strstr(kShadowBatchGpuVs, "perp=vec2(-castDir.y,castDir.x)") != nullptr);
+        CHECK(std::strstr(kShadowBatchGpuVs, "upCos") != nullptr);
+        CHECK(std::strstr(kShadowBatchGpuVs, "aboveL") == nullptr);
+        CHECK(std::strstr(kShadowBatchGpuVs, "splay=") == nullptr);
+        CHECK(std::strstr(kShadowBatchGpuFs, "cov<0.03") == nullptr); // Native path has no ANGLE depth discard.
+        CHECK(std::strstr(kShadowCompositeFs, "visC.g") != nullptr);
+        CHECK(std::strstr(kShadowCompositeFs, "u_filterCfg.x*clamp(u_ptCol1.w") != nullptr);
+        CHECK(std::strstr(kCanopyExtractFs, "u_shadowHeight") == nullptr);
+        CHECK(std::strstr(kShadowCompositeFs, "d20+hl0*hl0") != nullptr);
+        std::printf("[PASS] Shadow rewrite contracts: ShadowHeight encoding, pitch-invariant height, conditional point-source anchor, perpendicular billboard width\n");
+    }
     // [1] Concurrent zero-.text-write W^X stress test (VETO-CLIENT-01 regression proof)
     {
         uint8_t* codePage = static_cast<uint8_t*>(
@@ -1574,13 +1618,16 @@ int main() {
         CHECK(!hs_fs_neg::IsCacheableReadOnlyAssetPath(L"D:\\DST\\bin64\\dinput8.dll"));
         CHECK(!hs_fs_neg::IsCacheableReadOnlyAssetPath(L"D:\\DST\\mods\\workshop-1\\temp.tmp"));
         hs_fs_neg::NegativeStatCache ncache;
-        ncache.Insert(h1, h2, 1000ULL, 500ULL);
-        CHECK(ncache.Lookup(h1, h2, 1200ULL));
-        CHECK(!ncache.Lookup(h1, h2, 1500ULL)); // expired at exact TTL!
-        ncache.Insert(h1, h2, 2000ULL, 500ULL);
-        CHECK(ncache.Lookup(h1, h2, 2100ULL));
-        ncache.InvalidateAll(); // write-op epoch bump!
-        CHECK(!ncache.Lookup(h1, h2, 2100ULL));
+        const wchar_t* cachePath = L"D:/Steam/DST/mods/workshop-123/images/foo.TEX";
+        uint64_t epoch = ncache.CaptureEpoch();
+        CHECK(ncache.InsertIfEpoch(cachePath, epoch, 1000ULL, 500ULL));
+        CHECK(ncache.Lookup(cachePath, 1200ULL));
+        CHECK(!ncache.Lookup(cachePath, 1500ULL)); // expired at exact TTL!
+        epoch = ncache.CaptureEpoch();
+        CHECK(ncache.InsertIfEpoch(cachePath, epoch, 2000ULL, 500ULL));
+        CHECK(ncache.Lookup(cachePath, 2100ULL));
+        { auto mutation = ncache.BeginMutation(); CHECK(!ncache.Lookup(cachePath, 2100ULL)); }
+        CHECK(!ncache.Lookup(cachePath, 2100ULL));
 
         // Adaptive De-Jitter Entity Interp (0ms steady vs smooth jitter expansion)
         auto evalDeJitter = [](const std::vector<float>& arrivals, float& outJitter, float& outEffPeriod) {
@@ -2536,8 +2583,14 @@ int main() {
         mops.glEnableVertexAttribArray = [](uint32_t) WINAPI {};
         mops.glDisableVertexAttribArray = [](uint32_t) WINAPI {};
         mops.glGetIntegerv = [](uint32_t pname, int32_t* out) WINAPI {
+            if (!out) return;
             if (pname == kGlMaxTextureImageUnits) *out = 16;
+            else *out = 1;
         };
+        mops.glGetIntegeri_v = [](uint32_t, uint32_t, int32_t* out) WINAPI { if (out) *out = 1; };
+        mops.glBindBufferBase = [](uint32_t, uint32_t, uint32_t) WINAPI {};
+        mops.glBlendFuncSeparate = [](uint32_t, uint32_t, uint32_t, uint32_t) WINAPI {};
+        mops.glBlendEquationSeparate = [](uint32_t, uint32_t) WINAPI {};
         mops.glGetBufferParameteriv = [](uint32_t target, uint32_t pname, int32_t* out) WINAPI {
             if (!out) return;
             const uint32_t id = (target == kGlArrayBuffer) ? g_mkSb->boundVbo : g_mkSb->boundIbo;
@@ -2575,6 +2628,7 @@ int main() {
         for (uint32_t s = 0; s < kMaxBatchTexSlots; ++s) prog.locBatchTex[s] = static_cast<int32_t>(30 + s);
 
         SpriteBatcher sb;
+        ConfigureSpriteBatchStateTestOps(mops);
         sb.SetOps(mops);
         sb.SetEnabled(true);
         sb.OnUseProgram(1, &prog);
@@ -2734,6 +2788,9 @@ int main() {
             gops.glDisableVertexAttribArray = reinterpret_cast<GlBatchOps::DisableVertexAttribArray_t>(findP("glDisableVertexAttribArray"));
             gops.glDrawElements             = reinterpret_cast<GlBatchOps::DrawElements_t>(findP("glDrawElements"));
             gops.glGetIntegerv              = reinterpret_cast<GlBatchOps::GetIntegerv_t>(findP("glGetIntegerv"));
+            gops.glGetIntegeri_v            = reinterpret_cast<GlBatchOps::GetIntegeri_v_t>(rt.ResolveGlProc("glGetIntegeri_v"));
+            gops.glBlendFuncSeparate        = reinterpret_cast<GlBatchOps::BlendFuncSeparate_t>(opt.glBlendFuncSeparate);
+            gops.glBlendEquationSeparate    = reinterpret_cast<GlBatchOps::BlendEquationSeparate_t>(opt.glBlendEquationSeparate);
             gops.glGetBufferParameteriv     = reinterpret_cast<GlBatchOps::GetBufferParameteriv_t>(opt.glGetBufferParameteriv);
             gops.glGetBufferSubData         = reinterpret_cast<GlBatchOps::GetBufferSubData_t>(opt.glGetBufferSubData);
             CHECK(gops.glGetBufferParameteriv != nullptr && gops.glGetBufferSubData != nullptr);
@@ -2853,6 +2910,7 @@ int main() {
             gops.glVertexAttribPointer(0, 4, kGlFloat, 0, 16, nullptr);
 
             SpriteBatcher liveSb;
+            ConfigureSpriteBatchStateTestOps(gops);
             liveSb.SetOps(gops);
             liveSb.SetEnabled(true);
             liveSb.OnUseProgram(prg, &liveInfo);
@@ -4190,8 +4248,8 @@ int main() {
         const auto bLow  = ComputeTierBudget(HardwareTier::Low, caps32g);
         const auto bBal  = ComputeTierBudget(HardwareTier::Balanced, caps32g);
         const auto bUnl  = ComputeTierBudget(HardwareTier::Unleashed, caps32g);
-        CHECK(bLow.vbPoolMaxBytes == 32u * 1024u * 1024u && bBal.vbPoolMaxBytes == 64u * 1024u * 1024u && bUnl.vbPoolMaxBytes == 256u * 1024u * 1024u);
-        CHECK(bLow.spriteShadowCacheBytes == 32u * 1024u * 1024u && bBal.spriteShadowCacheBytes == 64u * 1024u * 1024u && bUnl.spriteShadowCacheBytes == 256u * 1024u * 1024u);
+        CHECK(bLow.vbPoolMaxBytes == 32u * 1024u * 1024u && bBal.vbPoolMaxBytes == 64u * 1024u * 1024u && bUnl.vbPoolMaxBytes == 64u * 1024u * 1024u);
+        CHECK(bLow.spriteShadowCacheBytes == 32u * 1024u * 1024u && bBal.spriteShadowCacheBytes == 64u * 1024u * 1024u && bUnl.spriteShadowCacheBytes == 64u * 1024u * 1024u);
         CHECK(bLow.animShedL1Ents == 500u && bBal.animShedL1Ents == 900u && bUnl.animShedL1Ents == 3500u);
         CHECK(!bLow.prewarmMods && !bBal.prewarmMods && bUnl.prewarmMods);
         CHECK(!bLow.persistentSpriteRing && bBal.persistentSpriteRing && bUnl.persistentSpriteRing);
@@ -4271,7 +4329,10 @@ int main() {
             sops.glVertexAttribPointer = [](uint32_t, int32_t, uint32_t, uint8_t, int32_t, const void*) WINAPI {};
             sops.glEnableVertexAttribArray  = [](uint32_t) WINAPI {};
             sops.glDisableVertexAttribArray = [](uint32_t) WINAPI {};
-            sops.glGetIntegerv = [](uint32_t pn, int32_t* o) WINAPI { if (pn == kGlMaxTextureImageUnits) *o = 16; };
+            sops.glGetIntegerv = [](uint32_t pn, int32_t* o) WINAPI { if (!o) return; *o = (pn == kGlMaxTextureImageUnits) ? 16 : 1; };
+            sops.glGetIntegeri_v = [](uint32_t, uint32_t, int32_t* o) WINAPI { if (o) *o = 1; };
+            sops.glBlendFuncSeparate = [](uint32_t, uint32_t, uint32_t, uint32_t) WINAPI {};
+            sops.glBlendEquationSeparate = [](uint32_t, uint32_t) WINAPI {};
             sops.glGetBufferParameteriv = [](uint32_t t, uint32_t pn, int32_t* o) WINAPI {
                 const uint32_t id = (t == kGlArrayBuffer) ? g_sm->bv : g_sm->bi;
                 auto it = g_sm->bufs.find(id);
@@ -4292,6 +4353,7 @@ int main() {
             for (uint32_t s = 0; s < kMaxBatchTexSlots; ++s) prog.locBatchTex[s] = static_cast<int32_t>(20 + s);
 
             SpriteBatcher sb;
+            ConfigureSpriteBatchStateTestOps(sops);
             sb.SetOps(sops);
             sb.SetEnabled(true);
             sb.OnUseProgram(1, &prog);
@@ -4308,8 +4370,12 @@ int main() {
             };
             const uint32_t spans[] = { 1u, 3u, 4u, 5u, 8u, 13u, 16u };
             const float uEncs[3] = { 0.2f, 2.4f, 4.6f };
+            const float hLen = std::sqrt(mtx[0]*mtx[0] + mtx[2]*mtx[2]);
+            const float alignedCrX = mtx[0] / hLen, alignedCrZ = mtx[2] / hLen;
             for (bool camRightOn : { true, false }) {
-                sb.SetShadowHints(true, camRightOn, 0.6f, 0.8f, 0.0f);
+                sb.SetShadowActive(camRightOn);
+                sb.SetShadowHints(true, camRightOn, alignedCrX, alignedCrZ, 0.0f,
+                                  true, mtx[4] / mtx[5], mtx[6] / mtx[5]);
                 const float rLen = std::sqrt(mtx[0]*mtx[0] + mtx[1]*mtx[1] + mtx[2]*mtx[2]);
                 const float rux = mtx[0]/rLen, ruy = mtx[1]/rLen, ruz = mtx[2]/rLen;
                 for (uint32_t sp : spans) {
@@ -4341,9 +4407,10 @@ int main() {
                         const float expWx = dx + mtx[12];
                         const float expWy = dy + mtx[13];
                         const float expWz = dz + mtx[14];
-                        const float expPad = camRightOn ? (dx*0.6f + dz*0.8f) : (dx*rux + dy*ruy + dz*ruz);
+                        const float expPad = camRightOn ? (dx*alignedCrX + dz*alignedCrZ) : 0.0f;
                         const float expSlot = static_cast<float>(i % 3u);
                         const BatchedVertex& bv = sm.outVerts[i];
+                        CHECK(std::fabs(bv.x - (camRightOn ? 3.0f : 0.0f)) < 1e-5f);
                         CHECK(std::fabs(bv.wx - expWx) < 1e-5f);
                         CHECK(std::fabs(bv.wy - expWy) < 1e-5f);
                         CHECK(std::fabs(bv.wz - expWz) < 1e-5f);
@@ -4351,6 +4418,62 @@ int main() {
                         CHECK(std::fabs(bv.slot - expSlot) < 1e-5f);
                     }
                 }
+            }
+            sb.SetShadowActive(true);
+            // Missing camRight remains fail-closed. Perpendicular and rotated axes classify as world-oriented surfaces;
+            // vertical tilt without a camera-up basis also remains a valid surface classification.
+            {
+                const float v1[4] = { 1.25f, 1.0f, 0.2f, 0.5f };
+                const uint16_t i1[3] = { 0u, 0u, 0u };
+                sb.SetShadowHints(true, false, alignedCrX, alignedCrZ, 0.0f,
+                                  true, mtx[4] / mtx[5], mtx[6] / mtx[5]);
+                sb.OnBindBuffer(kGlArrayBuffer, 0);
+                sb.OnVertexAttribPointer(0, 4, kGlFloat, 0, 16, v1);
+                sb.OnBindBuffer(kGlElementArrayBuffer, 0);
+                CHECK(sb.TryAbsorbMatrixW(prog.locMatrixW, 1, 0, mtx));
+                CHECK(!sb.TryBatchDrawElements(kGlTriangles, 3, kGlUnsignedShort, i1));
+                CHECK(sb.LastRejectCode() == 25);
+
+                sb.SetShadowHints(true, true, -alignedCrZ, alignedCrX, 0.0f,
+                                  true, mtx[4] / mtx[5], mtx[6] / mtx[5]);
+                CHECK(sb.TryAbsorbMatrixW(prog.locMatrixW, 1, 0, mtx));
+                CHECK(sb.TryBatchDrawElements(kGlTriangles, 3, kGlUnsignedShort, i1));
+                sb.Flush(FlushReason::End);
+
+                const float cos30 = 0.8660254f, sin30 = 0.5f;
+                const float rot30X = alignedCrX * cos30 - alignedCrZ * sin30;
+                const float rot30Z = alignedCrX * sin30 + alignedCrZ * cos30;
+                sb.SetShadowHints(true, true, rot30X, rot30Z, 0.0f,
+                                  true, mtx[4] / mtx[5], mtx[6] / mtx[5]);
+                CHECK(sb.TryAbsorbMatrixW(prog.locMatrixW, 1, 0, mtx));
+                CHECK(sb.TryBatchDrawElements(kGlTriangles, 3, kGlUnsignedShort, i1));
+                sb.Flush(FlushReason::End);
+
+                sb.SetShadowHints(true, true, alignedCrX, alignedCrZ, 0.0f, false);
+                sb.OnBindBuffer(kGlArrayBuffer, 0);
+                sb.OnVertexAttribPointer(0, 4, kGlFloat, 0, 16, v1);
+                sb.OnBindBuffer(kGlElementArrayBuffer, 0);
+                CHECK(sb.TryAbsorbMatrixW(prog.locMatrixW, 1, 0, mtx));
+                CHECK(sb.TryBatchDrawElements(kGlTriangles, 3, kGlUnsignedShort, i1));
+                sb.Flush(FlushReason::End);
+
+                // Horizontally flipped sprite (m[0] = -alignedCr) still projects onto the same axis and restores exact anchor via negative pad
+                float flippedMtx[16];
+                std::memcpy(flippedMtx, mtx, sizeof(flippedMtx));
+                flippedMtx[0] = -mtx[0]; flippedMtx[2] = -mtx[2];
+                sb.SetShadowHints(true, true, alignedCrX, alignedCrZ, 0.0f,
+                                  true, flippedMtx[4] / flippedMtx[5], flippedMtx[6] / flippedMtx[5]);
+                sm.outVerts.clear();
+                CHECK(sb.TryAbsorbMatrixW(prog.locMatrixW, 1, 0, flippedMtx));
+                CHECK(sb.TryBatchDrawElements(kGlTriangles, 3, kGlUnsignedShort, i1));
+                sb.Flush(FlushReason::End);
+                CHECK(sm.outVerts.size() >= 1u);
+                const float flipDx = flippedMtx[0] * v1[0] + flippedMtx[4] * v1[1];
+                const float flipDz = flippedMtx[2] * v1[0] + flippedMtx[6] * v1[1];
+                const float expFlipPad = flipDx * alignedCrX + flipDz * alignedCrZ;
+                CHECK(std::fabs(sm.outVerts[0].x - 3.0f) < 1e-5f);
+                CHECK(std::fabs(sm.outVerts[0].pad - expFlipPad) < 1e-5f);
+                CHECK(expFlipPad < 0.0f);
             }
             sb.ReleaseGpuResources();
         }
@@ -4487,11 +4610,13 @@ int main() {
                 auto* b = reinterpret_cast<SpriteBatcher*>(ctx);
                 am.mirrorIdxOffsets.push_back(b->LastFlushIndexByteOffset());
             };
+            ConfigureSpriteBatchStateTestOps(ops);
             sb.SetOps(ops);
             sb.ResetContext(reinterpret_cast<void*>(0x4444));
             sb.SetPersistentRingPreferred(true);
             sb.SetEnabled(true);
             sb.SetShadowActive(true);
+            sb.SetShadowHints(true, true, 1.0f, 0.0f);
 
             BatchProgInfo prog{};
             prog.eligible = true;
@@ -4673,7 +4798,7 @@ int main() {
             ops.glBindBuffer = [](uint32_t, uint32_t) {};
             ops.glBufferData = [](uint32_t, ptrdiff_t, const void*, uint32_t) {};
             ops.glGetBufferParameteriv = [](uint32_t, uint32_t pname, int32_t* p) {
-                if (pname == kGlBufferSize && p) *p = 2 * 1024 * 1024;
+                if (pname == kGlBufferSize && p) *p = 5 * 1024 * 1024;
             };
             ops.glActiveTexture = [](uint32_t u) {
                 const uint32_t idx = (u >= kGlTexture0 && u < kGlTexture0 + 32u) ? (u - kGlTexture0) : 0u;
@@ -4695,6 +4820,7 @@ int main() {
             };
 
             SpriteBatcher sb;
+            ConfigureSpriteBatchStateTestOps(ops);
             sb.SetOps(ops);
             sb.ResetContext(reinterpret_cast<void*>(0x1616));
             sb.SetEnabled(true);
@@ -4726,7 +4852,7 @@ int main() {
             CHECK(m16.draws == 1u);
             CHECK(!m16.touched14or15);
             for (uint32_t s = 0; s < 16u; ++s) {
-                CHECK(m16.boundTex[BatchSlotToTexUnit(s)] == 1000u + s);
+                CHECK(m16.boundTex[BatchSlotToTexUnit(s)] == 0u); // host bindings restored after flush
             }
             sb.ReleaseGpuResources();
         }
@@ -4985,6 +5111,7 @@ int main() {
             };
 
             SpriteBatcher sb;
+            ConfigureSpriteBatchStateTestOps(ops);
             sb.SetOps(ops);
             sb.ResetContext(reinterpret_cast<void*>(0x5555));
             sb.SetPersistentRingPreferred(true);
@@ -5533,6 +5660,7 @@ int main() {
             (void)tIdx;
 
             hs_sprite_batch::SpriteBatcher sb;
+            ConfigureSpriteBatchStateTestOps(ops);
             sb.SetOps(ops);
             sb.SetPersistentRingPreferred(true);
             sb.SetGpuDrivenPreferred(true);
@@ -5638,6 +5766,7 @@ int main() {
             // v3.7: Verify anti-ping-pong latch, elastic CPU AZDO ring scaling, deny-reason breakdown & X-ray timers!
             static int64_t s_fakeQpc = 1000;
             ops.nowQpc = []() -> int64_t { s_fakeQpc += 10; return s_fakeQpc; };
+            ConfigureSpriteBatchStateTestOps(ops);
             sb.SetOps(ops);
             sb.SetElasticRingBudget(131072u, 262144u, 16384u);
             sb.OnEndFrame(); // applies pending elastic ring resize cleanly
@@ -6028,6 +6157,7 @@ int main() {
                 int32_t sz[32]{};
                 uint32_t lastDrawBaseVert = 0u;
                 uint32_t lastDrawVertBuf = 0u;
+                uint32_t boundSsbo = 0u;
                 uint32_t lastDrawSsbo = 0u;
             };
             static MockSimdGpu* s_sg = nullptr;
@@ -6086,8 +6216,9 @@ int main() {
             ops.glDrawElementsBaseVertex = [](uint32_t, int32_t, uint32_t, const void*, int32_t bv) WINAPI {
                 s_sg->lastDrawBaseVert = static_cast<uint32_t>(bv);
                 s_sg->lastDrawVertBuf = s_sg->bound[0];
+                s_sg->lastDrawSsbo = s_sg->boundSsbo;
             };
-            ops.glBindBufferBase = [](uint32_t, uint32_t, uint32_t b) WINAPI { s_sg->lastDrawSsbo = b; };
+            ops.glBindBufferBase = [](uint32_t, uint32_t, uint32_t b) WINAPI { s_sg->boundSsbo = b; };
             ops.glGetIntegerv = [](uint32_t pname, int32_t* p) WINAPI {
                 if (pname == hs_sprite_batch::kGlMaxTextureImageUnits && p) *p = 32;
             };
@@ -6098,6 +6229,7 @@ int main() {
             ops.glMakeTextureHandleNonResidentARB = [](uint64_t) WINAPI {};
 
             hs_sprite_batch::SpriteBatcher sb;
+            ConfigureSpriteBatchStateTestOps(ops);
             sb.SetOps(ops);
             sb.SetPersistentRingPreferred(true);
             sb.SetGpuDrivenPreferred(true);
@@ -6186,16 +6318,11 @@ int main() {
                         const float expShadow = (trackMax && tall == 1) ? 1.0f : 0.0f;
                         CHECK(inst.cadd[3] == expShadow);
                         if (trackMax) {
-                            if (hasCamR) {
-                                CHECK(std::fabs(inst.meta[0] - 0.8f) < 1e-5f);
-                                CHECK(std::fabs(inst.meta[1] - 0.0f) < 1e-5f);
-                                CHECK(std::fabs(inst.meta[2] - (-0.6f)) < 1e-5f);
-                            } else {
-                                // (3, 0, 4) normalized -> (0.6, 0.0, 0.8)
-                                CHECK(std::fabs(inst.meta[0] - 0.6f) < 1e-5f);
-                                CHECK(std::fabs(inst.meta[1] - 0.0f) < 1e-5f);
-                                CHECK(std::fabs(inst.meta[2] - 0.8f) < 1e-5f);
-                            }
+                            // Entity horizontal axis (3, 0, 4) normalized -> (0.6, 0.0, 0.8), preserved even when
+                            // perpendicular to camRight (0.8, -0.6) so world-oriented shadows never collapse to 1D!
+                            CHECK(std::fabs(inst.meta[0] - 0.6f) < 1e-5f);
+                            CHECK(std::fabs(inst.meta[1] - 0.0f) < 1e-5f);
+                            CHECK(std::fabs(inst.meta[2] - 0.8f) < 1e-5f);
                         }
                     }
                 }
@@ -6539,7 +6666,7 @@ int main() {
 
         // 38B: SpriteBatcher PARAMS SSBO absorption + shader transform + shadow/CPU/unbatched/bloom parity
         {
-            static_assert(sizeof(hs_sprite_batch::GpuSpriteInstance) == 144, "GpuSpriteInstance ABI must stay 144B");
+            static_assert(sizeof(hs_sprite_batch::GpuSpriteInstance) == 160, "GpuSpriteInstance ABI must stay 160B");
             static_assert(alignof(hs_sprite_batch::GpuSpriteInstance) == 16, "GpuSpriteInstance must be 16B aligned");
 
             // Shader transform verification (anim.ksh VS/FS + anim_bloom.ksh untouched)
@@ -6594,6 +6721,7 @@ int main() {
                 uint32_t bound[3]{};
                 std::vector<uint8_t> bufs[32];
                 int32_t  sz[32]{};
+                uint32_t boundSsbo = 0u;
                 uint32_t lastSsbo = 0u;
                 uint32_t u3Calls = 0u;
                 int32_t  lastU3Loc = -1;
@@ -6649,8 +6777,10 @@ int main() {
             ops.glEnableVertexAttribArray = [](uint32_t) WINAPI {};
             ops.glDisableVertexAttribArray = [](uint32_t) WINAPI {};
             ops.glDrawElements = [](uint32_t, int32_t, uint32_t, const void*) WINAPI {};
-            ops.glDrawElementsBaseVertex = [](uint32_t, int32_t, uint32_t, const void*, int32_t) WINAPI {};
-            ops.glBindBufferBase = [](uint32_t, uint32_t, uint32_t b) WINAPI { s_pg->lastSsbo = b; };
+            ops.glDrawElementsBaseVertex = [](uint32_t, int32_t, uint32_t, const void*, int32_t) WINAPI {
+                s_pg->lastSsbo = s_pg->boundSsbo;
+            };
+            ops.glBindBufferBase = [](uint32_t, uint32_t, uint32_t b) WINAPI { s_pg->boundSsbo = b; };
             ops.glGetIntegerv = [](uint32_t pname, int32_t* p) WINAPI {
                 if (pname == hs_sprite_batch::kGlMaxTextureImageUnits && p) *p = 32;
             };
@@ -6661,6 +6791,7 @@ int main() {
             ops.glMakeTextureHandleNonResidentARB = [](uint64_t) WINAPI {};
 
             hs_sprite_batch::SpriteBatcher sb;
+            ConfigureSpriteBatchStateTestOps(ops);
             sb.SetOps(ops);
             sb.SetPersistentRingPreferred(true);
             sb.SetGpuDrivenPreferred(true);
@@ -6831,6 +6962,7 @@ int main() {
             wops.glDepthFunc = [](uint32_t) WINAPI {};
             wops.glDepthMask = [](uint8_t) WINAPI {};
             wops.glColorMask = [](uint8_t, uint8_t, uint8_t, uint8_t) WINAPI {};
+            wops.glDrawBuffers = [](int32_t, const uint32_t*) WINAPI {};
             wops.glGetIntegerv = [](uint32_t pname, int32_t* p) WINAPI {
                 if (pname == 0x8872u && p) *p = 32;
                 else if (pname == 0x0D33u && p) *p = 16384;
@@ -6850,6 +6982,7 @@ int main() {
             hs_world_shadow::ShadowConfig cfg{};
             cfg.dirWx = 0.0f; cfg.dirWz = 1.0f; cfg.stretch = 1.5f; cfg.projOn = 1.0f;
             cfg.density = 0.6f; cfg.soft = 0.8f; cfg.hdMode = true; cfg.temporalStride = 2u;
+            cfg.allowSilentQualityDegrade = true;
             cfg.hasLuaCam = true; cfg.luaCamX = 10.0f; cfg.luaCamZ = 20.0f;
             hs_world_shadow::ShadowPassState saved{};
             saved.dstFbo = 5u; saved.dstProg = 0u; memcpy(saved.vp, vp, sizeof(vp));
@@ -7736,6 +7869,7 @@ int main() {
             wops.glDepthFunc = [](uint32_t) WINAPI {};
             wops.glDepthMask = [](uint8_t) WINAPI {};
             wops.glColorMask = [](uint8_t, uint8_t, uint8_t, uint8_t) WINAPI {};
+            wops.glDrawBuffers = [](int32_t, const uint32_t*) WINAPI {};
             wops.glGetIntegerv = [](uint32_t pname, int32_t* p) WINAPI {
                 if (pname == 0x8872u && p) *p = 32;
                 else if (pname == 0x0D33u && p) *p = 16384;
@@ -7755,6 +7889,7 @@ int main() {
             hs_world_shadow::ShadowConfig sc{};
             sc.dirWx = 0.0f; sc.dirWz = 1.0f; sc.stretch = 1.5f; sc.projOn = 1.0f;
             sc.density = 0.65f; sc.soft = 0.8f; sc.hdMode = true; sc.temporalStride = 2u;
+            sc.allowSilentQualityDegrade = true;
             sc.hasLuaCam = true; sc.luaCamX = 0.0f; sc.luaCamZ = 0.0f;
             CHECK(sc.fastEntityReceive1Tap == false);
             hs_world_shadow::ShadowPassState saved{};
@@ -7882,6 +8017,7 @@ int main() {
             };
 
             hs_sprite_batch::SpriteBatcher sb;
+            ConfigureSpriteBatchStateTestOps(ops);
             sb.SetOps(ops);
             sb.SetPersistentRingPreferred(true);
             sb.SetGpuDrivenPreferred(true);
@@ -7987,7 +8123,7 @@ int main() {
                 sb.Flush(hs_sprite_batch::FlushReason::State);
                 CHECK(ms.curArr == 555u && ms.curElem == 666u && ms.lastBatchActive == 0.0f);
             }
-            CHECK(ms.bindSsboCalls == ssboBeforeNonSticky + 1u); // SSBO bound ONCE across 4 non-sticky flushes!
+            CHECK(ms.bindSsboCalls == ssboBeforeNonSticky + 8u); // each of 4 flushes binds ours, then restores host indexed binding
 
             // Denied texture with FLOAT_PARAMS.z > 0 MUST fail closed (LastRejectCode == 5)
             sb.OnTexImageMutated(404u, true);
@@ -8459,6 +8595,7 @@ int main() {
             for (uint32_t s = 0; s < kMaxBatchTexSlots; ++s) prog.locBatchTex[s] = static_cast<int32_t>(30 + s);
 
             SpriteBatcher sb;
+            ConfigureSpriteBatchStateTestOps(sops);
             sb.SetOps(sops);
             sb.SetPersistentRingPreferred(false);
             sb.SetGpuDrivenPreferred(false);
@@ -8735,7 +8872,7 @@ int main() {
             CHECK(cppSrc.find("ops.preferOrphanSubData        = true;", sbSyncPos) < uiSyncPos);
             CHECK(cppSrc.find("ops.preferOrphanSubData        = true;", uiSyncPos) != std::string::npos);
             CHECK(cppSrc.find("cfg.adaptiveUpFrames   = 360u;") != std::string::npos);
-            CHECK(cppSrc.find("cfg.adaptiveUpMarginMs = 2.0f;") != std::string::npos);
+            CHECK(cppSrc.find("cfg.adaptiveUpMarginMs = 0.75f;") != std::string::npos);
             CHECK(cppSrc.find("HookGlCheckFramebufferStatus") != std::string::npos);
             CHECK(cppSrc.find("&HookGlCheckFramebufferStatus") != std::string::npos);
             CHECK(cppSrc.find("g_fboCompleteCacheHooksReady") != std::string::npos);
@@ -8745,7 +8882,7 @@ int main() {
             CHECK(cppSrc.find("s_luaHookProbes") != std::string::npos);
             CHECK(cppSrc.find("[DIAG][WLUA_SAMPLE]") != std::string::npos);
             CHECK(cppSrc.find("[DIAG][PBO_TOP]") != std::string::npos);
-            CHECK(cppSrc.find("fboSkip=%llu stByp=%llu") != std::string::npos);
+            CHECK(cppSrc.find("fboSkip=%llu") != std::string::npos && cppSrc.find("stByp=%llu") != std::string::npos);
             CHECK(cppSrc.find("DummyDeclUnused_") == std::string::npos);
         }
 
@@ -8788,9 +8925,9 @@ int main() {
             CHECK(cppSrc.find("ComputeAnimShadePrecomp") != std::string::npos);
             CHECK(cppSrc.find("RecordStencilBypassDraw") != std::string::npos);
             CHECK(cppSrc.find("[DIAG][STBYP_SRC]") != std::string::npos);
-            CHECK(cppSrc.find("cfg.allowAdaptiveGrade = false;") != std::string::npos);
-            CHECK(cppSrc.find("tl_cachedShadowCfg.temporalStride        = 1u;") != std::string::npos);
-            CHECK(cppSrc.find("tl_cachedShadowCfg.fastEntityReceive1Tap = false;") != std::string::npos);
+            CHECK(cppSrc.find("cfg.allowAdaptiveGrade = true;") != std::string::npos);
+            CHECK(cppSrc.find("tl_cachedShadowCfg.temporalStride        = tl_shadowStrideThisFrame;") != std::string::npos);
+            CHECK(cppSrc.find("tl_cachedShadowCfg.fastEntityReceive1Tap = tl_fastEntityRecv1Tap;") != std::string::npos);
             CHECK(cppSrc.find("ApplyPendingImeStateOnMsgThread") == std::string::npos);
             CHECK(cppSrc.find("ImmAssociateContextEx") == std::string::npos);
             CHECK(cppSrc.find("HyperSmooth_SetImeEnabled") == std::string::npos);
@@ -9444,6 +9581,7 @@ int main() {
         ops.glMakeTextureHandleNonResidentARB = [](uint64_t) { ++s_bgm->makeNonResCalls; };
 
         hs_sprite_batch::SpriteBatcher sb{};
+        ConfigureSpriteBatchStateTestOps(ops);
         sb.SetOps(ops);
         sb.SetPersistentRingPreferred(true);
         sb.SetGpuDrivenPreferred(true);
@@ -9778,6 +9916,7 @@ int main() {
         // Verify SpriteBatcher Static IBO Span Cache hit/miss & ABA invalidation on re-upload
         hs_sprite_batch::SpriteBatcher sb{};
         hs_sprite_batch::GlBatchOps ops{};
+        ConfigureSpriteBatchStateTestOps(ops);
         ops.glGenBuffers = [](int32_t n, uint32_t* ids) { for (int32_t i = 0; i < n; ++i) ids[i] = 900u + static_cast<uint32_t>(i); };
         ops.glDeleteBuffers = [](int32_t, const uint32_t*) {};
         ops.glBindBuffer = [](uint32_t, uint32_t) {};

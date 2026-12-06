@@ -42,6 +42,13 @@ inline constexpr uint32_t kGlTexture0               = 0x84C0u;
 inline constexpr uint32_t kGlArrayBuffer            = 0x8892u;
 inline constexpr uint32_t kGlElementArrayBuffer     = 0x8893u;
 inline constexpr uint32_t kGlShaderStorageBuffer    = 0x90D2u;
+inline constexpr uint32_t kGlShaderStorageBufferBinding = 0x90D3u;
+inline constexpr uint32_t kGlBlendSrcRgb            = 0x80C9u;
+inline constexpr uint32_t kGlBlendDstRgb            = 0x80C8u;
+inline constexpr uint32_t kGlBlendSrcAlpha          = 0x80CBu;
+inline constexpr uint32_t kGlBlendDstAlpha          = 0x80CAu;
+inline constexpr uint32_t kGlBlendEquationRgb       = 0x8009u;
+inline constexpr uint32_t kGlBlendEquationAlpha     = 0x883Du;
 inline constexpr uint32_t kGlBufferSize             = 0x8764u;
 inline constexpr uint32_t kGpuInstBinding           = 0u;
 inline constexpr uint32_t kGlStreamDraw             = 0x88E0u;
@@ -69,7 +76,7 @@ inline constexpr uint32_t kLegacyBatchTexSlots      = 8u;
 inline constexpr uint32_t BatchSlotToTexUnit(uint32_t slot) noexcept {
     return (slot < 8u) ? (kBatchTexUnitBase + slot) : (16u + (slot - 8u));
 }
-inline constexpr uint32_t kMaxBatchVerts            = 32768u; // CPU/ANGLE 64B BatchedVertex limit (2 MiB/slot fallback ring)
+inline constexpr uint32_t kMaxBatchVerts            = 65520u; // Highest safe uint16 vertex index is 65519; 0xFFFF stays reserved
 inline constexpr uint32_t kMaxGpuBatchVerts         = 65520u; // GPU-Driven 20B GpuBatchVertex limit (uint16_t safe <= 65534, avoids 0xFFFF primitive restart & fits <= kAzdoFrameMaxVerts)
 inline constexpr uint32_t kMaxBatchIndices          = 131072u;// uint16_t index values <= 65519 (<= 43690 tris, safe on D3D9 & Native GL)
 inline constexpr uint32_t kMaxGpuBatchInsts         = 8192u;  // max GPU-Driven instances per flush (also tight-VRAM SSBO floor)
@@ -102,11 +109,12 @@ struct alignas(16) GpuSpriteInstance {
     uint32_t tex1[2];  // +0x78: 64-bit ARB bindless handle for SAMPLER[1]
     uint32_t tex2[2];  // +0x80: 64-bit ARB bindless handle for SAMPLER[5]
     uint32_t flags[2]; // +0x88: flags[0]=floatBits(lastFloatParams[0]), flags[1]=floatBits(PARAMS.y LIGHT_OVERRIDE)
+    float    root[4];  // +0x90: validated entity root (rx, ry, rz, orientation mode)
 };
-static_assert(sizeof(GpuSpriteInstance) == 144, "GpuSpriteInstance must be 144 bytes std430");
+static_assert(sizeof(GpuSpriteInstance) == 160, "GpuSpriteInstance must be 160 bytes std430");
 
 // Packs (fpClip, bloomToggle, useInstParams, ALPHA_TEST, fpBob) into a 21-bit exact IEEE-754 integer float (< 2^24)
-// so world_shadow_engine.h / water_reflection_engine.h keep identical 144-byte std430 SSBO layout while
+// so world_shadow_engine.h / water_reflection_engine.h keep identical 160-byte std430 SSBO layout while
 // PARAMS.y (LIGHT_OVERRIDE) keeps full bit-exact FP32 precision in flags[1]!
 inline float PackM2WParams(bool fpClip, bool bloomToggle, bool useInstParams, float alphaTest,
                            bool fpBob = false) noexcept {
@@ -148,6 +156,7 @@ struct BatchProgInfo {
     void*    ctx                 = nullptr;
     bool     checked             = false;
     bool     eligible            = false;
+    bool     canaryVerifiedStandardAnim = false; // Set only after visual-diff verification
     bool     hasGpuDriven        = false;
     bool     isBloomPass         = false;
     bool     samplersInit        = false;
@@ -206,6 +215,7 @@ struct GlBatchOps {
     using DrawElements_t             = void (WINAPI*)(uint32_t mode, int32_t count, uint32_t type, const void* indices);
     using DrawElementsBaseVertex_t   = void (WINAPI*)(uint32_t mode, int32_t count, uint32_t type, const void* indices, int32_t basevertex);
     using GetIntegerv_t              = void (WINAPI*)(uint32_t pname, int32_t* params);
+    using GetIntegeri_v_t            = void (WINAPI*)(uint32_t pname, uint32_t index, int32_t* params);
     using GetBufferParameteriv_t     = void (WINAPI*)(uint32_t target, uint32_t pname, int32_t* params);
     using GetBufferSubData_t         = void (WINAPI*)(uint32_t target, ptrdiff_t offset, ptrdiff_t size, void* data);
     using SyncStateAfterFlush_t      = void (*)(uint32_t activeUnit, uint32_t arrayBuf, uint32_t elemBuf, uint32_t batchWposLoc, void* ctx);
@@ -216,6 +226,8 @@ struct GlBatchOps {
     using ClientWaitSync_t                 = uint32_t (WINAPI*)(void* sync, uint32_t flags, uint64_t timeout);
     using DeleteSync_t                     = void (WINAPI*)(void* sync);
     using BindBufferBase_t                 = void (WINAPI*)(uint32_t target, uint32_t index, uint32_t buffer);
+    using BlendFuncSeparate_t              = void (WINAPI*)(uint32_t srcRgb, uint32_t dstRgb, uint32_t srcAlpha, uint32_t dstAlpha);
+    using BlendEquationSeparate_t           = void (WINAPI*)(uint32_t modeRgb, uint32_t modeAlpha);
     using GetTextureHandleArb_t            = uint64_t (WINAPI*)(uint32_t texture);
     using MakeTextureHandleResidentArb_t   = void (WINAPI*)(uint64_t handle);
     using MakeTextureHandleNonResidentArb_t = void (WINAPI*)(uint64_t handle);
@@ -241,6 +253,7 @@ struct GlBatchOps {
     DrawElements_t             glDrawElements             = nullptr;
     DrawElementsBaseVertex_t   glDrawElementsBaseVertex   = nullptr;
     GetIntegerv_t              glGetIntegerv              = nullptr;
+    GetIntegeri_v_t            glGetIntegeri_v            = nullptr;
     GetBufferParameteriv_t     glGetBufferParameteriv     = nullptr;
     GetBufferSubData_t         glGetBufferSubData         = nullptr;
     SyncStateAfterFlush_t      onPostFlushRestore         = nullptr;
@@ -252,11 +265,57 @@ struct GlBatchOps {
     ClientWaitSync_t                  glClientWaitSync                 = nullptr;
     DeleteSync_t                      glDeleteSync                     = nullptr;
     BindBufferBase_t                  glBindBufferBase                 = nullptr;
+    BlendFuncSeparate_t               glBlendFuncSeparate              = nullptr;
+    BlendEquationSeparate_t            glBlendEquationSeparate          = nullptr;
     GetTextureHandleArb_t             glGetTextureHandleARB            = nullptr;
     MakeTextureHandleResidentArb_t    glMakeTextureHandleResidentARB   = nullptr;
     MakeTextureHandleNonResidentArb_t glMakeTextureHandleNonResidentARB = nullptr;
     NowQpc_t                          nowQpc                           = nullptr;
     bool                              preferOrphanSubData              = false;
+};
+
+struct FlushBlendStateRestore {
+    GlBatchOps* ops = nullptr;
+    int32_t srcRgb = 0, dstRgb = 0, srcAlpha = 0, dstAlpha = 0, eqRgb = 0, eqAlpha = 0;
+    bool valid = false;
+    explicit FlushBlendStateRestore(GlBatchOps& gl) noexcept : ops(&gl) {
+        if (!gl.glGetIntegerv || !gl.glBlendFuncSeparate || !gl.glBlendEquationSeparate) return;
+        gl.glGetIntegerv(kGlBlendSrcRgb, &srcRgb);
+        gl.glGetIntegerv(kGlBlendDstRgb, &dstRgb);
+        gl.glGetIntegerv(kGlBlendSrcAlpha, &srcAlpha);
+        gl.glGetIntegerv(kGlBlendDstAlpha, &dstAlpha);
+        gl.glGetIntegerv(kGlBlendEquationRgb, &eqRgb);
+        gl.glGetIntegerv(kGlBlendEquationAlpha, &eqAlpha);
+        valid = true;
+    }
+    ~FlushBlendStateRestore() {
+        if (valid) {
+            ops->glBlendEquationSeparate(static_cast<uint32_t>(eqRgb), static_cast<uint32_t>(eqAlpha));
+            ops->glBlendFuncSeparate(static_cast<uint32_t>(srcRgb), static_cast<uint32_t>(dstRgb),
+                                     static_cast<uint32_t>(srcAlpha), static_cast<uint32_t>(dstAlpha));
+        }
+    }
+};
+
+struct FlushSsboStateRestore {
+    GlBatchOps* ops = nullptr;
+    int32_t generic = -1, indexed = -1;
+    bool restore = true;
+    bool valid = false;
+    explicit FlushSsboStateRestore(GlBatchOps& gl, bool restoreBinding = true) noexcept
+        : ops(&gl), restore(restoreBinding) {
+        if (!restore) { valid = true; return; }
+        if (!gl.glGetIntegerv || !gl.glGetIntegeri_v || !gl.glBindBufferBase || !gl.glBindBuffer) return;
+        gl.glGetIntegerv(kGlShaderStorageBufferBinding, &generic);
+        gl.glGetIntegeri_v(kGlShaderStorageBufferBinding, kGpuInstBinding, &indexed);
+        valid = generic >= 0 && indexed >= 0;
+    }
+    ~FlushSsboStateRestore() {
+        if (valid && restore) {
+            ops->glBindBufferBase(kGlShaderStorageBuffer, kGpuInstBinding, static_cast<uint32_t>(indexed));
+            ops->glBindBuffer(kGlShaderStorageBuffer, static_cast<uint32_t>(generic));
+        }
+    }
 };
 
 enum class FlushReason : uint8_t {
@@ -393,10 +452,13 @@ inline bool TransformAnimBatchShaderSource(const std::string& src, std::string& 
         "\t\t\tif (hs_ins.meta2.z < 1.5) {\n"
         "\t\t\t\ths_ho = hs_ins.meta2.x * smoothstep(0.08, 1.35, hs_dy)\n"
         "\t\t\t\t      + hs_ins.meta2.y * smoothstep(0.06, 1.10, hs_dy);\n"
-        "\t\t\t} else {\n"
-        "\t\t\t\tfloat hs_b2 = smoothstep(1.00, 3.80, hs_dy);\n"
+        "\t\t\t} else if (hs_ins.meta2.z < 2.5) {\n"
+        "\t\t\t\tfloat hs_b2 = smoothstep(1.35, 4.20, hs_dy);\n"
         "\t\t\t\tfloat hs_hc = min(hs_dy, 8.0);\n"
         "\t\t\t\ths_ho = hs_ins.meta2.x * (hs_b2 * hs_b2) * (0.18 + 0.025 * hs_hc);\n"
+        "\t\t\t} else {\n"
+        "\t\t\t\tfloat hs_bw = smoothstep(0.18, 1.45, hs_dy);\n"
+        "\t\t\t\ths_ho = (hs_ins.meta2.x + hs_ins.meta2.y) * hs_bw;\n"
         "\t\t\t}\n"
         "\t\t\ths_wx += hs_ins.meta.w * hs_ho;\n"
         "\t\t\ths_wz += hs_ins.meta2.w * hs_ho;\n"
@@ -501,7 +563,7 @@ inline bool TransformAnimBatchShaderSource(const std::string& src, std::string& 
             const size_t posAttr = s.find("attribute vec4 POS2D_UV;");
             if (posAttr != std::string::npos) {
                 static constexpr const char* kGpuVsDecls =
-                    "struct HsGpuInst { vec4 m0; vec4 m1; vec4 m2; vec4 cmult; vec4 cadd; vec4 meta; vec4 meta2; uvec2 tex0; uvec2 tex1; uvec2 tex2; uvec2 flags; };\n"
+                    "struct HsGpuInst { vec4 m0; vec4 m1; vec4 m2; vec4 cmult; vec4 cadd; vec4 meta; vec4 meta2; uvec2 tex0; uvec2 tex1; uvec2 tex2; uvec2 flags; vec4 root; };\n"
                     "layout(std430, binding = 0) readonly buffer HsGpuInstBuf { HsGpuInst hs_gpu_insts[]; };\n"
                     "uniform float HS_BATCH_ACTIVE;\n"
                     "attribute vec4 HS_BATCH_WPOS;\n"
@@ -737,7 +799,7 @@ inline bool TransformAnimBatchShaderSource(const std::string& src, std::string& 
             const size_t posAttr = s.find("attribute vec4 POS2D_UV;");
             if (posAttr != std::string::npos) {
                 static constexpr const char* kGpuBloomVsDecls =
-                    "struct HsGpuInst { vec4 m0; vec4 m1; vec4 m2; vec4 cmult; vec4 cadd; vec4 meta; vec4 meta2; uvec2 tex0; uvec2 tex1; uvec2 tex2; uvec2 flags; };\n"
+                    "struct HsGpuInst { vec4 m0; vec4 m1; vec4 m2; vec4 cmult; vec4 cadd; vec4 meta; vec4 meta2; uvec2 tex0; uvec2 tex1; uvec2 tex2; uvec2 flags; vec4 root; };\n"
                     "layout(std430, binding = 0) readonly buffer HsGpuInstBuf { HsGpuInst hs_gpu_insts[]; };\n"
                     "uniform float HS_BATCH_ACTIVE;\n"
                     "attribute vec4 HS_BATCH_WPOS;\n"
@@ -1290,6 +1352,14 @@ public:
         return true;
     }
 
+    void SetCanaryStrictMode(bool enabled) noexcept {
+        if (canaryStrictMode_ == enabled) return;
+        if (HasPending()) Flush(FlushReason::Bypass);
+        EndStickyBatchSession();
+        canaryStrictMode_ = enabled;
+    }
+    bool IsCanaryStrictMode() const noexcept { return canaryStrictMode_; }
+
     void SetEnabled(bool en) noexcept {
         if (!en) {
             if (HasPending()) Flush();
@@ -1453,12 +1523,38 @@ public:
         return (maxTexSlots_ < progCap) ? maxTexSlots_ : progCap;
     }
     void SetShadowHints(bool skipTranslucent, bool hasCamRight, float camRightX, float camRightZ,
-                        float minShadowHeight = 0.0f) noexcept {
+                        float minShadowHeight = 0.0f,
+                        bool hasCamTilt = false, float camTiltX = 0.0f, float camTiltZ = 0.0f) noexcept {
         skipTranslucentShadows_ = skipTranslucent;
         hasCamRight_            = hasCamRight;
         camRightX_              = camRightX;
         camRightZ_              = camRightZ;
         minShadowHeight_        = (minShadowHeight > 0.0f) ? minShadowHeight : 0.0f;
+        hasCamTilt_             = hasCamTilt;
+        camTiltX_               = camTiltX;
+        camTiltZ_               = camTiltZ;
+    }
+    bool ClassifyCpuEntityShadowMode(const float* m, float& outFlag) const noexcept {
+        if (!m || !hasCamRight_) return false;
+        const float c0x = m[0], c0y = m[1], c0z = m[2];
+        const float c1x = m[4], c1y = m[5], c1z = m[6];
+        const float nx = c0y * c1z - c0z * c1y;
+        const float ny = c0z * c1x - c0x * c1z;
+        const float nz = c0x * c1y - c0y * c1x;
+        const float n2 = nx * nx + ny * ny + nz * nz;
+        const float s0 = c0x * c0x + c0y * c0y + c0z * c0z;
+        const float s1 = c1x * c1x + c1y * c1y + c1z * c1z;
+        const float scale = s0 * s1;
+        if (!std::isfinite(n2) || !std::isfinite(scale) || scale <= 0.0f || n2 <= 1e-8f * scale) return false;
+        const float crx = camRightX_, crz = camRightZ_;
+        const float upCos = std::sqrt(std::max(0.0f, 1.0f / (1.0f + camTiltX_ * camTiltX_ + camTiltZ_ * camTiltZ_)));
+        const float upx = camTiltX_ * upCos, upy = upCos, upz = camTiltZ_ * upCos;
+        const float fwdx = crz * upy, fwdy = crz * upx - crx * upz, fwdz = -crx * upy;
+        const float invFwd = 1.0f / std::max(std::sqrt(fwdx * fwdx + fwdy * fwdy + fwdz * fwdz), 1e-6f);
+        const float facing = std::fabs((nx * fwdx + ny * fwdy + nz * fwdz) * invFwd) / std::sqrt(n2);
+        const bool isBillboard = (ny * ny < 0.72f * n2) && facing > 0.94f;
+        outFlag = isBillboard ? (hasCamTilt_ ? 3.0f : 1.0f) : 5.0f;
+        return true;
     }
     const float* LastFlushShadowBoundsXZ() const noexcept {
         return lastFlushHasShadowBounds_ ? lastFlushShadowBounds_ : nullptr;
@@ -1574,8 +1670,17 @@ public:
     bool IsCurrentMatrixWStanding() const noexcept {
         if (!hasMatrixW_) return false;
         const float* m = curMatrixW_;
-        const float c1LenSq = m[4] * m[4] + m[5] * m[5] + m[6] * m[6];
-        return (c1LenSq > 1e-8f) && ((m[5] * m[5]) > 0.1225f * c1LenSq);
+        const float c0x = m[0], c0y = m[1], c0z = m[2];
+        const float c1x = m[4], c1y = m[5], c1z = m[6];
+        const float nx = c0y * c1z - c0z * c1y;
+        const float ny = c0z * c1x - c0x * c1z;
+        const float nz = c0x * c1y - c0y * c1x;
+        const float n2 = nx * nx + ny * ny + nz * nz;
+        const float s0 = c0x * c0x + c0y * c0y + c0z * c0z;
+        const float s1 = c1x * c1x + c1y * c1y + c1z * c1z;
+        const float scale = s0 * s1;
+        if (!std::isfinite(n2) || !std::isfinite(scale) || scale <= 0.0f || n2 <= 1e-8f * scale) return false;
+        return (ny * ny) < 0.72f * n2;
     }
     uint32_t LastRejectCode() const noexcept { return lastRejectCode_; }
     void ClearLastRejectCode() noexcept { lastRejectCode_ = 0; }
@@ -1866,7 +1971,7 @@ public:
     }
 
     void OnActiveTexture(uint32_t textureUnitEnum) noexcept {
-        if (textureUnitEnum >= kGlTexture0 && textureUnitEnum < kGlTexture0 + 16u) {
+        if (textureUnitEnum >= kGlTexture0 && textureUnitEnum < kGlTexture0 + 24u) {
             activeUnit_ = textureUnitEnum - kGlTexture0;
         }
     }
@@ -2141,7 +2246,8 @@ public:
     bool TryBatchDrawArrays(uint32_t mode, int32_t first, int32_t count,
                             uint8_t foliageClass = 0u,
                             float foliageSwayBase = 0.0f,
-                            float foliageWakeBase = 0.0f) {
+                            float foliageWakeBase = 0.0f,
+                            const float* entityRoot = nullptr) {
         if (!CanBatchBase(mode) || first < 0 || count < 3 ||
             static_cast<uint32_t>(count) > kMaxSingleDrawVerts) {
             return false;
@@ -2166,7 +2272,7 @@ public:
         ++stats_.drawsIn;
         if (TryBatchGpuDrivenInternal(vBase, stride, static_cast<uint32_t>(first), vCount,
                                       nullptr, 0u, outIdxCount, isStrip,
-                                      foliageClass, foliageSwayBase, foliageWakeBase)) {
+                                      foliageClass, foliageSwayBase, foliageWakeBase, entityRoot)) {
             return true;
         }
         if (curProg_->lastFloatParamsZ > 0.0f) {
@@ -2196,6 +2302,7 @@ public:
         bool canShadow = false;
         bool doFoliage = false;
         float swayAxisX = 0.70710678f, swayAxisZ = -0.70710678f;
+        float shadowFlag = 0.0f;
         if (needMeta) {
             if (!hasCamRight_) {
                 const float rLen = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
@@ -2204,10 +2311,16 @@ public:
             }
             const bool isStanding = IsCurrentMatrixWStanding();
             canShadow = shadowPassActive_ && isStanding &&
+                        (!entityRoot || (entityRoot[3] != 1.0f && entityRoot[3] != 2.0f)) &&
                         (!skipTranslucentShadows_ || curCMult_[3] >= 0.72f) &&
                         (curProg_->lastParamsY <= 0.35f);
+            if (canShadow && !ClassifyCpuEntityShadowMode(m, shadowFlag)) {
+                lastRejectCode_ = 25;
+                return false;
+            }
+            if (canShadow && entityRoot && entityRoot[3] == 0.0f) shadowFlag = 1.0f;
             doFoliage = isStanding &&
-                ((foliageClass == 1u && (std::fabs(foliageSwayBase) > 1e-4f || std::fabs(foliageWakeBase) > 1e-4f)) ||
+                (((foliageClass == 1u || foliageClass == 3u) && (std::fabs(foliageSwayBase) > 1e-4f || std::fabs(foliageWakeBase) > 1e-4f)) ||
                  (foliageClass == 2u && std::fabs(foliageSwayBase) > 1e-4f));
             if (doFoliage) {
                 const float ax = hasCamRight_ ? camRightX_ : rux;
@@ -2219,7 +2332,6 @@ public:
                 }
             }
         }
-        const float shadowFlag = canShadow ? 1.0f : 0.0f;
         const bool singleSlot  = curSingleSlot_;
         const float singleSlotF = curSiSlots_[0];
         float maxWy = -1e9f;
@@ -2239,17 +2351,19 @@ public:
                 if (foliageClass == 1u) {
                     horizOff = foliageSwayBase * Smoothstep01(0.08f, 1.35f, dy) +
                                foliageWakeBase * Smoothstep01(0.06f, 1.10f, dy);
-                } else {
-                    const float b2 = Smoothstep01(1.00f, 3.80f, dy);
+                } else if (foliageClass == 2u) {
+                    const float b2 = Smoothstep01(1.35f, 4.20f, dy);
                     const float hc = (dy < 8.0f) ? dy : 8.0f;
                     horizOff = foliageSwayBase * (b2 * b2) * (0.18f + 0.025f * hc);
+                } else {
+                    horizOff = (foliageSwayBase + foliageWakeBase) * Smoothstep01(0.18f, 1.45f, dy);
                 }
                 wx += swayAxisX * horizOff;
                 wz += swayAxisZ * horizOff;
             }
             BatchedVertex& dst = verts_[vertCount_++];
             dst.x    = shadowFlag;
-            dst.y    = m[13];
+            dst.y    = entityRoot ? entityRoot[1] : m[13];
             dst.u    = uEnc;
             dst.v    = v;
             dst.wx   = wx;
@@ -2310,7 +2424,8 @@ public:
     bool TryBatchDrawElements(uint32_t mode, int32_t count, uint32_t type, const void* indicesPtr,
                               uint8_t foliageClass = 0u,
                               float foliageSwayBase = 0.0f,
-                              float foliageWakeBase = 0.0f) {
+                              float foliageWakeBase = 0.0f,
+                            const float* entityRoot = nullptr) {
         if (!CanBatchBase(mode) || type != kGlUnsignedShort || count < 3) {
             return false;
         }
@@ -2443,7 +2558,7 @@ public:
         ++stats_.drawsIn;
         if (TryBatchGpuDrivenInternal(vBase, stride, minIdx, spanVerts,
                                       idxSrc, rawCount, outIdxCount, isStrip,
-                                      foliageClass, foliageSwayBase, foliageWakeBase)) {
+                                      foliageClass, foliageSwayBase, foliageWakeBase, entityRoot)) {
             return true;
         }
         if (curProg_->lastFloatParamsZ > 0.0f) {
@@ -2473,6 +2588,7 @@ public:
         bool canShadow = false;
         bool doFoliage = false;
         float swayAxisX = 0.70710678f, swayAxisZ = -0.70710678f;
+        float shadowFlag = 0.0f;
         if (needMeta) {
             if (!hasCamRight_) {
                 const float rLen = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
@@ -2481,10 +2597,16 @@ public:
             }
             const bool isStanding = IsCurrentMatrixWStanding();
             canShadow = shadowPassActive_ && isStanding &&
+                        (!entityRoot || (entityRoot[3] != 1.0f && entityRoot[3] != 2.0f)) &&
                         (!skipTranslucentShadows_ || curCMult_[3] >= 0.72f) &&
                         (curProg_->lastParamsY <= 0.35f);
+            if (canShadow && !ClassifyCpuEntityShadowMode(m, shadowFlag)) {
+                lastRejectCode_ = 25;
+                return false;
+            }
+            if (canShadow && entityRoot && entityRoot[3] == 0.0f) shadowFlag = 1.0f;
             doFoliage = isStanding &&
-                ((foliageClass == 1u && (std::fabs(foliageSwayBase) > 1e-4f || std::fabs(foliageWakeBase) > 1e-4f)) ||
+                (((foliageClass == 1u || foliageClass == 3u) && (std::fabs(foliageSwayBase) > 1e-4f || std::fabs(foliageWakeBase) > 1e-4f)) ||
                  (foliageClass == 2u && std::fabs(foliageSwayBase) > 1e-4f));
             if (doFoliage) {
                 const float ax = hasCamRight_ ? camRightX_ : rux;
@@ -2496,7 +2618,6 @@ public:
                 }
             }
         }
-        const float shadowFlag  = canShadow ? 1.0f : 0.0f;
         const bool  singleSlot  = curSingleSlot_;
         const float singleSlotF = curSiSlots_[0];
         // Copy only the referenced vertex span [minIdx .. maxIdx] into our batch VBO!
@@ -2535,7 +2656,7 @@ public:
                     for (uint32_t lane = 0; lane < 4u; ++lane) {
                         BatchedVertex& dst = verts_[vertCount_++];
                         dst.x    = 0.0f;
-                        dst.y    = m[13];
+                        dst.y    = entityRoot ? entityRoot[1] : m[13];
                         dst.u    = uArr[lane];
                         dst.v    = vArr[lane];
                         dst.wx   = wxArr[lane];
@@ -2587,7 +2708,7 @@ public:
                     for (uint32_t lane = 0; lane < 4u; ++lane) {
                         BatchedVertex& dst = verts_[vertCount_++];
                         dst.x    = shadowFlag;
-                        dst.y    = m[13];
+                        dst.y    = entityRoot ? entityRoot[1] : m[13];
                         dst.u    = uArr[lane];
                         dst.v    = vArr[lane];
                         dst.wx   = wxArr[lane];
@@ -2627,17 +2748,19 @@ public:
                 if (foliageClass == 1u) {
                     horizOff = foliageSwayBase * Smoothstep01(0.08f, 1.35f, dy) +
                                foliageWakeBase * Smoothstep01(0.06f, 1.10f, dy);
-                } else {
-                    const float b2 = Smoothstep01(1.00f, 3.80f, dy);
+                } else if (foliageClass == 2u) {
+                    const float b2 = Smoothstep01(1.35f, 4.20f, dy);
                     const float hc = (dy < 8.0f) ? dy : 8.0f;
                     horizOff = foliageSwayBase * (b2 * b2) * (0.18f + 0.025f * hc);
+                } else {
+                    horizOff = (foliageSwayBase + foliageWakeBase) * Smoothstep01(0.18f, 1.45f, dy);
                 }
                 wx += swayAxisX * horizOff;
                 wz += swayAxisZ * horizOff;
             }
             BatchedVertex& dst = verts_[vertCount_++];
             dst.x    = shadowFlag;
-            dst.y    = m[13];
+            dst.y    = entityRoot ? entityRoot[1] : m[13];
             dst.u    = uEnc;
             dst.v    = v;
             dst.wx   = wx;
@@ -2734,7 +2857,13 @@ public:
         if (!ops_.glBindBuffer || !ops_.glActiveTexture || !ops_.glBindTexture ||
             !ops_.glUniform1f || !ops_.glVertexAttribPointer ||
             !ops_.glEnableVertexAttribArray || !ops_.glDisableVertexAttribArray ||
-            !ops_.glDrawElements) {
+            !ops_.glDrawElements || !ops_.glGetIntegerv ||
+            !ops_.glBlendFuncSeparate || !ops_.glBlendEquationSeparate) {
+            EndStickyBatchSession();
+            return;
+        }
+        FlushBlendStateRestore blendStateRestore(ops_);
+        if (!blendStateRestore.valid) {
             EndStickyBatchSession();
             return;
         }
@@ -2744,7 +2873,12 @@ public:
 
         if (isGpuBatch) {
             if (!gpuDrivenRingActive_ || !gpuVboMapped_ || !gpuSsboMapped_ || !azdoIboMapped_ ||
-                !ops_.glBindBufferBase || !ops_.glDrawElementsBaseVertex) {
+                !ops_.glBindBufferBase || !ops_.glGetIntegeri_v || !ops_.glDrawElementsBaseVertex) {
+                EndStickyBatchSession();
+                return;
+            }
+            FlushSsboStateRestore ssboStateRestore(ops_, !deferHostRestore_);
+            if (!ssboStateRestore.valid) {
                 EndStickyBatchSession();
                 return;
             }
@@ -2861,6 +2995,9 @@ public:
             if (ops_.onPostFlushRestore) {
                 ops_.onPostFlushRestore(activeUnit_, boundArrayBuf_, boundElemBuf_, wposLoc, ops_.callbackCtx);
             }
+            // FlushSsboStateRestore restores the host indexed binding on scope exit.
+            // Invalidate our sticky SSBO cache so the next non-sticky flush rebinds ours.
+            boundSsboId_ = 0u;
             if (dT0 != 0) {
                 const int64_t dT1 = ops_.nowQpc();
                 if (dT1 > dT0) frameProf_.flushDrawQpc += (dT1 - dT0);
@@ -3051,6 +3188,12 @@ public:
                 ops_.glDisableVertexAttribArray(static_cast<uint32_t>(curProg_->locBatchCMult));
                 ops_.glDisableVertexAttribArray(static_cast<uint32_t>(curProg_->locBatchCAdd));
             }
+            for (uint32_t s = 0; s < flushTexCnt; ++s) {
+                const uint32_t unit = BatchSlotToTexUnit(s);
+                ops_.glActiveTexture(kGlTexture0 + unit);
+                ops_.glBindTexture(kGlTexture2D, boundTex2D_[unit]);
+            }
+            ops_.glActiveTexture(kGlTexture0 + activeUnit_);
             if (!deferHostRestore_) {
                 ops_.glBindBuffer(kGlArrayBuffer, boundArrayBuf_);
                 ops_.glBindBuffer(kGlElementArrayBuffer, boundElemBuf_);
@@ -3113,7 +3256,7 @@ private:
         if (!enabled_) { lastRejectCode_ = 1; return false; }
         if (ringFailed_) { lastRejectCode_ = 13; return false; }
         if (mode != kGlTriangles && mode != kGlTriangleStrip) { lastRejectCode_ = 2; return false; }
-        if (!curProg_ || !curProg_->eligible) { lastRejectCode_ = 3; return false; }
+        if (!curProg_ || !curProg_->eligible || (canaryStrictMode_ && !curProg_->canaryVerifiedStandardAnim)) { lastRejectCode_ = 3; return false; }
         if (!hasMatrixW_) { lastRejectCode_ = 4; return false; }
         if (curProg_->locColourXform >= 0 && curProg_->locBatchCMult >= 0 &&
             curProg_->locBatchCAdd >= 0 && !hasColourXform_) {
@@ -3136,7 +3279,8 @@ private:
         if (!ops_.glBindBuffer || !ops_.glActiveTexture || !ops_.glBindTexture ||
             !ops_.glUniform1f || !ops_.glVertexAttribPointer ||
             !ops_.glEnableVertexAttribArray || !ops_.glDisableVertexAttribArray ||
-            !ops_.glDrawElements) {
+            !ops_.glDrawElements || !ops_.glGetIntegerv ||
+            !ops_.glBlendFuncSeparate || !ops_.glBlendEquationSeparate) {
             ringFailed_ = true;
             lastRejectCode_ = 13;
             return false;
@@ -3191,6 +3335,7 @@ private:
         return CanUseAzdoPersistent() &&
                gpuDrivenPreferred_ &&
                ops_.glBindBufferBase != nullptr &&
+               ops_.glGetIntegeri_v != nullptr &&
                ops_.glDrawElementsBaseVertex != nullptr &&
                ops_.glGetTextureHandleARB != nullptr &&
                ops_.glMakeTextureHandleResidentARB != nullptr &&
@@ -3210,6 +3355,7 @@ private:
                gpuSsboMapped_ != nullptr &&
                azdoIboMapped_ != nullptr &&
                ops_.glBindBufferBase != nullptr &&
+               ops_.glGetIntegeri_v != nullptr &&
                ops_.glDrawElementsBaseVertex != nullptr &&
                ops_.glGetTextureHandleARB != nullptr &&
                ops_.glMakeTextureHandleResidentARB != nullptr;
@@ -3821,7 +3967,7 @@ private:
                                    uint32_t outIdxCount, bool isStrip,
                                    uint8_t foliageClass,
                                    float foliageSwayBase,
-                                   float foliageWakeBase) {
+                                   float foliageWakeBase, const float* entityRoot) {
         if (!CanUseGpuDrivenDraw() || !TryAcquireAzdoFrame()) return false;
 
         // O(1) Coherent 1-Entry MRU + Single-Lookup Bindless Sampler Path:
@@ -3944,10 +4090,11 @@ private:
             }
             const bool isStanding = IsCurrentMatrixWStanding();
             canShadow = shadowPassActive_ && isStanding &&
+                        (!entityRoot || (entityRoot[3] != 1.0f && entityRoot[3] != 2.0f)) &&
                         (!skipTranslucentShadows_ || curCMult_[3] >= 0.72f) &&
                         (curProg_->lastParamsY <= 0.35f);
             doFoliage = isStanding &&
-                ((foliageClass == 1u && (std::fabs(foliageSwayBase) > 1e-4f || std::fabs(foliageWakeBase) > 1e-4f)) ||
+                (((foliageClass == 1u || foliageClass == 3u) && (std::fabs(foliageSwayBase) > 1e-4f || std::fabs(foliageWakeBase) > 1e-4f)) ||
                  (foliageClass == 2u && std::fabs(foliageSwayBase) > 1e-4f));
             if (doFoliage) {
                 const float ax = hasCamRight_ ? camRightX_ : rux;
@@ -4098,9 +4245,24 @@ private:
         inst.cadd[1]  = curCAdd_[1];
         inst.cadd[2]  = curCAdd_[2];
         inst.cadd[3]  = shadowFlag;
-        inst.meta[0]  = needMeta ? (hasCamRight_ ? camRightX_ : rux) : 0.0f;
+        float gpuAxisX = rux, gpuAxisZ = ruz;
+        if (needMeta && hasCamRight_) {
+            const float hLen = std::sqrt(m[0] * m[0] + m[2] * m[2]);
+            if (hLen > 1e-4f) {
+                gpuAxisX = m[0] / hLen;
+                gpuAxisZ = m[2] / hLen;
+                if (gpuAxisX * camRightX_ + gpuAxisZ * camRightZ_ < 0.0f) {
+                    gpuAxisX = -gpuAxisX;
+                    gpuAxisZ = -gpuAxisZ;
+                }
+            } else {
+                gpuAxisX = camRightX_;
+                gpuAxisZ = camRightZ_;
+            }
+        }
+        inst.meta[0]  = needMeta ? gpuAxisX : 0.0f;
         inst.meta[1]  = needMeta ? (hasCamRight_ ? 0.0f : ruy) : 0.0f;
-        inst.meta[2]  = needMeta ? (hasCamRight_ ? camRightZ_ : ruz) : 0.0f;
+        inst.meta[2]  = needMeta ? gpuAxisZ : 0.0f;
         inst.meta[3]  = swayAxisX;
         inst.meta2[0] = foliageSwayBase;
         inst.meta2[1] = foliageWakeBase;
@@ -4114,6 +4276,14 @@ private:
             std::memcpy(&inst.flags[1], &curProg_->lastParams[1], sizeof(float));
         } else {
             inst.flags[1] = 0u;
+        }
+        float rootMode = 3.0f;
+        float classifiedMode = 3.0f;
+        if (ClassifyCpuEntityShadowMode(m, classifiedMode)) rootMode = classifiedMode;
+        if (entityRoot) {
+            std::memcpy(inst.root, entityRoot, sizeof(inst.root));
+        } else {
+            inst.root[0] = m[12]; inst.root[1] = m[13]; inst.root[2] = m[14]; inst.root[3] = rootMode;
         }
         std::memcpy(reinterpret_cast<GpuSpriteInstance*>(gpuSsboMapped_) + globalInstIdx,
                     &inst, sizeof(GpuSpriteInstance));
@@ -4209,6 +4379,7 @@ private:
 
     void*          curCtx_                   = nullptr;
     bool           enabled_                  = false;
+    bool           canaryStrictMode_         = false;
     bool           persistentRingPreferred_  = true;
     bool           persistentRingActive_     = false;
     bool           gpuDrivenPreferred_       = false;
@@ -4258,7 +4429,7 @@ private:
     int32_t        lastFlushBaseVertex_      = 0;
     uint32_t       lastFlushTexCount_        = 0u;
     uint32_t       lastFlushTexIds_[kMaxBatchTexSlots] = {};
-    bool           shadowPassActive_         = true;
+    bool           shadowPassActive_         = false;
     bool           deferHostRestore_         = false;
     bool           stickySessionActive_      = false;
     bool           stickyAttribsZeroOffset_  = false;
@@ -4302,6 +4473,9 @@ private:
     bool                       hasCamRight_            = false;
     float                      camRightX_              = 0.707f;
     float                      camRightZ_              = -0.707f;
+    bool                       hasCamTilt_             = false;
+    float                      camTiltX_               = 0.0f;
+    float                      camTiltZ_               = 0.0f;
     float                      minShadowHeight_        = 0.0f;
 
     BatchProgInfo* curProg_          = nullptr;
@@ -4320,7 +4494,7 @@ private:
     uint32_t       boundElemBuf_    = 0;
     uint16_t       attribEnMask_    = 0;
     AttribState    attribs_[16]{};
-    uint32_t       boundTex2D_[16]  = {};
+    uint32_t       boundTex2D_[24]  = {};
 
     Stats          stats_{};
     uint32_t       lastRejectCode_  = 0;

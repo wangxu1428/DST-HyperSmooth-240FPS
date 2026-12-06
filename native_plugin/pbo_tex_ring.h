@@ -29,6 +29,14 @@
 
 namespace hs_pbo_tex {
 
+struct UnpackState {
+    uint32_t boundUnpackPbo = 0u;
+    int32_t rowLength = 0;
+    int32_t skipRows = 0;
+    int32_t skipPixels = 0;
+    int32_t alignment = 4;
+};
+
 inline constexpr uint32_t kGlPixelUnpackBuffer         = 0x88ECu;
 inline constexpr uint32_t kGlBufferSize                = 0x8764u;
 inline constexpr uint32_t kMapWriteBit                 = 0x0002u;
@@ -178,10 +186,12 @@ public:
     bool TryUploadCompressedTexImage2D(OrigCompFn&& origFn,
                                        uint32_t target, int32_t level, uint32_t internalformat,
                                        int32_t width, int32_t height, int32_t border,
-                                       int32_t imageSize, const void* data) noexcept {
+                                       int32_t imageSize, const void* data,
+                                       const UnpackState& unpack = UnpackState{}) noexcept {
         if constexpr (std::is_pointer_v<std::decay_t<OrigCompFn>>) {
             if (!origFn) return false;
         }
+        if (unpack.boundUnpackPbo != 0u) return false;
         if (!enabled_ || failed_ || !data || imageSize <= 0) return false;
         if (!IsValidUploadTarget(target) || border != 0 || width <= 0 || height <= 0) return false;
         const size_t bytes = static_cast<size_t>(imageSize);
@@ -202,10 +212,15 @@ public:
     bool TryUploadTexImage2D(OrigTexFn&& origFn,
                              uint32_t target, int32_t level, int32_t internalformat,
                              int32_t width, int32_t height, int32_t border,
-                             uint32_t format, uint32_t type, const void* pixels) noexcept {
+                             uint32_t format, uint32_t type, const void* pixels,
+                             const UnpackState& unpack = UnpackState{}) noexcept {
         if constexpr (std::is_pointer_v<std::decay_t<OrigTexFn>>) {
             if (!origFn) return false;
         }
+        if (unpack.boundUnpackPbo != 0u || unpack.rowLength != 0 ||
+            unpack.skipRows != 0 || unpack.skipPixels != 0 ||
+            (unpack.alignment != 1 && unpack.alignment != 2 &&
+             unpack.alignment != 4 && unpack.alignment != 8)) return false;
         if (!enabled_ || failed_ || !pixels) return false;
         if (!IsValidUploadTarget(target) || border != 0 || width <= 0 || height <= 0 || width > 8192 || height > 8192) return false;
         if (type != kGlUnsignedByte) return false;

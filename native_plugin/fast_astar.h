@@ -129,7 +129,10 @@ public:
                   const EngineCallbacks& cb, void* pathVec,
                   int32_t& outStatus, uint32_t* outExpandedNodes = nullptr) {
         outStatus = 0;
-        if (maxSteps == 0u) return 0u;
+        if (maxSteps == 0u) {
+            if (outExpandedNodes) *outExpandedNodes = 0u;
+            return 0u;
+        }
 
         MsvcNeighborVec nbVec = {nullptr, nullptr, nullptr, nullptr};
         if (cb.reserveNeighbors) {
@@ -181,16 +184,11 @@ public:
                     }
                     const float newG = curG + nb->cost;
                     if (newG < exNode.g) {
-                        const float oldF = exNode.g + exNode.h;
-                        const float newH = cb.heuristic(ctx, &np);
                         exNode.parent = static_cast<int32_t>(curIdx);
                         exNode.g = newG;
-                        exNode.h = newH;
-                        if (newG + newH <= oldF) {
-                            SiftUp(static_cast<uint32_t>(exNode.heapPos));
-                        } else {
-                            SiftDown(static_cast<uint32_t>(exNode.heapPos));
-                        }
+                        // The heuristic is stable for a coordinate during one search.
+                        // Reuse the cached h and restore heap order for the decreased f.
+                        SiftUp(static_cast<uint32_t>(exNode.heapPos));
                     }
                 } else {
                     const float newG = curG + nb->cost;

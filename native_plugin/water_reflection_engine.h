@@ -37,6 +37,7 @@ namespace hs_water_refl {
 
 inline constexpr uint32_t kReflTexUnit    = 12u;   // Unused by ocean_combined/ground (0..3) & Shadow (14..15)
 inline constexpr uint32_t kReflRes        = 1024u; // Full-res 1024x1024 RGBA8+DEPTH16 planar water reflections (single-FBO deferred replay!)
+inline constexpr uint32_t kReflDormantReleaseFrames = 14400u; // 60s at 240Hz before releasing idle FBO storage
 inline constexpr float    kReflHalfExtent = 40.0f; // +/-40m (80x80 world units)
 
 struct WaterReflConfig {
@@ -204,7 +205,7 @@ inline constexpr const char* kReflBatchFs16 =
 inline constexpr const char* kReflBatchGpuVs =
     "#version 430 compatibility\n"
     "#extension GL_ARB_bindless_texture : require\n"
-    "struct HsGpuInst { vec4 m0; vec4 m1; vec4 m2; vec4 cmult; vec4 cadd; vec4 meta; vec4 meta2; uvec2 tex0; uvec2 tex1; uvec2 tex2; uvec2 flags; };\n"
+    "struct HsGpuInst { vec4 m0; vec4 m1; vec4 m2; vec4 cmult; vec4 cadd; vec4 meta; vec4 meta2; uvec2 tex0; uvec2 tex1; uvec2 tex2; uvec2 flags; vec4 root; };\n"
     "layout(std430, binding = 0) readonly buffer HsGpuInstBuf { HsGpuInst hs_gpu_insts[]; };\n"
     "uniform vec4 u_reflBounds;\n"
     "uniform vec4 u_reflEye;\n"
@@ -446,7 +447,10 @@ public:
         failed_ = false;
         hasPrevMap_ = false;
         reuseStreak_ = 0u;
+        dormantFrames_ = 0u;
+        sawEligibleCaptureThisFrame_ = false;
         ResetFrameFlags();
+        cacheState_ = nullptr;
     }
 
     // Bind previous frame's reflection texture to GL_TEXTURE12 for ocean_combined.ksh or rainy ground.ksh!
@@ -458,6 +462,7 @@ public:
                               float outBounds[4],
                               float outCfg[4],
                               bool forOcean = true) noexcept {
+        cacheState_ = &glCache;
         const bool active = forOcean ? cfg.IsOceanEnabled() : cfg.IsRainPuddleEnabled();
         if (ready_ && !failed_ && hasPrevMap_ && active &&
             ops_.glActiveTexture && ops_.glBindTexture) {
@@ -498,11 +503,13 @@ public:
     bool OnBeforeFirstStandingEntity(const WaterReflConfig& cfg,
                                      const hs_world_shadow::ShadowPassState& saved,
                                      hs_gl_cache::ThreadState& glCache) noexcept {
+        cacheState_ = &glCache;
         if (beganWriteThisFrame_) return ready_;
         if (reusedPrevThisFrame_ || skippedCaptureThisFrame_) return false;
         if (!ShouldCaptureThisFrame(cfg) || !ops_.IsComplete() || !IsInsideWorldPass(saved.dstFbo)) {
             return false;
         }
+        sawEligibleCaptureThisFrame_ = true;
         if (CanReuseCachedReflMap(cfg)) {
             reusedPrevThisFrame_ = true;
             return false;
@@ -821,9 +828,9 @@ public:
                     curElemBuf = d.iboId;
                 }
             }
-            bindTex(d.texUnit0, d.tex0);
-            bindTex(d.texUnit1, d.tex1);
-            if (d.tex5 != 0u) bindTex(d.texUnit5, d.tex5);
+            for (uint32_t si = 0; si < 6u; ++si) {
+                if (d.tex[si] != 0u) bindTex(d.texUnits[si], d.tex[si]);
+            }
 
             if (d.locMatrixW >= 0) {
                 ops_.glUniformMatrix4fv(d.locMatrixW, 1, 0, d.matrixW);
@@ -977,6 +984,17 @@ public:
             reuseStreak_ = 0u;
         }
         lastFrameDraws_ = curFrameDraws_;
+        if (sawEligibleCaptureThisFrame_) {
+            dormantFrames_ = 0u;
+        } else if (dormantFrames_ < kReflDormantReleaseFrames) {
+            ++dormantFrames_;
+        }
+        if (ready_ && dormantFrames_ >= kReflDormantReleaseFrames &&
+            !beganWriteThisFrame_ && deferredUnbDraws_.empty() && ops_.IsComplete()) {
+            DestroyFboResources();
+            hasPrevMap_ = false;
+            reuseStreak_ = 0u;
+        }
         ResetFrameFlags();
     }
 
@@ -991,6 +1009,7 @@ private:
         batchUniUploadedFrame_    = false;
         batchGpuUniUploadedFrame_ = false;
         boundForOceanThisFrame_ = false;
+        sawEligibleCaptureThisFrame_ = false;
         curFrameDraws_          = 0u;
         deferredUnbDraws_.clear();
         std::memset(usedUnbBufBloom_, 0, sizeof(usedUnbBufBloom_));
@@ -1398,7 +1417,7 @@ private:
         return true;
     }
 
-    void DestroyResources() noexcept {
+    void DestroyFboResources() noexcept {
         if (fbo_[0] || fbo_[1]) {
             ops_.glDeleteFramebuffers(2, fbo_);
             fbo_[0] = fbo_[1] = 0;
@@ -1406,11 +1425,21 @@ private:
         if (tex_[0] || tex_[1]) {
             ops_.glDeleteTextures(2, tex_);
             tex_[0] = tex_[1] = 0;
+            // glDeleteTextures unbinds these names in the driver; prevent the
+            // trusted CPU mirror from retaining a stale/recyclable unit-12 ID.
+            if (cacheState_ && kReflTexUnit < hs_gl_cache::kMaxTexUnits) {
+                cacheState_->boundTex2D[kReflTexUnit] = hs_gl_cache::kInvalidId;
+            }
         }
         if (depthRbo_[0] || depthRbo_[1]) {
             ops_.glDeleteRenderbuffers(2, depthRbo_);
             depthRbo_[0] = depthRbo_[1] = 0;
         }
+        ready_ = false;
+    }
+
+    void DestroyResources() noexcept {
+        DestroyFboResources();
         if (progBatch_) {
             ops_.glDeleteProgram(progBatch_);
             progBatch_ = 0;
@@ -1419,7 +1448,6 @@ private:
             ops_.glDeleteProgram(progBatchGpu_);
             progBatchGpu_ = 0;
         }
-        ready_ = false;
     }
 
     hs_world_shadow::GlShadowOps ops_{};
@@ -1430,6 +1458,7 @@ private:
     uint32_t fbo_[2]      = {};
     uint32_t tex_[2]      = {};
     uint32_t depthRbo_[2] = {};
+    hs_gl_cache::ThreadState* cacheState_ = nullptr; // same render-thread TLS mirror used by capture/sampling
     uint32_t readSlot_    = 0u;
     uint32_t writeSlot_   = 0u;
     bool     hasPrevMap_  = false;
@@ -1474,7 +1503,9 @@ private:
     bool     batchGpuUniUploadedFrame_ = false;
     bool     boundForOceanThisFrame_ = false;
     uint32_t reuseStreak_            = 0u;
-    uint32_t curFrameDraws_          = 0u;
+    uint32_t dormantFrames_           = 0u;
+    bool     sawEligibleCaptureThisFrame_ = false;
+    uint32_t curFrameDraws_           = 0u;
     uint32_t lastFrameDraws_         = 0u;
     std::vector<hs_world_shadow::DeferredUnbDraw> deferredUnbDraws_;
     uint64_t                                      usedUnbBufBloom_[16] = {};

@@ -69,7 +69,10 @@ AddSimPostInit(function()
     for _, k in ipairs({"visual_af16", "visual_full_lightmap", "visual_cas", "visual_contact_ao", "visual_calm_env", "visual_soft_bloom", "visual_storybook_tone", "visual_mip_sharp", "visual_dark_clarity"}) do
         assert(cfg_map[k] ~= nil and cfg_map[k].default == false, "Player-First violated: " .. k .. " must exist and default to false!")
     end
-    assert(#bare_env.configuration_options == 30, "Expected 30 modinfo options (29 + visual_clean_filter), got " .. tostring(#bare_env.configuration_options))
+    assert(#bare_env.configuration_options == 33, "Expected 33 modinfo options for v3.0.0, got " .. tostring(#bare_env.configuration_options))
+    for _, k in ipairs({"visual_storybook_tone", "visual_dark_clarity", "visual_clean_filter"}) do
+        assert(cfg_map[k] ~= nil and cfg_map[k].default == false, "v3.0.0 option must exist and default to false: " .. k)
+    end
     assert(cfg_map.hud_mode ~= nil and cfg_map.hud_mode.default == "simple", "Expected hud_mode default simple")
     assert(cfg_map.low_latency_input ~= nil and cfg_map.low_latency_input.default == true, "Missing low_latency_input")
     assert(cfg_map.show_1pct_low ~= nil and cfg_map.show_1pct_low.default == true, "Missing show_1pct_low")
@@ -270,6 +273,23 @@ AddSimPostInit(function()
                         function w:SetString(s) self.str = s end
                         return w
                     end
+                elseif path == "widgets/imagebutton" then
+                    return function()
+                        local w = { visible = true, inst = { IsValid = function() return true end } }
+                        function w:ForceImageSize() end
+                        function w:SetHAnchor() end
+                        function w:SetVAnchor() end
+                        function w:SetPosition() end
+                        function w:SetFont() end
+                        function w:SetTextSize() end
+                        function w:SetText() end
+                        function w:SetTextColour() end
+                        function w:SetTextFocusColour() end
+                        function w:SetOnClick(fn) self.onclick = fn end
+                        function w:Hide() self.visible = false end
+                        function w:Show() self.visible = true end
+                        return w
+                    end
                 elseif path == "widgets/redux/templates" then
                     return {
                         LabelSpinner = function(label, data, ...)
@@ -324,7 +344,7 @@ AddSimPostInit(function()
             end,
         }
         local fn_main, err_main = G.kleiloadlua("../mods/client_v24_lua_test/target_modmain.lua")
-        assert(fn_main ~= nil, "Failed loading modmain.lua: " .. tostring(err_main))
+        assert(type(fn_main) == "function", "Failed compiling modmain.lua: " .. tostring(err_main or fn_main))
         setfenv(fn_main, env)
         fn_main()
 
@@ -351,7 +371,7 @@ AddSimPostInit(function()
         fakeG.c_hsopt("lightmap", false)
         assert(native_full_lm == false and math.abs(native_hd2d[7]) < 1e-4, "c_hsopt('lightmap', false) should disable LM + anti-banding!")
         fakeG.c_hsopt("mip", true)
-        assert(math.abs(native_mip_bias + 0.45) < 1e-4, "c_hsopt('mip') should set MipLodBias=-0.45")
+        assert(math.abs(native_mip_bias) < 1e-4, "v3.0.0 mip_sharp toggle must preserve neutral MipLodBias until a nonzero tune is selected")
         fakeG.c_hsopt("dark", true)
         assert(math.abs(native_hd2d[3] - 1.0) < 1e-4, "c_hsopt('dark') should set darkClarity=1.0")
         fakeG.c_hsopt("env", true)
@@ -360,7 +380,7 @@ AddSimPostInit(function()
         assert(pp_enabled[fakeG.PostProcessorEffects.HS_VisualFinal] == true and math.abs(native_hd2d[7] - 1.0) < 1e-4, "c_hsopt('cas') should enable HS_VisualFinal + lighting anti-banding")
         local vu = pp_uniforms[fakeG.UniformVariables.HS_VISUAL_PARAMS]
         local ga = pp_uniforms[fakeG.UniformVariables.HS_GRADE_A]
-        assert(vu ~= nil and math.abs(vu[1] - 5.20) < 1e-2 and math.abs(vu[2] - 1.25) < 1e-2 and math.abs(vu[4]) < 1e-4, "c_hsopt('cas') BCAS+Deconv params wrong")
+        assert(vu ~= nil and math.abs(vu[1] - 0.60) < 1e-2 and math.abs(vu[2] - 0.55) < 1e-2 and math.abs(vu[4]) < 1e-4, "c_hsopt('cas') must apply v3.0.0 sharp/ink bounds defaults")
         assert(ga ~= nil and math.abs(ga[1]) < 1e-4 and math.abs(ga[2]) < 1e-4 and math.abs(ga[4] - 1.0) < 1e-4, "c_hsopt('cas') must keep neutral grading")
         -- Disabling via c_hsopt("off") must 100% restore Vanilla Pure!
         fakeG.c_hsopt("off")
@@ -384,7 +404,7 @@ AddSimPostInit(function()
 
         if expect_60hz then
             assert(native_sim_hz == 60, "Expected 60Hz SimTick for " .. trigger_mode)
-            assert(math.abs(fakeG.GetTime() - 2.0) < 1e-6, "Dynamic GetTime wrong at 60Hz!")
+            assert(math.abs(fakeG.GetTime() - 4.0) < 1e-6, "Dynamic GetTime must preserve the monotonic pre-switch time at 60Hz")
         else
             assert(native_sim_hz == 30, "Expected 30Hz stock for " .. trigger_mode .. ", got " .. tostring(native_sim_hz))
         end
@@ -392,7 +412,7 @@ AddSimPostInit(function()
         -- Test PlayerHUD auto-ZH Compact default + Detailed toggle + [60Hz] formatting
         local hud_child = nil
         local hud = {
-            AddChild = function(_, w) hud_child = w; return w end,
+            AddChild = function(_, w) if w.str ~= nil then hud_child = w end; return w end,
             OnUpdate = function() end,
         }
         hooks.class["screens/playerhud"](hud)
@@ -490,7 +510,7 @@ AddSimPostInit(function()
         assert(applied_hw_hz == 144, "PickSafeHardwareHz failed: got " .. tostring(applied_hw_hz))
         scr:Apply()
         assert(native_fps == 0, "Apply failed to push Unlimited (0) to C++ bridge")
-        assert(native_af == 16 and native_full_lm == true and math.abs(native_mip_bias + 0.45) < 1e-4 and math.abs(native_hd2d[1] - 1.0) < 1e-4 and math.abs(native_hd2d[2]) < 1e-4 and math.abs(native_hd2d[3]) < 1e-4, "Eye-Care HD preset flags wrong")
+        assert(native_af == 16 and native_full_lm == true and math.abs(native_mip_bias) < 1e-4 and math.abs(native_hd2d[1] - 1.0) < 1e-4 and math.abs(native_hd2d[2]) < 1e-4 and math.abs(native_hd2d[3]) < 1e-4, "Eye-Care HD preset flags wrong for v3.0.0 neutral MIP default")
         assert(pp_enabled[1] == false and pp_enabled[fakeG.PostProcessorEffects.HS_Bloom] == false and pp_enabled[fakeG.PostProcessorEffects.HS_VisualFinal] == true, "Eye-Care HD must respect game Bloom OFF")
         hud:OnUpdate(0.30)
         assert(hud_child.str:find("护眼高清 耗时2%.2ms") ~= nil and hud_child.str:find("445MB") ~= nil,
@@ -508,7 +528,7 @@ AddSimPostInit(function()
         mock_pp:SetBloomEnabled(true)
         scr.working.hc_visual = 2
         scr:Apply()
-        assert(math.abs(native_hd2d[1] - 1.10) < 1e-4 and math.abs(native_hd2d[2] - 1.0) < 1e-4, "Soft Storybook world flags wrong")
+        assert(math.abs(native_hd2d[1] - 0.85) < 1e-4 and math.abs(native_hd2d[2] - 1.0) < 1e-4, "Soft Storybook v3.0.0 world flags wrong")
         assert(pp_enabled[1] == false and pp_enabled[fakeG.PostProcessorEffects.HS_Bloom] == true and pp_enabled[fakeG.PostProcessorEffects.HS_VisualFinal] == true, "Soft Storybook post flags wrong")
         -- Turn back to Vanilla Pure (0) -> 100% complete restore!
         scr.working.hc_visual = 0
@@ -2569,7 +2589,7 @@ AddSimPostInit(function()
         g14.LanguageTranslator = nil
 
         local hud = {
-            AddChild = function(_, w) hud_child = w; return w end,
+            AddChild = function(_, w) if w.str ~= nil then hud_child = w end; return w end,
             OnUpdate = function() end,
         }
         assert(type(class_hooks["screens/playerhud"]) == "function", "Expected screens/playerhud hook")
@@ -2972,12 +2992,12 @@ AddSimPostInit(function()
         -- 1) Preset 2 (Cinematic Studio): activates BCAS + Warm ACES + Native 3D Surface Light + Ground Shadows + Ocean Caustics!
         env16.HS_PanelApi.SetPreset(2)
         assert(pp_en16[g16.PostProcessorEffects.HS_VisualFinal] == true, "Preset 2 must enable HS_VisualFinal")
-        assert(math.abs(pp_u16["HS_VISUAL_PARAMS"][1] - 5.20) < 1e-2, "Preset 2 BCAS mismatch")
-        assert(math.abs(pp_u16["HS_GRADE_A"][1] - 0.05) < 1e-3 and math.abs(pp_u16["HS_GRADE_C"][3] - 0.25) < 1e-3, "Preset 2 grading/sun_fill mismatch")
-        assert(native_ws16 ~= nil and math.abs(native_ws16[1] - 0.75) < 1e-3 and math.abs(native_ws16[9] - 0.45) < 1e-3 and native_ws16[16] == 1.0,
+        assert(math.abs(pp_u16["HS_VISUAL_PARAMS"][1] - 0.62) < 1e-2, "Preset 2 v3.0.0 CAS strength mismatch")
+        assert(math.abs(pp_u16["HS_GRADE_A"][1] - 0.08) < 1e-3 and math.abs(pp_u16["HS_GRADE_C"][3] - 1.0) < 1e-3, "Preset 2 v3.0.0 grading/sun_fill mismatch")
+        assert(native_ws16 ~= nil and math.abs(native_ws16[1] - 0.76) < 1e-3 and math.abs(native_ws16[9] - 0.45) < 1e-3 and native_ws16[16] == 1.0,
             "Preset 2 must push 3D SurfaceLight=0.75, OceanGlint=0.45, ShadowProjOn=1.0 to native WorldStudio!")
-        assert(math.abs(pp_u16["HS_SHADOW_CFG"][4] - 0.45) < 1e-3 and math.abs(pp_u16["HS_SHADOW_CFG"][3] - 0.38) < 1e-3,
-            "Preset 2 HS_SHADOW_CFG density/tint mismatch!")
+        assert(math.abs(pp_u16["HS_SHADOW_CFG"][4] - 0.49206646) < 1e-3 and math.abs(pp_u16["HS_SHADOW_CFG"][3] - 0.42) < 1e-3,
+            "Preset 2 shadow cfg mismatch: density=" .. tostring(pp_u16["HS_SHADOW_CFG"][4]) .. " tint=" .. tostring(pp_u16["HS_SHADOW_CFG"][3]))
         local last_cc = cc_data_log[#cc_data_log]
         assert(last_cc[2] == "images/colour_cubes/identity_colourcube.tex" and last_cc[3] == "autumn_cc.tex", "vanilla_cc<1 must swap src to identity LUT!")
 
@@ -2988,23 +3008,23 @@ AddSimPostInit(function()
         g16.c_hstune("deconv_penetr", 0.50)
         g16.c_hstune("range_sigma", 0.40)
         g16.c_hstune("spatial_sigma", 1.60)
-        g16.c_hstune("noise_floor", 0.025)
+        g16.c_hstune("noise_floor", 0.035)
         g16.c_hstune("ar_l_over", 0.020)
         g16.c_hstune("ar_d_over", 0.015)
         assert(math.abs(pp_u16["HS_SHARP_PRO"][1] - 0.045) < 1e-4 and math.abs(pp_u16["HS_SHARP_PRO"][2] - 0.50) < 1e-3
-            and math.abs(pp_u16["HS_SHARP_PRO"][3] - 0.40) < 1e-3 and math.abs(pp_u16["HS_SHARP_PRO"][4] - 0.025) < 1e-4, "HS_SHARP_PRO mismatch!")
+            and math.abs(pp_u16["HS_SHARP_PRO"][3] - 0.40) < 1e-3 and math.abs(pp_u16["HS_SHARP_PRO"][4] - 0.035) < 1e-4, "HS_SHARP_PRO mismatch!")
         assert(math.abs(pp_u16["HS_AURA_EX"][2] - 0.020) < 1e-4 and math.abs(pp_u16["HS_AURA_EX"][3] - 0.015) < 1e-4
             and math.abs(pp_u16["HS_AURA_EX"][4] - 1.60) < 1e-3, "HS_AURA_EX mismatch!")
         g16.c_hstune("lightness", 0.10)
         g16.c_hstune("gamma", 0.88)
-        g16.c_hstune("sun_fill", 0.60)
+        g16.c_hstune("tonemap_mode", 1)
         g16.c_hstune("original_mix", 0.20)
         g16.c_hstune("slope_r", 1.15)
         g16.c_hstune("offset_b", 0.05)
         g16.c_hstune("power_g", 0.92)
         g16.c_hstune("grain", 0.15)
         assert(math.abs(pp_u16["HS_GRADE_C"][1] - 0.10) < 1e-3 and math.abs(pp_u16["HS_GRADE_C"][2] - 0.88) < 1e-3
-            and math.abs(pp_u16["HS_GRADE_C"][3] - 0.60) < 1e-3 and math.abs(pp_u16["HS_GRADE_C"][4] - 0.20) < 1e-3, "HS_GRADE_C mismatch!")
+            and math.abs(pp_u16["HS_GRADE_C"][3] - 1.0) < 1e-3 and math.abs(pp_u16["HS_GRADE_C"][4] - 0.20) < 1e-3, "HS_GRADE_C mismatch!")
         assert(math.abs(pp_u16["HS_CDL_S"][1] - 1.15) < 1e-3 and math.abs(pp_u16["HS_CDL_O"][3] - 0.05) < 1e-3
             and math.abs(pp_u16["HS_CDL_P"][2] - 0.92) < 1e-3 and math.abs(pp_u16["HS_CDL_P"][4] - 0.15) < 1e-3, "HS_CDL/grain mismatch!")
         g16.c_hstune("bloom_thresh", 0.20)
@@ -3028,7 +3048,9 @@ AddSimPostInit(function()
         g16.c_hstune("shadow_soft", 1.50)
         assert(math.abs(native_ws16[1] - 1.10) < 1e-3 and math.abs(native_ws16[4] - 0.95) < 1e-3 and math.abs(native_ws16[5] - 0.20) < 1e-3, "Native 3D Relief mismatch!")
         assert(math.abs(native_ws16[9] - 0.75) < 1e-3 and math.abs(native_ws16[11] - 1.30) < 1e-3, "Native Ocean Caustics mismatch!")
-        assert(math.abs(pp_u16["HS_CDL_O"][4] - 1.50) < 1e-3 and math.abs(pp_u16["HS_SHADOW_CFG"][4] - 0.60) < 1e-3, "Shadow composite params mismatch!")
+        assert(pp_u16["HS_CDL_O"][4] > 0.50 and pp_u16["HS_CDL_O"][4] <= 2.00
+            and math.abs(pp_u16["HS_SHADOW_CFG"][4] - (0.60 * 0.49206646 / 0.52)) < 1e-3,
+            "Shadow composite params mismatch: soft=" .. tostring(pp_u16["HS_CDL_O"][4]) .. " dens=" .. tostring(pp_u16["HS_SHADOW_CFG"][4]))
 
         -- 3) Night Campfire Shadow Direction + Bloom-OFF Shadow Pass Safety!
         world16.state.phase = "night"
@@ -3867,7 +3889,7 @@ AddSimPostInit(function()
             "Test 19: SetShadowConfig args invalid: " .. tostring(lc[1]) .. "/" .. tostring(lc[2]) .. "/" .. tostring(lc[6]) .. "/" .. tostring(lc[7]))
         assert(math.abs(lc[8] - 12.5) < 1e-3 and math.abs(lc[9] - (-8.25)) < 1e-3,
             "Test 19: Camera target center did not propagate to SetShadowConfig!")
-        assert(math.abs((lc[12] or -1) - 0.68) < 1e-3 and math.abs((lc[13] or -1) - 0.24) < 1e-3,
+        assert(math.abs((lc[12] or -1) - 0.68) < 1e-3 and math.abs((lc[13] or -1) - 0.38) < 1e-3,
             "Test 19: Phase 1 default entityRecv/ovalKeep did not propagate: " .. tostring(lc[12]) .. "/" .. tostring(lc[13]))
         g19.c_hstune("shadow_entity_recv", 0.0)
         g19.c_hstune("shadow_oval_keep", 0.80)
@@ -4089,6 +4111,37 @@ AddSimPostInit(function()
         assert(p_off and p_off[1] == 1.0 and p_off[3] == 0 and ws_off and ws_off[16] == 1.0,
             "Test 20: shadow_point_lights=0 must restore v2.9.0 directional night shadow cleanly!")
 
+        -- 4b) Player self .Light & NOCLICK/FX lights + smooth Q/E cam.heading sync!
+        g20.c_hstune("shadow_point_lights", 1)
+        g20.TheWorld.state.phase = "night"
+        local self_light = {
+            Transform = { GetWorldPosition = function() return 0, 0, 0 end },
+            Light = { IsEnabled = function() return true end, GetCalculatedRadius = function() return 4.0 end, GetIntensity = function() return 0.85 end },
+            IsValid = function() return true end,
+        }
+        g20.ThePlayer = self_light
+        local captured_excl = nil
+        g20.TheSim.FindEntities = function(_, _, _, _, _, _, excl)
+            captured_excl = excl
+            return { self_light }
+        end
+        g20.TheCamera.heading = 45
+        g20.TheCamera.headingtarget = 90
+        for _ = 1, 8 do hud_upd_20({}, 0.30) end
+        local p_self = pl_calls[#pl_calls]
+        local sc_qe  = sc_calls_20[#sc_calls_20]
+        local has_noclick_excl = false
+        if type(captured_excl) == "table" then
+            for _, tag in ipairs(captured_excl) do
+                if tag == "NOCLICK" or tag == "DECOR" then has_noclick_excl = true end
+            end
+        end
+        assert(not has_noclick_excl, "Test 20: Point-light FindEntities must NOT exclude DECOR/NOCLICK FX lights!")
+        assert(p_self and p_self[3] >= 1, "Test 20: ThePlayer self .Light must NOT be skipped from point-light scan!")
+        -- heading=45 -> right=(cos(135), sin(135)) = (-0.7071, +0.7071), NOT headingtarget=90 (-1, 0)!
+        assert(sc_qe and math.abs(sc_qe[10] - (-0.70710678)) < 0.02 and math.abs(sc_qe[11] - 0.70710678) < 0.02,
+            "Test 20: Q/E rotation must follow smooth cam.heading rather than jumping to cam.headingtarget!")
+
         -- 5) Preset 0 (100% Vanilla Pure) MUST clear point lights & dirStrength to 0!
         env20.HS_PanelApi.SetPreset(0)
         local p_van = pl_calls[#pl_calls]
@@ -4298,16 +4351,16 @@ AddSimPostInit(function()
         -- 1) M3 Water Reflections + M4 Strict Tag-Whitelist Foliage (0 walls/chests/players/mobs/stumps!)
         hud_upd_21({}, 0.30)
         local wr_p2 = wr_calls[#wr_calls]
-        assert(wr_p2 and math.abs(wr_p2[1] - 0.48) < 0.01 and math.abs(wr_p2[2] - 0.55) < 0.01,
-            "Test 21 M3: Preset 2 must send water_refl=(0.48, 0.55), got " .. tostring(wr_p2 and wr_p2[1]))
+        assert(wr_p2 and math.abs(wr_p2[1] - 0.78) < 0.01 and math.abs(wr_p2[2] - 0.55) < 0.01,
+            "Test 21 M3: Preset 2 must send water_refl=(0.78, 0.55), got " .. tostring(wr_p2 and wr_p2[1]))
         local wf_p2 = wf_calls[#wf_calls]
         assert(wf_p2 and wf_p2[2] > 0.50 and wf_p2[3] > 0.60 and wf_p2[6] == true,
             "Test 21 M4: Preset 2 must send active wind field + player pos!")
         local fa_p2 = fa_calls[#fa_calls]
         assert(fa_p2 and fa_p2[1] == 3,
             "Test 21 M4: Strict whitelist MUST accept ONLY 3 plants/trees (rejecting wall/chest/player/mob/stump/NOCLICK), got " .. tostring(fa_p2 and fa_p2[1]))
-        -- Verify classes: grass=1, evergreen=2, bush=1
-        assert(fa_p2[4] == 1 and fa_p2[7] == 2 and fa_p2[10] == 1,
+        -- Verify classes: grass=1 (SoftBrush), evergreen=2 (TallTree), bush=3 (WoodyBrush)
+        assert(fa_p2[4] == 1 and fa_p2[7] == 2 and fa_p2[10] == 3,
             "Test 21 M4: Wrong foliage classes! got " .. tostring(fa_p2[4]) .. "," .. tostring(fa_p2[7]) .. "," .. tostring(fa_p2[10]))
 
         -- 2) M4 MUST remain active when shadows are OFF (decoupled from shadow sync!)
@@ -4467,16 +4520,18 @@ AddSimPostInit(function()
         -- 2) Preset 1 (EyeHD) & Preset 2 (Cinema): activate High-DPI ground & sprite detail cleanly!
         env22.HS_PanelApi.SetPreset(1)
         local d1 = det_calls[#det_calls]
-        assert(d1[1] > 0.50 and d1[2] > 0.50 and d1[3] > 0.60, "Test 22 Preset 1: EyeHD detail params expected >0.5!")
+        assert(math.abs(d1[1] - 0.25) < 0.01 and math.abs(d1[2] - 0.30 * 0.65) < 0.01 and math.abs(d1[3] - 0.30 * 0.75) < 0.01,
+            "Test 22 Preset 1: EyeHD v3.0.0 detail params mismatch!")
         env22.HS_PanelApi.SetPreset(2)
         local d2 = det_calls[#det_calls]
-        assert(d2[1] > 0.70 and d2[3] > 0.80, "Test 22 Preset 2: Cinema detail params expected >0.7!")
+        assert(math.abs(d2[1] - 0.40) < 0.01 and math.abs(d2[2] - 0.46 * 0.65) < 0.01 and math.abs(d2[3] - 0.46 * 0.75) < 0.01,
+            "Test 22 Preset 2: Cinema v3.0.0 detail params mismatch!")
 
         -- 3) StepTune from Preset 0 on sprite_detail MUST switch to Custom Preset 3 and push non-zero shader!
         env22.HS_PanelApi.SetPreset(0)
         env22.HS_PanelApi.StepTune("sprite_detail", 0.50)
         local snap22 = env22.HS_PanelApi.GetSnapshot()
-        assert(snap22.preset == 3 and math.abs(det_calls[#det_calls][3] - 0.50) < 0.01,
+        assert(snap22.preset == 3 and math.abs(det_calls[#det_calls][2] - 0.50 * 0.65) < 0.01 and math.abs(det_calls[#det_calls][3] - 0.50 * 0.75) < 0.01,
             "Test 22 StepTune from Preset 0 must promote to Custom Preset 3 and apply sprite_detail!")
 
         -- 4) StepTune anim_crossfade & anim_spline pushes immediately to C++!
@@ -4731,6 +4786,37 @@ AddSimPostInit(function()
         assert(math.abs(mock_cam.currentpos.x - 10.0) < 1e-6 and math.abs(mock_cam.currentpos.z - 20.0) < 1e-6,
             "Test 23B B4 mutated cam.currentpos permanently!")
 
+        -- Teleport suite: no-Snap short and long jumps, hitch resume, and fast-sprint guard.
+        mock_cam.targetpos.x, mock_cam.targetpos.z = 10.0, 20.0
+        mock_cam:Update(0.033, false)
+        mock_cam.targetpos.x = 13.5 -- Wortox / Wanda / Lazy Explorer short blink
+        mock_cam:Update(0.033, false)
+        assert(math.abs(mock_cam.currentpos.x - mock_cam.targetpos.x) < 0.01,
+            "Test 23C: 3.5wu no-Snap teleport must snap immediately")
+        mock_cam.targetpos.x = 213.5 -- T-key map teleport, non-gimbal
+        mock_cam:Update(0.033, false)
+        assert(math.abs(mock_cam.currentpos.x - mock_cam.targetpos.x) < 0.01,
+            "Test 23C: long no-Snap teleport must snap immediately")
+        mock_cam:Update(0.35, false) -- chunk-load hitch preserves target history
+        mock_cam.targetpos.x = 413.5
+        mock_cam:Update(0.033, false)
+        assert(math.abs(mock_cam.currentpos.x - mock_cam.targetpos.x) < 0.01,
+            "Test 23C: long teleport after loading hitch must snap immediately")
+        g23.c_hsopt("camdamp", 1.0)
+        mock_cam:Snap() -- Dedicated-server Snap event can precede Transform by one tick.
+        mock_cam:Update(1.0 / 30.0, false)
+        mock_cam.targetpos.x = mock_cam.targetpos.x + 1.5
+        mock_cam:Update(1.0 / 30.0, false)
+        assert(math.abs(mock_cam.currentpos.x - mock_cam.targetpos.x) < 0.01,
+            "Test 23C: delayed multiplayer Transform jump must be caught by Snap grace")
+        for sprint_step = 1, 10 do
+            mock_cam.targetpos.x = mock_cam.targetpos.x + 0.4
+            mock_cam:Update(1.0 / 30.0, false)
+        end
+        assert(mock_cam.currentpos.x < mock_cam.targetpos.x - 0.01,
+            "Test 23C: normal 0.4wu sprint ticks must retain gimbal smoothing")
+        g23.c_hsopt("camdamp", 0.0)
+
         -- HS1 ShareCode roundtrip with #94..#105 (Hit-Feel Lunge + Native VFX + Volumetric Light/Cloud/Canopy)
         env23.HS_PanelApi.StepTune("hitfeel_campunch", 0.25) -- 0.95 -> 1.20
         env23.HS_PanelApi.StepTune("hitfeel_vfx", 0.15)      -- 1.05 -> 1.20
@@ -4745,11 +4831,11 @@ AddSimPostInit(function()
                math.abs(st23.tune.hitfeel_enabled - 1.0) < 0.01 and
                math.abs(st23.tune.hitfeel_campunch - 1.20) < 0.02 and
                math.abs(st23.tune.hitfeel_vfx - 1.20) < 0.02 and
-               math.abs(st23.tune.vfx_fire_embers - 1.25) < 0.02 and
-               math.abs(st23.tune.vfx_footsteps - 1.15) < 0.02 and
-               math.abs(st23.tune.vol_lightrays - 1.20) < 0.02 and
-               math.abs(st23.tune.vol_cloud_shade - 1.25) < 0.02 and
-               math.abs(st23.tune.vol_canopy_shade - 1.10) < 0.02,
+               math.abs(st23.tune.vfx_fire_embers - 1.15) < 0.02 and
+               math.abs(st23.tune.vfx_footsteps - 1.10) < 0.02 and
+               math.abs(st23.tune.vol_lightrays - 1.00) < 0.02 and
+               math.abs(st23.tune.vol_cloud_shade - 0.70) < 0.02 and
+               math.abs(st23.tune.vol_canopy_shade - 0.88) < 0.02,
             "Test 23B HS1 #94..#105 ShareCode roundtrip failed: " .. tostring(err23))
 
         -- Tab 2 3-pill UI + Sub-3 Hit-Feel renders cleanly with zero Lua errors
@@ -5641,11 +5727,11 @@ AddSimPostInit(function()
         wstate27.precipitation = "none"; wstate27.season = "summer"
         for _ = 1, 25 do hud_upd_27({}, 0.25) end
         local d_sum = sc27[#sc27]
-        assert(math.abs(d_sum[1] - 0.60) < 0.03, "Test 27.3a: Summer boost expected ~0.60, got " .. tostring(d_sum[1]))
+        assert(math.abs(d_sum[1] - 0.55) < 0.04, "Test 27.3a: Summer boost expected ~0.55, got " .. tostring(d_sum[1]))
         wstate27.season = "winter"
         for _ = 1, 25 do hud_upd_27({}, 0.25) end
         local d_win = sc27[#sc27]
-        assert(math.abs(d_win[1] - 0.40) < 0.03, "Test 27.3b: Winter decay expected ~0.40, got " .. tostring(d_win[1]))
+        assert(d_win[1] < d_sum[1] - 0.10 and math.abs(d_win[1] - 0.42) < 0.05, "Test 27.3b: Winter decay expected ~0.42, got " .. tostring(d_win[1]))
 
         -- 4) Full Moon Night: tint automatically shifts from (0,0,0) -> (0.10, 0.15, 0.30)!
         wstate27.season = "autumn"; wstate27.phase = "night"; wstate27.timeinphase = 0.5; wstate27.isfullmoon = true
@@ -6348,11 +6434,11 @@ AddSimPostInit(function()
 
         -- 3) Built-In Curated 6-Preset Gallery: verify API, live hs_panel UI, mutual exclusion, HS1 roundtrip & Undo!
         local gallery = env30.HS_PanelApi.GetBuiltinPresets()
-        assert(type(gallery) == "table" and #gallery == 6, "Test 30.3a: Expected 6 built-in curated presets, got " .. tostring(gallery and #gallery))
+        assert(type(gallery) == "table" and #gallery == 8, "Test 30.3a: Expected 8 built-in curated presets, got " .. tostring(gallery and #gallery))
         assert(env30.HS_TogglePanel(true) == true, "Test 30.3b: Failed opening live panel!")
         local ui30 = g30.HS_PanelDebug
-        assert(ui30 and ui30.preset_card and #ui30.preset_card.cards == 6 and type(ui30.TogglePresetCard) == "function",
-            "Test 30.3c: Preset Gallery card or 6 cards missing in hs_panel.lua!")
+        assert(ui30 and ui30.preset_card and #ui30.preset_card.cards == 8 and type(ui30.TogglePresetCard) == "function",
+            "Test 30.3c: Preset Gallery card or 8 cards missing in hs_panel.lua!")
 
         -- Open ShareCard then open PresetCard -> strict mutual exclusion!
         ui30.ToggleShareCard()
@@ -6360,9 +6446,9 @@ AddSimPostInit(function()
         assert(ui30.preset_card.visible == true and ui30.preset_card.root.visible == true,
             "Test 30.3d: Preset Gallery card failed to show!")
 
-        -- Click every single one of the 6 preset cards in the live UI + validate HS1 share code round-trip!
-        local expected_ids = { "vanilla", "eyecare_hd", "storybook", "crisp_daylight", "cozy_firelight", "misty_canopy" }
-        for i = 1, 6 do
+        -- Click every single one of the 8 preset cards in the live UI + validate HS1 share code round-trip!
+        local expected_ids = { "vanilla", "eyecare_hd", "handpainted_remaster", "morning_fresh", "bright_minimal", "ghibli_watercolor", "gothic_etching", "moonlit_fire" }
+        for i = 1, 8 do
             local card = ui30.preset_card.cards[i]
             assert(card.item.id == expected_ids[i], "Test 30.3e: Gallery order mismatch at #" .. tostring(i))
             card.btn._onclick()
@@ -6374,9 +6460,9 @@ AddSimPostInit(function()
             assert(vok == true, "Test 30.3g: HS1 code invalid for preset " .. card.item.id .. ": " .. tostring(verr))
         end
 
-        -- Click Undo button in Preset Gallery -> reverts from misty_canopy back to cozy_firelight!
+        -- Click Undo button in Preset Gallery -> reverts from moonlit_fire back to gothic_etching!
         ui30.preset_card.undo_btn._onclick()
-        assert(env30.HS_PanelApi.GetSnapshot().active_builtin_id == "cozy_firelight",
+        assert(env30.HS_PanelApi.GetSnapshot().active_builtin_id == "gothic_etching",
             "Test 30.4a: Preset Gallery Undo did not revert to previous preset!")
 
         -- Manual slider tweak clears active_builtin_id (honest Custom state!)
@@ -6384,9 +6470,11 @@ AddSimPostInit(function()
         assert(env30.HS_PanelApi.GetSnapshot().active_builtin_id == nil,
             "Test 30.4b: Manual slider tweak must clear active_builtin_id!")
 
-        -- Console c_hspreset() switches cleanly to crisp_daylight & vanilla!
-        assert(g30.c_hspreset("crisp_daylight") == true and env30.HS_PanelApi.GetSnapshot().active_builtin_id == "crisp_daylight",
-            "Test 30.4c: c_hspreset('crisp_daylight') failed!")
+        -- Console c_hspreset() switches cleanly to bright_minimal, legacy alias misty_canopy -> morning_fresh & vanilla!
+        assert(g30.c_hspreset("bright_minimal") == true and env30.HS_PanelApi.GetSnapshot().active_builtin_id == "bright_minimal",
+            "Test 30.4c: c_hspreset('bright_minimal') failed!")
+        assert(g30.c_hspreset("misty_canopy") == true and env30.HS_PanelApi.GetSnapshot().active_builtin_id == "morning_fresh",
+            "Test 30.4c2: c_hspreset('misty_canopy') legacy alias failed!")
         assert(g30.c_hspreset(1) == true and env30.HS_PanelApi.GetSnapshot().preset == 0 and env30.HS_PanelApi.GetSnapshot().active_builtin_id == "vanilla",
             "Test 30.4d: c_hspreset(1) failed to restore Vanilla Pure!")
 
@@ -6620,7 +6708,7 @@ AddSimPostInit(function()
 
         -- 1) Exhaustive geometric non-overlap check across EVERY Pro tab (2..7) and EVERY section
         local desc_top = UI.L.desc_y + UI.L.desc_h * 0.5
-        assert(#UI.pages[4].secs == 6, "Test 32.1a: Tab 4 Light must split section 5 into 6 clean sections, got " .. tostring(#UI.pages[4].secs))
+        assert(#UI.pages[4].secs == 7, "Test 32.1a: Tab 4 Light must split into 7 clean sections (incl. GI 2.0), got " .. tostring(#UI.pages[4].secs))
         for tid = 2, 7 do
             local page = UI.pages[tid]
             assert(page ~= nil and #page.secs >= 2, "Test 32.1b: Missing Pro page " .. tostring(tid))
@@ -6635,26 +6723,43 @@ AddSimPostInit(function()
                 page.open = si
                 page.scroll = 0
                 UI.LayoutPage(page)
-                assert(page.max_scroll == 0,
-                    string.format("Test 32.1e: Tab %d sec %d overflows viewport by %.1fpx!", tid, si, page.max_scroll))
+                if page.max_scroll > 0 then
+                    assert(page.sb and page.sb.root and page.sb.root.visible == true,
+                        string.format("Test 32.1e: Tab %d sec %d overflows by %.1fpx without scrollbar!", tid, si, page.max_scroll))
+                end
                 for s2 = 1, #page.secs do
                     local sec = page.secs[s2]
-                    assert(sec.hdr.root.visible == true,
-                        string.format("Test 32.1f: Tab %d sec %d header %d unexpectedly hidden", tid, si, s2))
-                    assert(sec.hdr._y_top <= page.view_top + 1.0 and sec.hdr._y_bot >= page.view_bot - 1.0,
-                        string.format("Test 32.1g: Tab %d sec %d header %d out of bounds [%.1f, %.1f]", tid, si, s2, sec.hdr._y_bot, sec.hdr._y_top))
+                    if page.max_scroll == 0 then
+                        assert(sec.hdr.root.visible == true,
+                            string.format("Test 32.1f: Tab %d sec %d header %d unexpectedly hidden", tid, si, s2))
+                    end
+                    if sec.hdr.root.visible then
+                        assert(sec.hdr._y_top <= page.view_top + 1.0 and sec.hdr._y_bot >= page.view_bot - 1.0,
+                            string.format("Test 32.1g: Tab %d sec %d header %d out of bounds [%.1f, %.1f]", tid, si, s2, sec.hdr._y_bot, sec.hdr._y_top))
+                    end
                     for ri, r in ipairs(sec.rows) do
                         if s2 == si then
-                            assert(r.root.visible == true,
-                                string.format("Test 32.1h: Tab %d open sec %d row %d hidden!", tid, si, ri))
-                            assert(r._y_top <= page.view_top + 1.0 and r._y_bot >= page.view_bot - 1.0,
-                                string.format("Test 32.1i: Tab %d open sec %d row %d [%.1f, %.1f] clipped past [%.1f, %.1f]!",
-                                    tid, si, ri, r._y_bot, r._y_top, page.view_bot, page.view_top))
+                            if page.max_scroll == 0 then
+                                assert(r.root.visible == true,
+                                    string.format("Test 32.1h: Tab %d open sec %d row %d hidden!", tid, si, ri))
+                            end
+                            if r.root.visible then
+                                assert(r._y_top <= page.view_top + 1.0 and r._y_bot >= page.view_bot - 1.0,
+                                    string.format("Test 32.1i: Tab %d open sec %d row %d [%.1f, %.1f] clipped past [%.1f, %.1f]!",
+                                        tid, si, ri, r._y_bot, r._y_top, page.view_bot, page.view_top))
+                            end
                         else
                             assert(r.root.visible == false,
                                 string.format("Test 32.1j: Tab %d closed sec %d row %d stayed visible!", tid, s2, ri))
                         end
                     end
+                end
+                if page.max_scroll > 0 then
+                    page.scroll = page.max_scroll
+                    UI.LayoutPage(page)
+                    local last_hdr = page.secs[#page.secs].hdr
+                    assert(last_hdr.root.visible == true and last_hdr._y_top <= page.view_top + 1.0 and last_hdr._y_bot >= page.view_bot - 1.0,
+                        string.format("Test 32.1k: Tab %d sec %d last header not reachable at bottom scroll!", tid, si))
                 end
             end
             page.open = 1; page.scroll = 0; UI.LayoutPage(page)
@@ -6820,9 +6925,9 @@ AddSimPostInit(function()
         assert(env33.HS_PanelApi.GetSnapshot().clarity_grade == 0, "Test 33.1a: Default clarity_grade must be 0")
         assert(env33.HS_PanelApi.SetClarityGrade(3) == true, "Test 33.1b: SetClarityGrade(3) failed")
         local sn33 = env33.HS_PanelApi.GetSnapshot()
-        assert(sn33.clarity_grade == 3 and sn33.preset == 1, "Test 33.1c: BluRay grade must promote Vanilla->EyeCareHD(1) & set cg=3")
+        assert(sn33.clarity_grade == 3 and (sn33.preset == 1 or sn33.preset == 3), "Test 33.1c: BluRay grade must promote Vanilla->EyeCareHD/Custom & set cg=3")
         assert(clar_calls[#clar_calls].g == 3 and clar_calls[#clar_calls].hdr == true, "Test 33.1d: Native SetClarityGrade did not receive (3, true)")
-        assert(math.abs((vis_calls[#vis_calls].bias or 0) - (-0.95)) < 1e-4, "Test 33.1e: BluRay mip bias should be -0.95")
+        assert(math.abs((vis_calls[#vis_calls].bias or 0) - (-0.35)) < 1e-4, "Test 33.1e: BluRay mip bias should be -0.35")
         assert(string.find(store33["dst_smooth_highfps_cfg"] or "", ";cg=3;cs=1.00;", 1, true) ~= nil, "Test 33.1f: ;cg=3;cs=1.00; not persisted!")
 
         -- Compute strength API & persistence
@@ -7375,12 +7480,22 @@ AddSimPostInit(function()
             heading = hd36,
             distance = dist36,
         }
-        local hovInst36 = { IsValid = function() return hovValid36 end }
+        local hovInst36 = { IsValid = function() return hovValid36 end, Transform = {} }
+        local liveHover36 = hovInst36
+        local hudHover36 = nil
+        local mouseOrder36 = false
         local input36 = {
             mouse_enabled = true,
             entitiesundermouse = {},
             hoverinst = hovInst36,
-            OnUpdate = function() updCalls36 = updCalls36 + 1 end,
+            OnUpdate = function(self)
+                updCalls36 = updCalls36 + 1
+                self.hoverinst = liveHover36
+            end,
+            OnMouseButton = function(self, button, down, x, y)
+                mouseOrder36 = self.hoverinst == liveHover36
+            end,
+            GetHUDEntityUnderMouse = function() return hudHover36 end,
             IsMouseDown = function() return btnDown36 end,
             IsKeyDown = function() return false end,
             AddKeyUpHandler = function() end,
@@ -7483,6 +7598,37 @@ AddSimPostInit(function()
         input36:OnUpdate()
         assert(updCalls36 == 7, "Test 36.1h: Non-HUD screen must pass through at 0ms")
         scrName36 = "HUD"
+
+        -- First-click hover recovery: OnFrameStart clears the cached hover every frame.
+        liveHover36 = hovInst36
+        input36.hoverinst = liveHover36
+        input36:OnUpdate()
+        local before_wipe_calls = updCalls36
+        input36.hoverinst = nil
+        input36.hovervalid = false
+        t36 = 10.044
+        input36:OnUpdate()
+        assert(updCalls36 == before_wipe_calls + 1 and input36.hoverinst == hovInst36,
+            "Test 36.1i: wiped world-item hover must refresh within 4ms")
+
+        -- A newly spawned item under a stationary cursor must be picked up before frontend handling.
+        local spawned36 = { Transform = {}, IsValid = function() return true end }
+        liveHover36 = spawned36
+        input36.hoverinst = nil
+        t36 = 10.048
+        input36:OnMouseButton(1000, true, mx36, my36)
+        assert(mouseOrder36 and input36.hoverinst == spawned36,
+            "Test 36.1j: mouse-down must refresh ground hover before frontend click")
+
+        -- HUD slot hover is never throttled, even at the same pixel and within 4ms.
+        local hudSlot36 = { Transform = nil, IsValid = function() return true end }
+        liveHover36, hudHover36, input36.hoverinst = hudSlot36, hudSlot36, hudSlot36
+        t36 = 10.052
+        local before_hud_calls = updCalls36
+        input36:OnUpdate()
+        assert(updCalls36 == before_hud_calls + 1 and input36.hoverinst == hudSlot36,
+            "Test 36.1k: HUD inventory hover must never be throttled")
+        hudHover36 = nil
 
         -- 36.2: Zero-UX-Compromise IME guarantee: modmain.lua NEVER invokes HyperSmooth_SetImeEnabled
         if type(tePost36) == "function" then

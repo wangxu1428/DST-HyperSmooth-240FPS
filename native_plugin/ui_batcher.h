@@ -323,9 +323,16 @@ inline void Mat4MulColMajor(const float* A, const float* B, float* out) noexcept
 class UiBatcher {
 public:
     UiBatcher() {
+        shadowCache_.SetMaxBytes(8u * 1024u * 1024u); // 8 MB cap for UI/font VBOs
+    }
+
+    // Call during a safe warm-up point before the first UI draw. Once successful,
+    // staging vectors stay at fixed size and all steady-state writes are in-place.
+    bool EnsureStorage() noexcept {
+        if (verts_.size() >= kMaxUiVerts && indices_.size() >= kMaxUiIndices) return true;
         verts_.resize(kMaxUiVerts);
         indices_.resize(kMaxUiIndices);
-        shadowCache_.SetMaxBytes(8u * 1024u * 1024u); // 8 MB cap for UI/font VBOs
+        return verts_.size() >= kMaxUiVerts && indices_.size() >= kMaxUiIndices;
     }
 
     void SetOps(const UiGlOps& ops) { ops_ = ops; }
@@ -1046,6 +1053,7 @@ private:
 
     bool CanBatchBase(uint32_t mode) {
         if (!enabled_) { lastRejectCode_ = 1; return false; }
+        if (!EnsureStorage()) { lastRejectCode_ = 2; return false; }
         if (gpuInitFailed_ || uberFailed_) { lastRejectCode_ = 2; return false; }
         if (!curProg_ || !curProg_->eligible) { lastRejectCode_ = 3; return false; }
         if (mode != kGlTriangles && mode != kGlTriangleStrip) { lastRejectCode_ = 4; return false; }

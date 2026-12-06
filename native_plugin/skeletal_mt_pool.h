@@ -134,6 +134,7 @@ public:
 
         for (uint32_t b = 0u; b < kVirtualBuckets; ++b) {
             buckets_[b].state = std::make_unique<StateT>();
+            buckets_[b].bucketIndex = b;
             buckets_[b].jobs.reserve(256u);
             buckets_[b].outFrames.reserve(256u);
             buckets_[b].wakeupOrder.reserve(64u);
@@ -169,9 +170,11 @@ public:
             }
             for (uint32_t w = 1u; w < numShards_; ++w) {
                 if (workerThreads_[w]) {
-                    WaitForSingleObject(workerThreads_[w], 2000);
-                    CloseHandle(workerThreads_[w]);
-                    workerThreads_[w] = nullptr;
+                    const DWORD waitResult = WaitForSingleObject(workerThreads_[w], INFINITE);
+                    if (waitResult == WAIT_OBJECT_0) {
+                        CloseHandle(workerThreads_[w]);
+                        workerThreads_[w] = nullptr;
+                    }
                 }
             }
             for (uint32_t b = 0u; b < kVirtualBuckets; ++b) {
@@ -201,10 +204,11 @@ public:
             ReleaseSRWLockExclusive(&workerLock_[w]);
             WakeConditionVariable(&workerCv_[w]);
         }
-        if (!processExiting) {
-            for (uint32_t w = 1u; w < numShards_; ++w) {
-                if (workerThreads_[w]) {
-                    WaitForSingleObject(workerThreads_[w], 2000);
+        (void)processExiting; // Destruction always forms a worker-exit barrier.
+        for (uint32_t w = 1u; w < numShards_; ++w) {
+            if (workerThreads_[w]) {
+                const DWORD waitResult = WaitForSingleObject(workerThreads_[w], INFINITE);
+                if (waitResult == WAIT_OBJECT_0) {
                     CloseHandle(workerThreads_[w]);
                     workerThreads_[w] = nullptr;
                 }
@@ -227,6 +231,9 @@ public:
     uint64_t PrevBankHits() const noexcept      { return prevBankHits_.load(std::memory_order_relaxed); }
 
     hs_scheduler::StageBreakdownUs LastStageBreakdown() const noexcept { return lastBreakdown_; }
+    const double* LastBucketUs() const noexcept { return lastBucketUs_; }
+    double LastMaxBucketUs() const noexcept { return lastMaxBucketUs_; }
+    hs_scheduler::UsefulWorkEstimate LastUsefulWork() const noexcept { return lastUsefulWork_; }
     void SetAdaptiveTieringEnabled(bool en) noexcept {
         if (adaptiveTieringEnabled_ != en) {
             adaptiveTieringEnabled_ = en;
@@ -380,13 +387,22 @@ public:
 
         const uint32_t estActiveJobs = (sleepCacheEnabled_ && totalJobs > sleepStats_.lastSleepHits)
             ? (totalJobs - sleepStats_.lastSleepHits) : totalJobs;
+        uint32_t bucketJobCounts[kVirtualBuckets]{};
+        for (uint32_t b = 0u; b < kVirtualBuckets; ++b) bucketJobCounts[b] = static_cast<uint32_t>(buckets_[b].jobs.size());
+        lastUsefulWork_ = hs_scheduler::EstimateUsefulWork(bucketJobCounts, kVirtualBuckets);
         const uint32_t baselineWorkers = ComputeElasticActiveWorkers(totalJobs, numShards_);
-        const uint32_t chosenWorkers = adaptiveTieringEnabled_
+        const bool mtAdmitted = hs_scheduler::ShouldDispatchMt(lastUsefulWork_, numShards_);
+        const uint32_t chosenWorkers = !mtAdmitted ? 1u : (adaptiveTieringEnabled_
             ? tierCtrl_.SelectWorkers(estActiveJobs, numShards_, baselineWorkers)
-            : baselineWorkers;
+            : baselineWorkers);
         const uint32_t wantWorkers = std::min(chosenWorkers, activeBucketCount_);
         lastActiveWorkers_ = wantWorkers;
         batchNowQpc_       = nowQpc;
+        sampleBucketTiming_ = (dispatchGen_ % 120u) == 0u;
+        if (sampleBucketTiming_) {
+            std::fill(std::begin(lastBucketUs_), std::end(lastBucketUs_), 0.0);
+            lastMaxBucketUs_ = 0.0;
+        }
 
         const int64_t tDisp0 = NowQpcLocal();
         int64_t tExec0 = tDisp0;
@@ -490,6 +506,10 @@ public:
         sleepStats_.totalSleepHits += frameSleepHits;
         sleepStats_.totalWakeups   += frameWakeups;
         const int64_t tDone = NowQpcLocal();
+        if (sampleBucketTiming_) {
+            lastMaxBucketUs_ = 0.0;
+            for (double bucketUs : lastBucketUs_) lastMaxBucketUs_ = std::max(lastMaxBucketUs_, bucketUs);
+        }
         lastBreakdown_.prepUs        = static_cast<double>(tDisp0 - tPrep0) * qpcToUs_;
         lastBreakdown_.dispUs        = static_cast<double>(tExec0 - tDisp0) * qpcToUs_;
         lastBreakdown_.execUs        = static_cast<double>(tWait0 - tExec0) * qpcToUs_;
@@ -594,6 +614,8 @@ private:
         uint32_t                  shedOut      = 0u;
         uint32_t                  sleepHitsOut = 0u;
         uint32_t                  wakeupsOut   = 0u;
+        uint32_t                  bucketIndex  = 0u;
+        double                    lastRunUs    = 0.0;
     };
 
     struct WorkerParam {
@@ -658,6 +680,7 @@ private:
     }
 
     void RunBucket(Bucket& bk) {
+        const int64_t bucketT0 = sampleBucketTiming_ ? NowQpcLocal() : 0;
         StateT& st = *bk.state;
         if (bk.needReset) {
             if (resetFn_) resetFn_(st);
@@ -769,6 +792,10 @@ private:
         bk.shedOut      = st.frameShedCount;
         bk.sleepHitsOut = sleepHits;
         bk.wakeupsOut   = wakeups;
+        if (sampleBucketTiming_) {
+            bk.lastRunUs = static_cast<double>(NowQpcLocal() - bucketT0) * qpcToUs_;
+            lastBucketUs_[bk.bucketIndex] = bk.lastRunUs;
+        }
     }
 
     void RunWorkStealing() {
@@ -842,6 +869,10 @@ private:
     bool                    inFrame_                = false;
     bool                    adaptiveTieringEnabled_ = false;
     bool                    sleepCacheEnabled_      = false;
+    bool                    sampleBucketTiming_     = false;
+    double                  lastBucketUs_[kVirtualBuckets]{};
+    double                  lastMaxBucketUs_        = 0.0;
+    hs_scheduler::UsefulWorkEstimate lastUsefulWork_{};
     double                  qpcToUs_                = 0.1;
     hs_scheduler::StageBreakdownUs       lastBreakdown_{};
     hs_scheduler::AdaptiveTierController tierCtrl_{};

@@ -131,15 +131,27 @@ inline bool AppendJsonString(JsonOutBuf& out, const char* s, size_t n, bool esca
         switch (c) {
             case '\\': esc = "\\\\"; break;
             case '"':  esc = "\\\""; break;
-            case '\n': esc = "\\n";  break;
-            case '\t': esc = "\\t";  break;
-            case '\r': esc = "\\r";  break;
-            case '\'': if (escapeSingleQuote) esc = "\\'"; break;
+            case '\b': esc = "\\b"; break;
+            case '\f': esc = "\\f"; break;
+            case '\n': esc = "\\n"; break;
+            case '\r': esc = "\\r"; break;
+            case '\t': esc = "\\t"; break;
+            case '\'': break;
             default: break;
         }
-        if (esc) {
+        const bool quoteEscape = (c == '\'' && escapeSingleQuote);
+        if (esc || c < 0x20 || quoteEscape) {
             if (s + i > seg && !out.Append(seg, static_cast<size_t>((s + i) - seg))) return false;
-            if (!out.Append(esc, 2)) return false;
+            if (esc) {
+                if (!out.Append(esc, 2)) return false;
+            } else if (quoteEscape) {
+                static constexpr char escapedQuote[2] = { '\\', '\'' };
+                if (!out.Append(escapedQuote, sizeof(escapedQuote))) return false;
+            } else {
+                static constexpr char hex[] = "0123456789ABCDEF";
+                const char encoded[] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]};
+                if (!out.Append(encoded, sizeof(encoded))) return false;
+            }
             seg = s + i + 1;
         }
     }
@@ -370,8 +382,21 @@ inline fast_dumper::Status DecodeString(void* L, const LuaApiTable& api,
             const char e = *p;
             // Only unescape sequences with guaranteed Lua 5.1 loadstring parity.
             // \uXXXX, \/, numeric \ddd, \xXX fall back to scripts/json.lua.
-            if (e != '"' && e != '\\' && e != '\'' && e != 'n' && e != 'r' &&
-                e != 't' && e != 'b' && e != 'f') {
+            if (e == 'u') {
+                auto hexValue = [](char h) -> int {
+                    if (h >= '0' && h <= '9') return h - '0';
+                    if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+                    if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+                    return -1;
+                };
+                if (end - p < 5 || p[1] != '0' || p[2] != '0')
+                    return fast_dumper::Status::FallbackNeeded;
+                const int hi = hexValue(p[3]), lo = hexValue(p[4]);
+                if (hi < 0 || lo < 0 || ((hi << 4) | lo) > 0x1f)
+                    return fast_dumper::Status::FallbackNeeded;
+                p += 4; // consume the four hex digits; loop advances beyond them
+            } else if (e != '"' && e != '\\' && e != '\'' && e != 'n' && e != 'r' &&
+                       e != 't' && e != 'b' && e != 'f') {
                 return fast_dumper::Status::FallbackNeeded;
             }
             ++p;
@@ -404,6 +429,22 @@ inline fast_dumper::Status DecodeString(void* L, const LuaApiTable& api,
                 case 't':  outC = '\t'; break;
                 case 'b':  outC = '\b'; break;
                 case 'f':  outC = '\f'; break;
+                case 'u': {
+                    auto hv = [](char h) -> int {
+                        if (h >= '0' && h <= '9') return h - '0';
+                        if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+                        if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+                        return -1;
+                    };
+                    if (rawEnd - q < 5 || q[1] != '0' || q[2] != '0')
+                        return fast_dumper::Status::FallbackNeeded;
+                    const int hi = hv(q[3]), lo = hv(q[4]);
+                    if (hi < 0 || lo < 0 || ((hi << 4) | lo) > 0x1f)
+                        return fast_dumper::Status::FallbackNeeded;
+                    outC = static_cast<char>((hi << 4) | lo);
+                    q += 4;
+                    break;
+                }
                 default:   return fast_dumper::Status::FallbackNeeded;
             }
             if (!dec.PushChar(outC)) return fast_dumper::Status::FallbackNeeded;

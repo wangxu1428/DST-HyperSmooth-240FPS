@@ -16,6 +16,8 @@ struct SnapPoint {
 };
 
 struct SmoothStats {
+    enum class Outcome : uint8_t { none, eligible, intentional_local_bypass, unclassified_bypass, reset, interpolated };
+    Outcome  outcome       = Outcome::none;
     bool     interpolated = false;
     bool     bypassed     = false;
     bool     deJittered   = false;
@@ -23,6 +25,7 @@ struct SmoothStats {
     bool     extrapolated = false;
     bool     playerPred   = false;
     bool     wallVetoed   = false;
+    bool     didHardSnap  = false;
     uint32_t jitterUs     = 0u;
     uint32_t lastDSeq     = 0u;
     float    periodMs     = 0.0f;
@@ -119,7 +122,10 @@ public:
         }
     };
 
+    struct OutcomeCounters { uint64_t eligible = 0, intentionalLocalBypass = 0, unclassifiedBypass = 0, reset = 0, interpolated = 0; };
+
     SmoothTimelineTable() : tracks_(kSlots) {}
+    const OutcomeCounters& Counters() const noexcept { return counters_; }
 
     void Clear() noexcept {
         for (auto& t : tracks_) {
@@ -140,9 +146,10 @@ public:
         const size_t base = HashKey(key);
         for (size_t p = 0; p < 4u; ++p) {
             Track& cand = tracks_[(base + p) & (kSlots - 1u)];
-            if (cand.valid && cand.key == key) {
-                cand.valid = 0u;
+            if (cand.valid == 1u && cand.key == key) {
+                cand.valid = 2u; // tombstone: lookups must continue through this slot
                 cand.key   = 0u;
+                ++counters_.reset;
                 return;
             }
         }
@@ -172,29 +179,35 @@ public:
         outZ = rawZ;
         if (outStats) *outStats = {};
         if (key == 0u || !std::isfinite(rawX) || !std::isfinite(rawY) || !std::isfinite(rawZ)) {
+            if (outStats) outStats->outcome = SmoothStats::Outcome::unclassified_bypass;
+            ++counters_.unclassifiedBypass;
             return false;
         }
+        if (outStats) outStats->outcome = SmoothStats::Outcome::eligible;
+        ++counters_.eligible;
 
         const size_t baseSlot = HashKey(key);
         Track* trPtr = nullptr;
+        Track* firstTombstone = nullptr;
         Track* lruPtr = &tracks_[baseSlot];
         for (size_t p = 0; p < 4u; ++p) {
             Track& cand = tracks_[(baseSlot + p) & (kSlots - 1u)];
-            if (cand.valid && cand.key == key) { trPtr = &cand; break; }
-            if (!cand.valid) { trPtr = &cand; break; }
+            if (cand.valid == 1u && cand.key == key) { trPtr = &cand; break; }
+            if (cand.valid == 0u) { trPtr = firstTombstone ? firstTombstone : &cand; break; }
+            if (cand.valid == 2u) { if (!firstTombstone) firstTombstone = &cand; continue; }
             if (cand.lastSeenSec < lruPtr->lastSeenSec) lruPtr = &cand;
         }
-        if (!trPtr) trPtr = lruPtr;
+        if (!trPtr) trPtr = firstTombstone ? firstTombstone : lruPtr;
         Track& tr = *trPtr;
 
         // Same-frame multi-pass lockstep guard (exact frameSeq match — zero mid-frame drift!)
         if (tr.valid && tr.key == key && frameSeq != 0u && tr.lastSeenSeq == frameSeq) {
+            outX = tr.rendX;
+            outY = tr.rendY;
+            outZ = tr.rendZ;
             if (outStats && tr.continuousBypass != 0u) outStats->bypassed = true;
             if (!tr.settled) {
-                outX = tr.rendX;
-                outY = tr.rendY;
-                outZ = tr.rendZ;
-                if (outStats) outStats->interpolated = (tr.continuousBypass == 0u);
+                if (outStats) { outStats->interpolated = (tr.continuousBypass == 0u); outStats->outcome = SmoothStats::Outcome::interpolated; }
                 return true;
             }
             return false;
@@ -294,7 +307,7 @@ public:
             tr.ResetSnaps(nowSec, rawX, rawY, rawZ);
         };
 
-        if (!tr.valid || tr.key != key || unseenSec > 0.16 || unseenSec < -0.05) {
+        if (tr.valid != 1u || tr.key != key || unseenSec > 0.16 || unseenSec < -0.05) {
             tr.period              = nomPeriod;
             tr.curDelay            = nomPeriod * 1.38;
             tr.stutterHoldUntil    = 0.0;
@@ -309,6 +322,8 @@ public:
             tr.warmupTicks         = 0u;
             tr.bypassAvgStep       = 0.0f;
             snapToRaw();
+            if (outStats) outStats->outcome = SmoothStats::Outcome::reset;
+            ++counters_.reset;
             return false;
         }
 
@@ -318,17 +333,28 @@ public:
             tr.stutterHoldUntil    = 0.0;
             tr.stutterMaxGap       = 0.014;
             tr.lastStallCatchupSec = 0.0;
-            tr.jitter              = 0.0;
             tr.simGen              = curSimGen;
-            tr.lastChangeSeq       = 0u;
+            tr.lastChangeSeq       = frameSeq;
             tr.fastStreak          = 0u;
             tr.discreteStreak      = 0u;
             tr.stallCatchupStreak  = 0u;
             tr.continuousBypass    = 0u;
             tr.warmupTicks         = 0u;
-            tr.avgStep             = 0.0f;
             tr.bypassAvgStep       = 0.0f;
-            tr.bypassOffX          = tr.bypassOffY = tr.bypassOffZ = 0.0f;
+            tr.bypassOffX = tr.bypassOffY = tr.bypassOffZ = 0.0f;
+            tr.avgStep = 0.0f;
+            tr.jitter = 0.0;
+            tr.lastRawX = tr.rendX = rawX;
+            tr.lastRawY = tr.rendY = rawY;
+            tr.lastRawZ = tr.rendZ = rawZ;
+            tr.lastArrSec = nowSec;
+            tr.lastPlaySec = nowSec;
+            tr.settled = 1u;
+            tr.ResetSnaps(nowSec, rawX, rawY, rawZ);
+            if (isLeader) { leaderHint_ = {}; playerMotion_ = {}; }
+            if (outStats) outStats->outcome = SmoothStats::Outcome::reset;
+            ++counters_.reset;
+            return false;
         }
 
         const bool animChanged = (animPtr != nullptr && tr.lastAnimPtr != nullptr && animPtr != tr.lastAnimPtr);
@@ -384,6 +410,8 @@ public:
                     outStats->bypassed = true;
                 }
                 snapToRaw();
+                if (outStats) outStats->outcome = SmoothStats::Outcome::reset;
+                ++counters_.reset;
                 return false;
             }
 
@@ -620,9 +648,11 @@ public:
 
         if (tr.continuousBypass != 0u) {
             if (outStats) {
-                outStats->bypassed     = true;
+                outStats->bypassed = true;
+                outStats->outcome = SmoothStats::Outcome::unclassified_bypass;
                 outStats->leaderLocked = didBypassLeaderLock;
             }
+            ++counters_.unclassifiedBypass;
             const float offSq = tr.bypassOffX * tr.bypassOffX +
                                 tr.bypassOffY * tr.bypassOffY +
                                 tr.bypassOffZ * tr.bypassOffZ;
@@ -847,6 +877,7 @@ public:
         outZ = tr.rendZ;
         if (outStats) {
             outStats->interpolated = true;
+            outStats->outcome = SmoothStats::Outcome::interpolated;
             outStats->leaderLocked = didLeaderLock;
             outStats->extrapolated = (playT > back.t);
             outStats->periodMs     = static_cast<float>(tr.period * 1000.0);
@@ -854,6 +885,7 @@ public:
             outStats->playOverMs   = static_cast<float>((playT - back.t) * 1000.0);
             outStats->lastDSeq     = static_cast<uint32_t>(frameSeq > tr.lastChangeSeq ? (frameSeq - tr.lastChangeSeq) : 0u);
         }
+        ++counters_.interpolated;
         return true;
     }
 
@@ -996,9 +1028,11 @@ private:
             pm.ResetArr(nowSec, rawX, rawY, rawZ);
             publishExact(rawX, rawY, rawZ, !h.lagCompOff && walkDamp <= 0.01f);
             if (outStats) {
-                outStats->bypassed   = (!h.lagCompOff && walkDamp <= 0.01f);
+                outStats->outcome = SmoothStats::Outcome::reset;
+                outStats->bypassed = (!h.lagCompOff && walkDamp <= 0.01f);
                 outStats->playerPred = h.lagCompOff;
             }
+            ++counters_.reset;
         };
 
         const double unseenSec = pm.valid ? (nowSec - pm.lastSeenSec) : 999.0;
@@ -1014,10 +1048,11 @@ private:
         const float rawDistSq = rawDx * rawDx + rawDy * rawDy + rawDz * rawDz;
         const bool rawChanged = (rawDistSq > 1e-10f);
 
-        // Teleport / wormhole / Lazy Explorer / cave snap guard (>5 wu, or >1.35 wu jump from rest)
+        // Teleport / wormhole / short blink / cave snap guard (>3 wu, or >1.35 wu jump from rest)
         const double rawIdleSec = nowSec - pm.lastRawArrSec;
-        if (!std::isfinite(rawDistSq) || rawDistSq > 25.0f ||
+        if (!std::isfinite(rawDistSq) || rawDistSq > 9.0f ||
             (rawIdleSec >= 0.095 && rawDistSq > 1.8225f)) {
+            if (outStats) outStats->didHardSnap = true;
             hardSnap();
             return false;
         }
@@ -1046,7 +1081,8 @@ private:
                 pm.rendY = rawY; pm.rendVy = 0.0f;
                 pm.rendZ = rawZ; pm.rendVz = 0.0f;
                 publishExact(rawX, rawY, rawZ, true);
-                if (outStats) outStats->bypassed = true;
+                if (outStats) { outStats->bypassed = true; outStats->outcome = SmoothStats::Outcome::intentional_local_bypass; }
+                ++counters_.intentionalLocalBypass;
                 return false;
             }
 
@@ -1287,6 +1323,7 @@ private:
     LeaderHint         leaderHint_{};
     PlayerMoveHint     playerHint_{};
     PlayerMotionState  playerMotion_{};
+    OutcomeCounters   counters_{};
 };
 
 } // namespace hs_world_pos
