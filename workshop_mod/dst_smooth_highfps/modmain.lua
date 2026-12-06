@@ -4939,6 +4939,7 @@ do
         -- 2nd-order camera gimbal spring state (Pan 3D + Heading angular + Zoom distance)
         local sp_pos_init = false
         local sp_cx, sp_cy, sp_cz = 0.0, 0.0, 0.0
+        local sp_out_x, sp_out_y, sp_out_z = 0.0, 0.0, 0.0
         local sp_vx, sp_vy, sp_vz = 0.0, 0.0, 0.0
         local sp_head_init = false
         local sp_head, sp_head_v = 0.0, 0.0
@@ -4947,6 +4948,7 @@ do
 
         local function ResetCameraSprings()
             sp_pos_init = false
+            sp_out_x, sp_out_y, sp_out_z = 0.0, 0.0, 0.0
             sp_vx, sp_vy, sp_vz = 0.0, 0.0, 0.0
             sp_head_init = false
             sp_head_v = 0.0
@@ -5077,6 +5079,14 @@ do
                                         end
                                     end
                                 end
+                            end
+                        end
+                        if not is_moving_input and lag_comp_off then
+                            local sg_mov = (player.sg ~= nil and type(player.sg.HasStateTag) == "function"
+                                and player.sg:HasStateTag("moving"))
+                            local tag_mov = (type(player.HasTag) == "function" and player:HasTag("moving"))
+                            if sg_mov or tag_mov then
+                                is_moving_input = true
                             end
                         end
                         local walk_damp = (type(HS_CFG.WALK_DAMPING) == "number") and HS_CFG.WALK_DAMPING or 1.0
@@ -5246,9 +5256,11 @@ do
                 end
 
                 -- 1) 2nd-order critically-damped Pan Gimbal Spring (silky start/stop inertia, 0 overshoot!)
-                local ext_jump_sq = (pre_cx - sp_cx) * (pre_cx - sp_cx) + (pre_cz - sp_cz) * (pre_cz - sp_cz)
-                local tgt_jump_sq = (cam.targetpos.x - sp_cx) * (cam.targetpos.x - sp_cx) + (cam.targetpos.z - sp_cz) * (cam.targetpos.z - sp_cz)
-                if not sp_pos_init or ext_jump_sq > 4.0 or tgt_jump_sq > 64.0 then
+                -- Compare pre_c against our previous output sp_out (which includes shake) so neither
+                -- teleports without Snap() (Wortox Soul Hop / Lazy Explorer) nor heavy shake falsely
+                -- zero sp_vx/vy/vz every frame.
+                local ext_jump_sq = (pre_cx - sp_out_x) * (pre_cx - sp_out_x) + (pre_cz - sp_out_z) * (pre_cz - sp_out_z)
+                if not sp_pos_init or ext_jump_sq > 4.0 then
                     sp_cx, sp_cy, sp_cz = pre_cx, pre_cy, pre_cz
                     sp_vx, sp_vy, sp_vz = 0.0, 0.0, 0.0
                     sp_pos_init = true
@@ -5261,6 +5273,7 @@ do
                 cam.currentpos.x = sp_cx + shk_x
                 cam.currentpos.y = sp_cy + shk_y
                 cam.currentpos.z = sp_cz + shk_z
+                sp_out_x, sp_out_y, sp_out_z = cam.currentpos.x, cam.currentpos.y, cam.currentpos.z
 
                 -- 2) 2nd-order critically-damped Q/E Heading Angular Spring (shortest-arc wraparound-safe!)
                 if cam.headingdelta == nil and cam.lastheadingdelta == nil
@@ -6027,9 +6040,138 @@ end
 --    a) DistanceFade: inline scalar dot product (eliminates 240 Vector3 allocs/sec per tree/canopy).
 --    b) Input:OnUpdate: lossless stationary hit-test cache (0ms latency on mouse/camera move
 --       or UI screens; skips ~75% redundant 240Hz C++ GetEntitiesAtScreenPoint scans).
---    (v2.2.1+: removed HoverText SetString wrapper for 100% ShowMe / Insight RPC compatibility.)
+--    c) HoverText leaf TextWidget dirty-guard + UpdatePosition region-size cache:
+--       Sits BELOW ShowMe / Insight instance SetString overrides (100% RPC compatible!) while
+--       eliminating redundant 240Hz C++ TextWidget glyph rebuilds & per-pixel GetRegionSize stalls
+--       when moving the cursor over backpack / inventory items.
 --------------------------------------------------------------------------------
 if HS_CFG.REDUCE_240HZ_CHURN then
+    -- Leaf Text class dirty-guard (active ONLY on flagged HoverText child Text widgets):
+    -- Third-party mods (ShowMe / Insight) hook hoverer.text.SetString on the instance, so their
+    -- wrapper ALWAYS executes first and passes the final decorated string down to Text.SetString.
+    if type(Text) == "table" and not Text._hs_hover_leaf_patched then
+        Text._hs_hover_leaf_patched = true
+        local orig_TextSetString = Text.SetString
+        if type(orig_TextSetString) == "function" then
+            Text.SetString = function(tw, str, ...)
+                if tw._hs_hover_guard then
+                    local norm = (str ~= nil) and str or ""
+                    if tw._hs_tw_str == norm and tw.string == str then
+                        return
+                    end
+                    tw._hs_tw_str = norm
+                    tw._hs_tw_ver = (tw._hs_tw_ver or 0) + 1
+                end
+                return orig_TextSetString(tw, str, ...)
+            end
+        end
+        local orig_TextSetColour = Text.SetColour
+        if type(orig_TextSetColour) == "function" then
+            Text.SetColour = function(tw, r, g, b, a, ...)
+                if tw._hs_hover_guard then
+                    local cr, cg, cb, ca = r, g, b, a
+                    if type(r) == "table" then
+                        cr, cg, cb, ca = r[1], r[2], r[3], r[4]
+                    end
+                    if type(cr) == "number" and tw._hs_tw_r == cr and tw._hs_tw_g == cg
+                        and tw._hs_tw_b == cb and tw._hs_tw_a == ca then
+                        return
+                    end
+                    tw._hs_tw_r, tw._hs_tw_g, tw._hs_tw_b, tw._hs_tw_a = cr, cg, cb, ca
+                end
+                return orig_TextSetColour(tw, r, g, b, a, ...)
+            end
+        end
+        for _, inv_m in ipairs({
+            "SetFont", "SetSize", "SetRegionSize", "ResetRegionSize",
+            "EnableWordWrap", "EnableWhitespaceWrap", "SetAutoSizingString",
+            "SetHAlign", "SetVAlign", "SetMaxLines",
+            "SetTruncatedString", "SetMultilineTruncatedString",
+        }) do
+            local orig_m = Text[inv_m]
+            if type(orig_m) == "function" then
+                Text[inv_m] = function(tw, ...)
+                    if tw._hs_hover_guard then
+                        tw._hs_tw_str = nil
+                        tw._hs_tw_ver = (tw._hs_tw_ver or 0) + 1
+                    end
+                    return orig_m(tw, ...)
+                end
+            end
+        end
+    end
+
+    AddClassPostConstruct("widgets/hoverer", function(self)
+        if type(self) ~= "table" or self._hs_hover_opt then return end
+        self._hs_hover_opt = true
+        if type(self.text) == "table" then
+            self.text._hs_hover_guard = true
+            self.text._hs_tw_ver = 1
+        end
+        if type(self.secondarytext) == "table" then
+            self.secondarytext._hs_hover_guard = true
+            self.secondarytext._hs_tw_ver = 1
+        end
+        local orig_UpdatePosition = self.UpdatePosition
+        if type(orig_UpdatePosition) == "function" then
+            local c_v0, c_w0, c_h0 = -1, 0, 0
+            local c_v1, c_w1, c_h1 = -1, 0, 0
+            local last_x, last_y, last_v0, last_v1, last_sx, last_sy = nil, nil, nil, nil, nil, nil
+            local last_sw, last_sh = 0, 0
+            local XOFFSET = 10
+            local YOFFSETUP = -80
+            local YOFFSETDOWN = -50
+            self.UpdatePosition = function(ht, x, y)
+                if type(x) ~= "number" or type(y) ~= "number" then
+                    return orig_UpdatePosition(ht, x, y)
+                end
+                local t0 = ht.text
+                local t1 = ht.secondarytext
+                local has0 = (t0 ~= nil and ht.str ~= nil)
+                local has1 = (t1 ~= nil and ht.secondarystr ~= nil)
+                local v0 = has0 and (t0._hs_tw_ver or 0) or 0
+                local v1 = has1 and (t1._hs_tw_ver or 0) or 0
+                local scale = ht:GetScale()
+                local sx = scale and scale.x or 1
+                local sy = scale and scale.y or 1
+                local scr_w, scr_h = TheSim:GetScreenSize()
+                if x == last_x and y == last_y and v0 == last_v0 and v1 == last_v1
+                    and sx == last_sx and sy == last_sy
+                    and scr_w == last_sw and scr_h == last_sh
+                    and not ht.force_settle_text then
+                    return
+                end
+                local w, h = 0, 0
+                if has0 then
+                    if v0 ~= c_v0 or v0 == 0 then
+                        local w0, h0 = t0:GetRegionSize()
+                        c_w0, c_h0, c_v0 = w0 or 0, h0 or 0, v0
+                    end
+                    if c_w0 > w then w = c_w0 end
+                    if c_h0 > h then h = c_h0 end
+                end
+                if has1 then
+                    if v1 ~= c_v1 or v1 == 0 then
+                        local w1, h1 = t1:GetRegionSize()
+                        c_w1, c_h1, c_v1 = w1 or 0, h1 or 0, v1
+                    end
+                    if c_w1 > w then w = c_w1 end
+                    if c_h1 > h then h = c_h1 end
+                end
+                w = w * sx * 0.5
+                h = h * sy * 0.5
+                local cx = math.max(w + XOFFSET, math.min(scr_w - w - XOFFSET, x))
+                local cy = math.max(h + YOFFSETDOWN * sy, math.min(scr_h - h - YOFFSETUP * sy, y))
+                ht:SetPosition(cx, cy, 0)
+                if ht.force_settle_text and type(ht.SettleTextPosition) == "function" then
+                    ht:SettleTextPosition()
+                end
+                last_x, last_y, last_v0, last_v1 = x, y, v0, v1
+                last_sx, last_sy, last_sw, last_sh = sx, sy, scr_w, scr_h
+            end
+        end
+    end)
+
     local _dbg_getinfo_df = (type(GLOBAL.debug) == "table" and type(GLOBAL.debug.getinfo) == "function") and GLOBAL.debug.getinfo or nil
     local _df_cam_epoch = 0
     local _df_last_t = -1.0

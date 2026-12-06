@@ -10,10 +10,16 @@ name = L("HyperSmooth · 饥荒超帧丝滑纯净引擎", "DST HyperSmooth — P
 description = L([[
 让《饥荒联机版》真正顺滑起来的纯客户端高帧加速模组（标准纯净版 · 100% 不改原版画面）。
 
+【v2.9.10-pure 玩家反馈专项修复】
+1. 修复传送后镜头缓慢移动/龟速追踪：修复开启镜头阻尼时沃托克斯灵魂跳跃、懒人魔杖等无 Snap() 瞬移每帧清零弹簧速度的 Bug，144/240Hz 下瞬移追踪恢复丝滑顺手。
+2. 彻底根治设 240 FPS 仍被锁 60 帧：纯净版新增渲染线程轻量 Swap 透传与实时 VSync 解锁，覆盖启动竞态、局内热切帧率、高刷屏/双屏/切换全屏重建窗口等全部场景。
+3. 找回初版丝滑走路手感：修复纯净版多线程渲染 1–2 帧骨骼停顿、单人/开行为预测下 30Hz 步态速度脉动，以及关行为预测时左键点击移动的锯齿感。
+4. 优化悬停背包物品并移动光标时的掉帧：新增防拖拽悬停高频鼠标消息合并与 ShowMe/Insight 100% 兼容的悬停文本叶级缓存，大幅削减 240Hz 冗余文本重排开销。
+
 【v2.9.9-pure 暗夜工坊新版面板 & 局内实时阻尼微调】
 1. 全新重绘「暗夜工坊 · 曜石暖金」局内面板：自研 4× 超采抗锯齿圆角图集、柔和阴影、240Hz 缓动胶囊开关与机械圆形进度滑块，告别旧版直角菜单。
 2. 新增局内实时微调条：面板直接实时调节「走路微抖阻尼」「镜头平滑阻尼」与「面板显示大小（75%~150%）」，点数值一键重置，同时修复英文副标题排版溢出。
-3. 100% 保持纯血零画质接管：完全不碰任何着色器或画面滤镜，直接兼容现有 v2.9.8-pure 的 bin64/dinput8.dll。
+3. 100% 保持纯血零画质接管：完全不碰任何着色器或画面滤镜。
 
 【v2.9.8-pure 手感与稳帧大更新】
 1. 关掉「行为预测」走路不再一顿一顿的：打 Boss 关预测走位更跟手，撞墙不穿模回弹，人物、影子、光源和镜头完全同步不劈叉。
@@ -24,7 +30,7 @@ description = L([[
 【为什么很多人喜欢标准纯净版？】
 • 不碰任何光影、滤镜和着色器，100% 保持游戏原版画面，核显/老笔记本也能放心用，不花屏不闪屏。
 • 突破 60 帧上限并自动匹配显示器刷新率，进档加载、上下洞穴更省时间，还自带中文输入法防抢键（打怪不再按不出 WASD）和掉帧模组排查（c_hsprof()）。
-• 提醒：请顺手把 bin64/dinput8.dll 更新到配套 v2.9.8-pure（支持 DNH 伴侣一键更新，或在 GitHub / 群文件下载）。
+• 提醒：请顺手把 bin64/dinput8.dll 更新到配套 v2.9.10-pure（支持 DNH 伴侣一键更新，或在 GitHub / 群文件下载）。
 
 ━━━━━━━━━━━━━━━━━━━━━━
 ★ 想要 8 套手绘画风、真实软阴影、水面反光、石墙挡火光？
@@ -34,10 +40,16 @@ description = L([[
 ]], [[
 Pure client-side high-FPS & smooth-motion engine for Don't Starve Together (Standard Pure Edition — 100% stock visuals, zero shader or lighting overrides).
 
+[What's New in v2.9.10-pure]
+1. Fixed Slow Camera Crawl After Teleports: Removed the per-frame spring velocity reset on non-Snap() teleports (Wortox Soul Hop, Lazy Explorer, etc.) when Camera Damping is on, restoring snappy smooth tracking at 144/240Hz.
+2. Fixed 60 FPS Cap When Set to 240 FPS: Added a zero-GL-state Render-Thread swap passthrough and live VSync unlock covering startup races, live FPS switches, high-Hz/dual-monitor setups, and fullscreen/window rebuilds.
+3. Restored Initial-Release Walking Smoothness: Fixed Pure Edition threaded-renderer 1-2f skeletal freezes, eliminated 30Hz velocity pulsing in solo/Lag-Comp-ON walk damping, and smoothed click-to-walk & Lag-Comp-OFF coasting.
+4. Fixed Backpack Hover + Cursor Move FPS Drops: Added drag-safe hover WM_MOUSEMOVE coalescing for high-polling-rate mice and ShowMe/Insight-compatible leaf HoverText & region-size caching.
+
 [What's New in v2.9.9-pure]
 1. Redesigned Obsidian & Warm Brass Atelier Panel: Custom 4x-supersampled anti-aliased rounded UI atlas, soft drop shadows, 240Hz animated capsule switches, and machined slider knobs.
 2. Live In-Game Damping & Scale Controls: Adjust Walk Micro-Jitter Damping, Camera Follow Smoothing, and Panel Display Scale (75%-150%) live in-game (click any value to reset), plus fixed EN header spacing.
-3. Still 100% Pure Zero-Visual-Hooks: Zero shader overrides; fully compatible with existing v2.9.8-pure bin64/dinput8.dll.
+3. Still 100% Pure Zero-Visual-Hooks: Zero shader overrides.
 
 [What's New in v2.9.8-pure]
 1. Smooth Walking Even With Lag Compensation OFF: No more choppy stutter or sticky starts during boss kiting; wall-safe responsiveness keeps character, shadow, light, and camera perfectly aligned.
@@ -48,7 +60,7 @@ Pure client-side high-FPS & smooth-motion engine for Don't Starve Together (Stan
 [Why Standard Pure Edition?]
 - Zero shader or graphics hooks: 100% vanilla DST rendering for rock-solid stability on all GPUs and laptops.
 - Unlocks past 60 FPS, matches your monitor refresh rate, speeds up loading & cave hops, prevents CJK IME stealing WASD, and includes c_hsprof() to spot laggy mods.
-- Tip: Sync bin64/dinput8.dll to v2.9.8-pure (via DNH auto-update or GitHub Releases) for full effect.
+- Tip: Sync bin64/dinput8.dll to v2.9.10-pure (via DNH auto-update or GitHub Releases) for full effect.
 
 ---
 Want 8 optional hand-painted visual presets, real soft shadows, water reflections, and wall-blocked firelight (still 100% vanilla by default)?
@@ -56,7 +68,7 @@ Check out our brand-new HyperShade v3.0.0 Studio Edition on GitHub (studio-editi
 GitHub: github.com/wangxu1428/DST-HyperSmooth-240FPS
 ]])
 author = "Hakimi Tech Lab"
-version = "2.9.9-pure"
+version = "2.9.10-pure"
 dnh_github = "wangxu1428/DST-HyperSmooth-240FPS"
 dnh_github_asset = "dinput8.dll"
 

@@ -190,11 +190,15 @@ public:
         // Same-frame multi-pass lockstep guard (exact frameSeq match — zero mid-frame drift!)
         if (tr.valid && tr.key == key && frameSeq != 0u && tr.lastSeenSeq == frameSeq) {
             if (outStats && tr.continuousBypass != 0u) outStats->bypassed = true;
-            if (!tr.settled) {
+            const bool hasOffset = (!tr.settled ||
+                                    tr.rendX != tr.lastRawX ||
+                                    tr.rendY != tr.lastRawY ||
+                                    tr.rendZ != tr.lastRawZ);
+            if (hasOffset) {
                 outX = tr.rendX;
                 outY = tr.rendY;
                 outZ = tr.rendZ;
-                if (outStats) outStats->interpolated = (tr.continuousBypass == 0u);
+                if (outStats) outStats->interpolated = (tr.continuousBypass == 0u || key == kCamTargetKey);
                 return true;
             }
             return false;
@@ -209,17 +213,30 @@ public:
         const double dt = std::clamp((frameDt > 0.0 && frameDt <= 0.10) ? frameDt : 0.005, 0.0005, 0.050);
         const bool isLeader = (key == kCamTargetKey);
 
-        // Explicit Local-Player Hybrid Motion Controller (Zero heuristic bypass/stutter ping-pong!):
-        //   - Lag Comp OFF: Stall-bridged chord anchor + 0ms bounded visual micro-lead (wall-vetoed!)
-        //     + monotonic C1 critically-damped character spring -> 0 stutter, -40..-75ms input lag, silky weight.
-        //   - Lag Comp ON: Monotonic C1 critically-damped start/stop/turn damping (0 overshoot, 0ms when damp=0).
-        //   - Publishes exact (outX, outY, outZ) to leaderHint_ so Camera, Sprite, Shadow & Light stay 0.00px locked!
-        if (isLeader && playerHint_.active && frameSeq != 0u && playerHint_.frameSeq == frameSeq) {
+        // Explicit Local-Player Controller for Lag Comp OFF only:
+        //   - Lag Comp OFF: Constant-velocity stall-bridged chord anchor + 0ms wall-vetoed micro-lead
+        //     + monotonic C1 critically-damped character spring -> 0 stutter, silky weight.
+        //   - Lag Comp ON / Singleplayer / Local Host: runs the full 240Hz PLL snapshot-timeline FIRST
+        //     (so 30Hz/60Hz sim ticks stay 100% constant-velocity silky like initial v2.4-v2.9.6, and
+        //     continuous 240Hz physics auto-bypasses at 0ms!), then applies optional C1 walkDamp on top!
+        if (isLeader && playerHint_.active && playerHint_.lagCompOff &&
+            frameSeq != 0u && playerHint_.frameSeq == frameSeq) {
             const bool active = EvaluateExplicitPlayerMotion(
                 rawX, rawY, rawZ, frameSeq, nowSec, dt, curSimGen,
                 tr, outX, outY, outZ, outStats);
             return active;
         }
+
+        const bool applyPostPllWalkDamp = (isLeader && playerHint_.active && !playerHint_.lagCompOff &&
+                                           frameSeq != 0u && playerHint_.frameSeq == frameSeq);
+        auto finishLeaderOutput = [&](bool pllChanged, bool hardSnapped) noexcept -> bool {
+            if (!applyPostPllWalkDamp) {
+                return pllChanged;
+            }
+            return ApplyLeaderPostPllWalkDamp(
+                rawX, rawY, rawZ, outX, outY, outZ, hardSnapped,
+                frameSeq, nowSec, dt, curSimGen, tr, outStats);
+        };
 
         // Exact 0.00px lockstep for Player Sprite, DynamicShadow & DynamicLight against explicit player motion:
         if (!isLeader && leaderHint_.active && leaderHint_.useExactOut &&
@@ -309,7 +326,7 @@ public:
             tr.warmupTicks         = 0u;
             tr.bypassAvgStep       = 0.0f;
             snapToRaw();
-            return false;
+            return finishLeaderOutput(false, true);
         }
 
         if (tr.simGen != curSimGen) {
@@ -351,7 +368,7 @@ public:
                 }
             }
             if (outStats && tr.continuousBypass != 0u) outStats->bypassed = true;
-            return false; // Ultra-fast O(1) static entity path
+            return finishLeaderOutput(false, false); // Ultra-fast O(1) static entity path
         }
 
         if (rawChanged) {
@@ -384,7 +401,7 @@ public:
                     outStats->bypassed = true;
                 }
                 snapToRaw();
-                return false;
+                return finishLeaderOutput(false, true);
             }
 
             const float stepDist = std::sqrt(distSq);
@@ -639,7 +656,7 @@ public:
                 if (remSq <= 1e-10f) {
                     if (isLeader) publishLeaderBypass(0.0f, 0.0f, 0.0f);
                     snapToRaw();
-                    return false;
+                    return finishLeaderOutput(false, false);
                 }
                 if (isLeader) publishLeaderBypass(tr.bypassOffX, tr.bypassOffY, tr.bypassOffZ);
                 tr.rendX = rawX + tr.bypassOffX;
@@ -649,15 +666,15 @@ public:
                 outX = tr.rendX;
                 outY = tr.rendY;
                 outZ = tr.rendZ;
-                return true;
+                return finishLeaderOutput(true, false);
             }
             if (isLeader) publishLeaderBypass(0.0f, 0.0f, 0.0f);
             snapToRaw();
-            return false;
+            return finishLeaderOutput(false, false);
         }
 
         if (tr.settled || tr.count == 0u) {
-            return false;
+            return finishLeaderOutput(false, false);
         }
 
         // Smoothly slewed interpolation delay:
@@ -761,7 +778,7 @@ public:
                 outX = tr.rendX;
                 outY = tr.rendY;
                 outZ = tr.rendZ;
-                return false; // Exact resting coordinate reached -> zero drift!
+                return finishLeaderOutput(false, false); // Exact resting coordinate reached -> zero drift!
             }
             // Bounded exponentially-damped velocity hold: eliminates hard-freeze stutter when a
             // discrete server snapshot arrives 5-25ms late (Movement Prediction OFF), with zero overshoot.
@@ -854,10 +871,124 @@ public:
             outStats->playOverMs   = static_cast<float>((playT - back.t) * 1000.0);
             outStats->lastDSeq     = static_cast<uint32_t>(frameSeq > tr.lastChangeSeq ? (frameSeq - tr.lastChangeSeq) : 0u);
         }
-        return true;
+        return finishLeaderOutput(true, false);
     }
 
 private:
+    // Optional post-PLL C1 walk damping for Lag Comp ON / Singleplayer / Local Host:
+    // Applies damping ON TOP OF already-240Hz-smooth PLL/continuous output (NEVER chasing a raw
+    // 30Hz staircase!) and publishes bit-exact output to leaderHint_ for 0.00px 4-channel lockstep.
+    bool ApplyLeaderPostPllWalkDamp(float rawX, float rawY, float rawZ,
+                                    float& outX, float& outY, float& outZ,
+                                    bool hardSnapped, uint64_t frameSeq,
+                                    double nowSec, double dt, uint32_t curSimGen,
+                                    Track& tr, SmoothStats* outStats) noexcept {
+        PlayerMotionState& pm = playerMotion_;
+        const PlayerMoveHint& h = playerHint_;
+        const float walkDamp = std::clamp(h.walkDampStrength, 0.0f, 1.80f);
+
+        auto publishExact = [&](float sx, float sy, float sz, bool isBypass) noexcept {
+            tr.rendX = sx;
+            tr.rendY = sy;
+            tr.rendZ = sz;
+            leaderHint_.frameSeq         = frameSeq;
+            leaderHint_.rawX             = rawX;
+            leaderHint_.rawY             = rawY;
+            leaderHint_.rawZ             = rawZ;
+            leaderHint_.outX             = sx;
+            leaderHint_.outY             = sy;
+            leaderHint_.outZ             = sz;
+            leaderHint_.continuousBypass = isBypass;
+            leaderHint_.useExactOut      = true;
+            leaderHint_.lagCompOff       = false;
+            leaderHint_.active           = true;
+            outX = sx;
+            outY = sy;
+            outZ = sz;
+        };
+
+        if (walkDamp <= 0.01f) {
+            pm.valid = false;
+            pm.lastLagCompOff = false;
+            pm.leadX = pm.leadVx = pm.leadZ = pm.leadVz = 0.0f;
+            const float dsq = (outX - rawX) * (outX - rawX) +
+                              (outY - rawY) * (outY - rawY) +
+                              (outZ - rawZ) * (outZ - rawZ);
+            const bool moved = (dsq > 1e-10f);
+            publishExact(outX, outY, outZ, !moved && tr.continuousBypass != 0u);
+            if (outStats) {
+                outStats->interpolated = moved;
+                outStats->bypassed     = !moved && (tr.continuousBypass != 0u);
+            }
+            return moved;
+        }
+
+        const double unseenSec = pm.valid ? (nowSec - pm.lastSeenSec) : 999.0;
+        const float jumpDx = outX - pm.rendX;
+        const float jumpDz = outZ - pm.rendZ;
+        const float jumpSq = jumpDx * jumpDx + jumpDz * jumpDz;
+        if (hardSnapped || !pm.valid || pm.lastLagCompOff || unseenSec > 0.16 || unseenSec < -0.05 ||
+            pm.simGen != curSimGen || !std::isfinite(jumpSq) || jumpSq > 2.25f) {
+            pm.valid          = true;
+            pm.lastLagCompOff = false;
+            pm.simGen         = curSimGen;
+            pm.lastSeenSec    = nowSec;
+            pm.lastRawArrSec  = nowSec;
+            pm.lastRawX       = rawX;
+            pm.lastRawY       = rawY;
+            pm.lastRawZ       = rawZ;
+            pm.leadX = pm.leadVx = pm.leadZ = pm.leadVz = 0.0f;
+            pm.rendX = outX; pm.rendVx = 0.0f;
+            pm.rendY = outY; pm.rendVy = 0.0f;
+            pm.rendZ = outZ; pm.rendVz = 0.0f;
+            const float dsq = (outX - rawX) * (outX - rawX) +
+                              (outY - rawY) * (outY - rawY) +
+                              (outZ - rawZ) * (outZ - rawZ);
+            const bool moved = (dsq > 1e-10f);
+            publishExact(outX, outY, outZ, !moved && tr.continuousBypass != 0u);
+            if (outStats) {
+                outStats->interpolated = moved;
+                outStats->bypassed     = !moved && (tr.continuousBypass != 0u);
+            }
+            return moved;
+        }
+
+        pm.lastSeenSec = nowSec;
+        pm.lastRawX    = rawX;
+        pm.lastRawY    = rawY;
+        pm.lastRawZ    = rawZ;
+        const float dtF  = static_cast<float>(dt);
+        const float hlOn = std::clamp(0.014f * walkDamp, 0.004f, 0.028f);
+        StepCriticalSpring1D(pm.rendX, pm.rendVx, outX, hlOn, dtF);
+        StepCriticalSpring1D(pm.rendY, pm.rendVy, outY, 0.012f, dtF);
+        StepCriticalSpring1D(pm.rendZ, pm.rendVz, outZ, hlOn, dtF);
+
+        const float ox = pm.rendX - outX;
+        const float oz = pm.rendZ - outZ;
+        const float od2 = ox * ox + oz * oz;
+        if (od2 > 0.35f * 0.35f) {
+            const float sc = 0.35f / std::sqrt(od2);
+            pm.rendX = outX + ox * sc;
+            pm.rendZ = outZ + oz * sc;
+        }
+        if (std::fabs(pm.rendX - outX) < 1e-4f && std::fabs(pm.rendZ - outZ) < 1e-4f &&
+            (pm.rendVx * pm.rendVx + pm.rendVz * pm.rendVz) < 2.5e-5f) {
+            pm.rendX = outX; pm.rendVx = 0.0f;
+            pm.rendY = outY; pm.rendVy = 0.0f;
+            pm.rendZ = outZ; pm.rendVz = 0.0f;
+        }
+
+        const float diffSq = (pm.rendX - rawX) * (pm.rendX - rawX) +
+                             (pm.rendY - rawY) * (pm.rendY - rawY) +
+                             (pm.rendZ - rawZ) * (pm.rendZ - rawZ);
+        const bool moved = (diffSq > 1e-10f);
+        publishExact(pm.rendX, pm.rendY, pm.rendZ, !moved && tr.continuousBypass != 0u);
+        if (outStats) {
+            outStats->interpolated = moved;
+            outStats->bypassed     = !moved && (tr.continuousBypass != 0u);
+        }
+        return moved;
+    }
     static inline void StepCriticalSpring1D(float& x, float& v, float target, float halfLife, float dt) noexcept {
         if (dt <= 0.0f) return;
         const float hl = std::max(halfLife, 0.004f);
@@ -1137,18 +1268,24 @@ private:
             }
         }
 
-        // 2. Stall-bridged anchor: bridges Klei's 1-4f freezes seamlessly so the subsequent catch-up jump cancels!
+        // 2. Constant-velocity stall-bridged anchor:
+        //    Exact derivative=1.0 across a full 30Hz server tick (0..flatWin) eliminates the
+        //    30Hz decelerate-then-surge sawtooth on BOTH WASD and mouse-click walking, then
+        //    saturates C1-smoothly beyond flatWin so stops never overshoot or snap back.
         const double stallAge = std::max(0.0, nowSec - pm.lastRawArrSec);
         const float estSpdSq = pm.estVx * pm.estVx + pm.estVz * pm.estVz;
         float coastX = 0.0f;
         float coastZ = 0.0f;
-        if (estSpdSq > 0.12f && stallAge > 0.0 && stallAge < 0.095) {
-            // At stallAge=0, derivative = 1.0 -> exact constant velocity across 4..25ms packet gaps;
-            // decays smoothly if packet stops arriving (zero snap-back!).
-            const double cTime = std::min(stallAge, 0.065) * std::exp(-stallAge / 0.075);
-            const float inputMul = h.isMovingInput ? 1.0f : std::exp(-static_cast<float>(stallAge) * 28.0f);
-            coastX = pm.estVx * static_cast<float>(cTime) * inputMul;
-            coastZ = pm.estVz * static_cast<float>(cTime) * inputMul;
+        if (estSpdSq > 0.12f && stallAge > 0.0 && stallAge < 0.110) {
+            const double flatWin = h.isMovingInput ? 0.044 : 0.036;
+            const double tailCap = h.isMovingInput ? 0.024 : 0.012;
+            double cTime = stallAge;
+            if (stallAge > flatWin) {
+                const double over = stallAge - flatWin;
+                cTime = flatWin + tailCap * (1.0 - std::exp(-over / tailCap));
+            }
+            coastX = pm.estVx * static_cast<float>(cTime);
+            coastZ = pm.estVz * static_cast<float>(cTime);
             const float cDistSq = coastX * coastX + coastZ * coastZ;
             if (cDistSq > 0.42f * 0.42f) {
                 const float sc = 0.42f / std::sqrt(cDistSq);

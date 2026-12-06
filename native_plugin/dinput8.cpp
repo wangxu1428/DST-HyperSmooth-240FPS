@@ -751,6 +751,8 @@ inline HWND GetActiveGameHwnd() noexcept {
     return (last && IsWindow(last)) ? last : nullptr;
 }
 std::atomic<int32_t> g_pendingSwapInterval{0};
+std::atomic<uint32_t> g_eglSwapIntervalGen{1};
+std::atomic<bool>     g_eglSwapIntervalSeen{false};
 std::atomic<uint32_t> g_lastEglError{hs_native_gl::kEglSuccess};
 std::string g_activeGlRendererName = "ANGLE D3D9";
 EglGetError_t            g_origEglGetError = nullptr;
@@ -5273,17 +5275,17 @@ static inline int ResolveEffectiveTargetFps(int rawFps) noexcept {
 }
 
 bool ApplyFpsPatch(int fps) {
-    if (!g_frameLimiterHooked.load(std::memory_order_acquire)) return false;
     const int resolvedFps = ResolveEffectiveTargetFps(fps);
     LONG prev = g_currentFps.exchange(resolvedFps, std::memory_order_relaxed);
-    if (prev == resolvedFps) return true;
-
-    if (fps < 0) LogMsg("FPS -> AUTO(%d) matched to %luHz display (RTSS Pacer, 0 .text writes)",
-                        resolvedFps, static_cast<unsigned long>(g_displayRefreshHz.load(std::memory_order_relaxed)));
-    else if (resolvedFps == 60) LogMsg("FPS -> 60 (RTSS Waitable-Timer Pacer, 0 .text writes)");
-    else if (resolvedFps == 0) LogMsg("FPS -> UNLIMITED (0 .text writes)");
-    else LogMsg("FPS -> %d (dt=%.6fs, RTSS Pacer, 0 .text writes)", resolvedFps, 1.0f / static_cast<float>(resolvedFps));
-    return true;
+    if (prev != resolvedFps) {
+        g_eglSwapIntervalGen.fetch_add(1u, std::memory_order_release);
+        if (fps < 0) LogMsg("FPS -> AUTO(%d) matched to %luHz display (RTSS Pacer, 0 .text writes)",
+                            resolvedFps, static_cast<unsigned long>(g_displayRefreshHz.load(std::memory_order_relaxed)));
+        else if (resolvedFps == 60) LogMsg("FPS -> 60 (RTSS Waitable-Timer Pacer, 0 .text writes)");
+        else if (resolvedFps == 0) LogMsg("FPS -> UNLIMITED (0 .text writes)");
+        else LogMsg("FPS -> %d (dt=%.6fs, RTSS Pacer, 0 .text writes)", resolvedFps, 1.0f / static_cast<float>(resolvedFps));
+    }
+    return g_frameLimiterHooked.load(std::memory_order_acquire);
 }
 
 //------------------------------------------------------------------------------
@@ -10653,8 +10655,11 @@ static int32_t ComputeEffectiveSwapInterval(int32_t requestedInterval) noexcept 
     if (requestedInterval <= 0) return requestedInterval;
     const LONG targetFps = g_currentFps.load(std::memory_order_relaxed);
     const uint32_t dispHz = g_displayRefreshHz.load(std::memory_order_relaxed);
-    // Unlock VSync whenever user targets Unlimited (0) or FPS above monitor refresh rate (e.g. 120/240 FPS on 60Hz).
-    if (targetFps == 0 || (targetFps > 0 && (dispHz == 0u || targetFps > static_cast<LONG>(dispHz)))) {
+    // Unlock VSync whenever user targets Unlimited (0), >60 FPS (RTSS pacer owns high-Hz pacing;
+    // ANGLE D3D9 INTERVAL_ONE can otherwise cap at 60Hz on dual-monitor/Optimus/fullscreen-60Hz),
+    // or above the detected display refresh rate.
+    if (targetFps == 0 || targetFps > 60 ||
+        (targetFps > 0 && (dispHz == 0u || targetFps > static_cast<LONG>(dispHz)))) {
         return 0;
     }
     return requestedInterval;
@@ -10662,6 +10667,8 @@ static int32_t ComputeEffectiveSwapInterval(int32_t requestedInterval) noexcept 
 
 static uint32_t WINAPI HookEglSwapInterval(void* dpy, int32_t interval) {
     g_pendingSwapInterval.store(interval, std::memory_order_relaxed);
+    g_eglSwapIntervalSeen.store(true, std::memory_order_release);
+    g_eglSwapIntervalGen.fetch_add(1u, std::memory_order_release);
     const int32_t effInterval = ComputeEffectiveSwapInterval(interval);
     if (effInterval != interval) {
         static std::atomic<bool> s_loggedVsyncUnlock{false};
@@ -10681,6 +10688,59 @@ static uint32_t WINAPI HookEglSwapInterval(void* dpy, int32_t interval) {
         return 1u;
     }
     return g_origEglSwapInterval ? g_origEglSwapInterval(dpy, effInterval) : 0u;
+}
+
+static void SyncRenderThreadEglSwapInterval(void* dpy, void* surface) noexcept {
+    if (!dpy) return;
+    static thread_local void*    tl_lastDpy = nullptr;
+    static thread_local void*    tl_lastSurface = nullptr;
+    static thread_local uint32_t tl_lastGen = 0u;
+    static thread_local int32_t  tl_lastApplied = -999;
+
+    const bool surfaceChanged = (dpy != tl_lastDpy || surface != tl_lastSurface);
+    const uint32_t gen = g_eglSwapIntervalGen.load(std::memory_order_acquire);
+    if (!surfaceChanged && gen == tl_lastGen && tl_lastApplied != -999) return;
+
+    const bool seenCall = g_eglSwapIntervalSeen.load(std::memory_order_acquire);
+    const int32_t reqInterval = seenCall
+        ? g_pendingSwapInterval.load(std::memory_order_relaxed)
+        : 1;
+    const int32_t effInterval = ComputeEffectiveSwapInterval(reqInterval);
+    // If DST's own eglSwapInterval call was not observed and effInterval != 0, avoid forcing VSync ON.
+    if (!seenCall && effInterval != 0) {
+        tl_lastDpy = dpy;
+        tl_lastSurface = surface;
+        tl_lastGen = gen;
+        return;
+    }
+    EglSwapInterval_t fnSi = g_origEglSwapInterval;
+    if (!fnSi) {
+        if (HMODULE hEgl = GetModuleHandleW(L"libEGL.dll")) {
+            fnSi = reinterpret_cast<EglSwapInterval_t>(
+                reinterpret_cast<void*>(GetProcAddress(hEgl, "eglSwapInterval")));
+        }
+    }
+    if (!fnSi) return;
+
+    if (surfaceChanged || effInterval != tl_lastApplied) {
+        // Verify EGL_TRUE (!= 0) before caching so transient context/surface failures retry next swap.
+        if (fnSi(dpy, effInterval) == 0u) {
+            return;
+        }
+        tl_lastApplied = effInterval;
+        if (effInterval == 0) {
+            static std::atomic<bool> s_loggedRtUnlock{false};
+            if (!s_loggedRtUnlock.exchange(true, std::memory_order_relaxed)) {
+                LogMsg("[FPS] Applied Render-Thread eglSwapInterval(0) (seenIat=%d, req=%d, target=%ld, disp=%luHz)",
+                       seenCall ? 1 : 0, reqInterval,
+                       static_cast<long>(g_currentFps.load(std::memory_order_relaxed)),
+                       static_cast<unsigned long>(g_displayRefreshHz.load(std::memory_order_relaxed)));
+            }
+        }
+    }
+    tl_lastDpy = dpy;
+    tl_lastSurface = surface;
+    tl_lastGen = gen;
 }
 
 static void* WINAPI HookEglCreateContext(void* dpy, void* config, void* share_context, const int32_t* attrib_list) {
@@ -11055,6 +11115,7 @@ static uint32_t WINAPI HookEglSwapBuffers(void* dpy, void* surface) {
         SyncTexIdPool();
         tl_texIdPool.RefillIfLow();
     } else if (g_origEglSwapBuffers) {
+        SyncRenderThreadEglSwapInterval(dpy, surface);
         rc = g_origEglSwapBuffers(dpy, surface);
     }
     const int64_t t1 = NowQpc();
@@ -11081,6 +11142,43 @@ static uint32_t WINAPI HookEglSwapBuffers(void* dpy, void* surface) {
     }
     return rc;
 }
+
+#ifdef HS_PURE_EDITION
+// Zero-GL-state pure passthrough for Render-Thread swap telemetry, g_rtSwapSeq/g_rtThreadId
+// (prevents 1-2f threaded-renderer QPC skeletal freezes), and live Render-Thread VSync unlock.
+static uint32_t WINAPI HookEglSwapBuffersPure(void* dpy, void* surface) {
+    RegisterRenderThreadForHitchSampler();
+    RenderWorkPhaseScope phaseScope(6u);
+    SyncRenderThreadEglSwapInterval(dpy, surface);
+    const int64_t t0 = NowQpc();
+    if (tl_rtFrameStartQpc != 0 && t0 > tl_rtFrameStartQpc && g_qpcToUs > 0.0) {
+        const double rtUs = static_cast<double>(t0 - tl_rtFrameStartQpc) * g_qpcToUs;
+        if (rtUs >= 0.0 && rtUs <= 60000000.0) {
+            const uint32_t rtU32 = static_cast<uint32_t>(rtUs);
+            g_lastRenderThreadUs.store(rtU32, std::memory_order_relaxed);
+            g_frameRenderThreadUs.fetch_add(rtU32, std::memory_order_relaxed);
+            if (rtUs < 500000.0) {
+                UpdateAtomicEma(g_emaRenderThreadUs, static_cast<float>(rtUs), 0.06f);
+            }
+        }
+    }
+    const uint32_t rc = g_origEglSwapBuffers ? g_origEglSwapBuffers(dpy, surface) : 0u;
+    const int64_t t1 = NowQpc();
+    g_rtThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    g_rtSwapSeq.fetch_add(1u, std::memory_order_release);
+    const double swapUs = static_cast<double>(t1 - t0) * g_qpcToUs;
+    tl_rtFrameStartQpc = 0;
+    if (swapUs >= 0.0 && swapUs <= 60000000.0) {
+        const uint32_t swapU32 = static_cast<uint32_t>(swapUs);
+        g_lastSwapUs.store(swapU32, std::memory_order_relaxed);
+        g_frameSwapUs.fetch_add(swapU32, std::memory_order_relaxed);
+        if (swapUs < 1000000.0) {
+            UpdateAtomicEma(g_emaSwapUs, static_cast<float>(swapUs), 0.06f);
+        }
+    }
+    return rc;
+}
+#endif
 
 static void WINAPI HookGlActiveTexture(uint32_t texture) {
     const auto& tls = HotTls();
@@ -16964,6 +17062,27 @@ static BOOL WINAPI HookPeekMessageW(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, 
     const int64_t t0 = NowQpc();
     const BOOL rc = g_origPeekMessageW(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
     if (rc && lpMsg && (wRemoveMsg & PM_REMOVE) != 0) {
+        // Coalesce high-polling-rate (1000Hz-8000Hz) consecutive hover-only WM_MOUSEMOVE bursts
+        // into the latest pixel coordinate with 0ms added latency. Skips coalescing whenever any
+        // mouse button is held (preserves 100% of drag / ActionQueuer box-select / slider trails)
+        // and stops immediately on any non-move message or modifier change.
+        constexpr WPARAM kMouseButtonsMask =
+            MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2;
+        if (wMsgFilterMin == 0u && wMsgFilterMax == 0u &&
+            lpMsg->message == WM_MOUSEMOVE &&
+            (lpMsg->wParam & kMouseButtonsMask) == 0u) {
+            MSG peekNext{};
+            for (int coal = 0; coal < 64; ++coal) {
+                if (!g_origPeekMessageW(&peekNext, hWnd, 0u, 0u, PM_NOREMOVE)) break;
+                if (peekNext.message != WM_MOUSEMOVE ||
+                    peekNext.hwnd != lpMsg->hwnd ||
+                    peekNext.wParam != lpMsg->wParam) {
+                    break;
+                }
+                if (!g_origPeekMessageW(&peekNext, hWnd, 0u, 0u, PM_REMOVE)) break;
+                *lpMsg = peekNext;
+            }
+        }
         if (lpMsg->hwnd && IsWindow(lpMsg->hwnd) && !g_lastGameHwnd.load(std::memory_order_relaxed)) {
             g_lastGameHwnd.store(lpMsg->hwnd, std::memory_order_release);
         }
@@ -18317,9 +18436,9 @@ int LuaHyperSmoothGetSpriteBatchStats(void* L) {
 int LuaHyperSmoothVersion(void* L) {
     if (!g_luaPushString) return 0;
 #ifdef HS_PURE_EDITION
-    g_luaPushString(L, "DST-HyperSmooth/2.9.8-pure");
+    g_luaPushString(L, "DST-HyperSmooth/2.9.10-pure");
 #else
-    g_luaPushString(L, "DST-HyperSmooth/2.9.8");
+    g_luaPushString(L, "DST-HyperSmooth/2.9.10");
 #endif
     return 1;
 }
@@ -19749,8 +19868,11 @@ DWORD WINAPI WorkerProc(LPVOID) {
     {
         bool okSi = PatchExeIatEntry("libEGL.dll", 22, "eglSwapInterval",
                                      reinterpret_cast<void*>(&HookEglSwapInterval), g_origEglSwapInterval);
-        LogMsg("[PURE] Pure Performance Edition active: ALL GL/Shader/DXGI hooks bypassed (100%% vanilla rendering; VSync unlock IAT=%d).",
-               okSi ? 1 : 0);
+        bool okSw = PatchExeIatEntry("libEGL.dll", 32, "eglSwapBuffers",
+                                     reinterpret_cast<void*>(&HookEglSwapBuffersPure), g_origEglSwapBuffers);
+        g_eglSwapIatHooked = okSw;
+        LogMsg("[PURE] Pure Performance Edition active: ALL GL/Shader/DXGI hooks bypassed (100%% vanilla rendering; VSync unlock IAT=%d, RT swap passthrough=%d).",
+               okSi ? 1 : 0, okSw ? 1 : 0);
     }
 #endif
     InstallFsNegCacheHooks();

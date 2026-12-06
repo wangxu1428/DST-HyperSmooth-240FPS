@@ -431,7 +431,7 @@ local function CreatePurePanel(parent_hud)
         local ping_str = (snap.net_connected and (snap.ping_avg or -1) >= 0) and string.format("  |  Ping %dms", math.floor(snap.ping_avg + 0.5)) or ""
         st1:SetString(fps_str .. ping_str)
 
-        local ver = tostring(snap.dll_ver or snap.expected_dll_ver or "2.9.8")
+        local ver = tostring(snap.dll_ver or snap.expected_dll_ver or "2.9.10")
         if snap.dll_status == "ok" then
             st_bg:SetTint(0.04, 0.13, 0.10, 0.90)
             st2:SetColour(0.52, 1.0, 0.72, 0.98)
