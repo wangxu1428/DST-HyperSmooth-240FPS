@@ -8378,10 +8378,12 @@ int main() {
             CHECK(callExpr.find(", false, bufId)") != std::string::npos);
             CHECK(callExpr.find("g_nativeGlActive") == std::string::npos);
 
-            // (b) HookPeekMessageW does NOT contain PM_NOREMOVE or WM_MOUSEMOVE coalescing
+            // (b) HookPeekMessageW coalesces hover-only WM_MOUSEMOVE bursts (never while mouse buttons are held!)
             const std::string fnPeek = sliceFunc("static BOOL WINAPI HookPeekMessageW(", "static BOOL WINAPI HookMiniDumpWriteDump(");
-            CHECK(fnPeek.find("PM_NOREMOVE") == std::string::npos);
-            CHECK(fnPeek.find("WM_MOUSEMOVE") == std::string::npos);
+            CHECK(fnPeek.find("PM_NOREMOVE") != std::string::npos);
+            CHECK(fnPeek.find("WM_MOUSEMOVE") != std::string::npos);
+            CHECK(fnPeek.find("kMouseButtonsMask") != std::string::npos);
+            CHECK(fnPeek.find("MK_LBUTTON") != std::string::npos);
             CHECK(fnPeek.find("0x0219u") != std::string::npos);
             CHECK(cppSrc.find("g_mouseMoveCoalesced") == std::string::npos);
 
