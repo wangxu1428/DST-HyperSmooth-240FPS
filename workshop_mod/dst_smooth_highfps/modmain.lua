@@ -34,7 +34,7 @@ local function ComparePointLights(a, b)
     return (a.strength or 0) > (b.strength or 0)
 end
 
-if type(Asset) == "function" then
+if Asset ~= nil then
     Assets = {
         Asset("SHADER", "shaders/hs_kawase_down.ksh"),
         Asset("SHADER", "shaders/hs_kawase_up.ksh"),
