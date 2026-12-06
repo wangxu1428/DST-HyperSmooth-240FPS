@@ -8,8 +8,14 @@ end
 
 name = L("HyperCore 服务端深度性能优化引擎", "HyperCore Server Performance Engine")
 description = L([[
-《饥荒联机版》纯服务端零玩法分歧深度性能优化套件（v1.6.0-beta4 测试版 · 约束静电与工具 60Hz 显形加固）。
+《饥荒联机版》纯服务端零玩法分歧深度性能优化套件（v1.6.0-beta5 测试版 · 默认 30Hz 极速发包 + 弹性 60Hz + 混装客户端护盾 + HUD 遥测）。
 单装本 Mod 即可生效全部 Lua 级手术优化（零分配 PushEvent_Internal、HasTags 展开、C++ FastJson 加速与 c_hyperprof() 热点采样）；配合开源原生引擎插件 bin64/iphlpapi.dll（或 Linux x86_64 libhypercore.so）更可解锁无锁 mimalloc 内存池、5/5 空间网格零拷贝、O(N log N) 极速寻路引擎、压力驱动自适应 GC、C++ 原生极速存档序列化、因果 3 通道 RPC QoS、验证原子存盘与巨型基地副本分帧平滑！
+
+【v1.6.0-beta5 测试版热更新 · 底座升级】
+- 底座1 默认 30Hz 极速发包：原生插件在 30Hz 逻辑刻下把网络快照刻率由原版 15Hz 提升至 30Hz（U=30(1)），输入与动作反馈更跟手；60Hz 时自动 U=60(1)，回退时恢复 30Hz 而非 15Hz（可从 mod 配置关闭）。
+- 底座2 弹性 60Hz：新增 1 秒节拍的过载滑动窗口状态机，连续 3 次 EMA>14.5ms 或 P95>16.0ms 自动 60→30Hz，连续 20 次低载（EMA<10.5ms 且 P95<12.5ms）+ 10 秒冷却后自动恢复 30→60Hz；策略可配置 auto / overload / force。
+- 底座3 输入微冲刷：按原版 RPC 名字白名单（移动/攻击/取消动作/装备）把紧急输入 RPC 归类并触发 RakNet 零等待唤醒，减少战斗输入延迟。
+- 底座4 混装护盾 + 遥测：HyperCoreProto 新增 ClientHello/ClientAck/ServerTelemetry 协议，8 秒能力询问宽限期，检测到原版/未握手在线玩家立即 60→30Hz（reason=mixed_client）；向已握手客户端 ≤1Hz 广播 MSPT/P95/过载遥测供 HUD 显示；新增控制台 c_hyper60() 手动强制 60/30Hz。
 
 【v1.6.0-beta4 测试版热更新】
 - 约束静电瓦格斯塔夫与概念洗刷机显形加固：修复 `wagstaff_tool_1..5` 在构造函数阶段就调用 `erode(2, true)` 导致 `AddPrefabPostInit` 包装未拦截到出生淡入的问题，补充防竞态出生显形兜底任务。
@@ -28,8 +34,14 @@ description = L([[
 2. 鱼人村 RetargetFn 无过滤风暴修复 + 生物错峰苏醒 + 可选白名单惰性腐烂 + 60Hz 双端可选协同逻辑刻。
 3. 控制台 c_hyperstats() 实时查看 Tick P95/P99、GC、SpatialGrid、FastAStar、FastDump、FastJson、RepFast、FSNeg、AsyncSave 与 RpcQoS 指标。
 ]], [[
-Dedicated & Host-Server Deep Performance Optimization Suite for Don't Starve Together (v1.6.0-beta4 Beta: Restrained Static & Wagstaff Tools 60Hz Visibility Fix).
+Dedicated & Host-Server Deep Performance Optimization Suite for Don't Starve Together (v1.6.0-beta5 Beta: Default 30Hz Fast Dispatch + Elastic 60Hz + Mixed-Client Shield + HUD Telemetry).
 Install this mod alone for all Lua-level surgical optimizations (zero-alloc PushEvent_Internal pool, unrolled HasTags, FastJson bridge, c_hyperprof() profiler); pair with open-source native companion bin64/iphlpapi.dll (Windows) or libhypercore.so (Linux x86_64) to unlock lockless mimalloc Lua heap, 5/5 SpatialGrid zero-copy, O(N log N) FastAStar pathfinding, pressure-driven adaptive GC, causal 3-channel RPC QoS, verified atomic save commits, and mega-base replica burst pacing!
+
+[v1.6.0-beta5 Beta Hotfix - Base Upgrade]
+- Base-1 Default 30Hz Fast Packet Dispatch: the native plugin raises the network snapshot tick rate from vanilla 15Hz to 30Hz at 30Hz sim (U=30(1)) for snappier input/action feedback; auto U=60(1) at 60Hz and restores FAST 30Hz (never 15Hz) on rollback (configurable, can be disabled from the mod config screen).
+- Base-2 Elastic 60Hz: a 1-second cadence overload sliding-window state machine downgrades 60->30Hz after 3 consecutive samples with EMA>14.5ms or P95>16.0ms, and recovers 30->60Hz only after 20 consecutive low-load samples (EMA<10.5ms and P95<12.5ms) plus a 10s cooldown; policy selectable: auto / overload / force.
+- Base-3 Input Micro-Flush: vanilla RPC name whitelist (movement/attack/action-cancel/equip) classifies urgent input RPCs and triggers a zero-wait RakNet wake to cut combat input latency.
+- Base-4 Mixed-Client Shield + Telemetry: HyperCoreProto gains ClientHello/ClientAck/ServerTelemetry, an 8s capability-query grace, immediate 60->30Hz (reason=mixed_client) when a vanilla/un-handshaken player is online, <=1Hz MSPT/P95/overload telemetry broadcast to handshaken clients for HUD display, and a new c_hyper60() console helper for manual 60/30Hz.
 
 [v1.6.0-beta4 Beta Hotfix]
 - Wagstaff Tools Spawn-Time 60Hz Erosion Fallback: fixed wagstaff_tool_1..5 invoking erode(2, true) inside the prefab constructor before AddPrefabPostInit wraps inst.erode, adding a race-safe spawn visibility fallback so tools and Restrained Static NPCs never stay invisible.
@@ -49,7 +61,7 @@ Install this mod alone for all Lua-level surgical optimizations (zero-alloc Push
 3. Run c_hyperstats() in server console to inspect Tick P95/P99, GC, SpatialGrid, FastAStar, FastDump, FastJson, RepFast, FSNeg, AsyncSave, and RpcQoS telemetry.
 ]])
 author = "Hakimi Tech Lab"
-version = "1.6.0-beta4"
+version = "1.6.0-beta5"
 dnh_github = "wangxu1428/DST-HyperSmooth-240FPS"
 dnh_github_asset = "iphlpapi.dll"
 forumthread = ""
@@ -175,5 +187,39 @@ configuration_options = {
             { description = L("256 实体/刻 (轻度限流)", "256 entities/tick (Light)"), data = 256 },
         },
         default = -1,
+    },
+    {
+        name = "opt_net30",
+        label = L("[底座1] 默认 30Hz 极速发包 (15Hz→30Hz)", "[Base-1] Default 30Hz Fast Packet Dispatch"),
+        hover = L("需配套原生插件：30Hz 逻辑刻下把服务端网络快照刻率由原版 15Hz 自动升到 30Hz（U=30(1)），输入与动作反馈更跟手；60Hz 时自动 U=60(1)，回退时恢复 30Hz 而非 15Hz。未装原生插件时静默无副作用",
+                  "Requires native plugin: auto-raises the server network snapshot tick rate from vanilla 15Hz to 30Hz at 30Hz sim (U=30(1)) for snappier input/action feedback; U=60(1) at 60Hz and restores 30Hz (never 15Hz) on rollback. Silent no-op without the native plugin"),
+        options = {
+            { description = L("开启 (默认 30Hz 极速发包 · 推荐)", "Enabled (Default 30Hz Fast Dispatch · Recommended)"), data = true },
+            { description = L("关闭 (保留原版 15Hz 发包)", "Disabled (Keep Vanilla 15Hz)"), data = false },
+        },
+        default = true,
+    },
+    {
+        name = "opt_sim60_policy",
+        label = L("[底座2] 弹性 60Hz 策略", "[Base-2] Elastic 60Hz Policy"),
+        hover = L("需开启「60Hz 真逻辑刻模式」：auto=过载自动降档/低载自动恢复 + 混装护盾；overload=只按过载自动降档（关闭混装护盾）；force=锁死当前逻辑刻，绝不自动升降档（仅 c_hyper60() 手动切换）",
+                  "Requires 60Hz SimTick mode: auto = automatic downgrade/recovery + mixed-client shield; overload = overload-only downgrade (shield off); force = never auto-switch (manual c_hyper60() only)"),
+        options = {
+            { description = L("auto · 自动弹性升降 (推荐)", "auto · Elastic Auto (Recommended)"), data = "auto" },
+            { description = L("overload · 仅过载降档", "overload · Overload-Only"), data = "overload" },
+            { description = L("force · 锁定手动", "force · Locked / Manual"), data = "force" },
+        },
+        default = "auto",
+    },
+    {
+        name = "opt_telemetry_broadcast",
+        label = L("[底座4] HUD 遥测广播 (HyperCoreProto)", "[Base-4] HUD Telemetry Broadcast"),
+        hover = L("向已握手（ClientHello/ClientAck）的 HyperCore 客户端以 ≤1Hz 广播 MSPT/P95/过载状态，供高刷客户端 HUD 显示；原版或无 Mod 客户端永不接收任何遥测包",
+                  "Broadcasts MSPT/P95/overload telemetry at <=1Hz to handshaken HyperCore clients for the HUD; vanilla/non-modded clients never receive any telemetry packets"),
+        options = {
+            { description = L("开启 (推荐)", "Enabled (Recommended)"), data = true },
+            { description = L("关闭 (不广播遥测)", "Disabled (No Telemetry)"), data = false },
+        },
+        default = true,
     },
 }

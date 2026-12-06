@@ -16,7 +16,8 @@ import shutil
 import subprocess
 import sys
 
-SERVER_REPO = r"C:\Users\Administrator\.gemini\antigravity\scratch\dst_hypercore_server"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SERVER_REPO = ROOT
 SERVER_MOD  = os.path.join(SERVER_REPO, "server_mod")
 BENCH_RT    = os.path.join(SERVER_REPO, "bench_runtime")
 BIN64       = os.path.join(BENCH_RT, "bin64")

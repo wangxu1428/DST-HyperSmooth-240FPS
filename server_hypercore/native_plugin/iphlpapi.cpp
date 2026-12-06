@@ -44,6 +44,9 @@
 #include "fs_neg_cache.h"
 #include "async_save_commit.h"
 #include "rpc_qos.h"
+#include "net_tick_policy.h"
+#include "net_telemetry.h"
+#include "spatial_query_guard.h"
 #include "klei_save_codec.h"
 #include "replica_fastpath.h"
 #include "spike_blackbox.h"
@@ -145,6 +148,8 @@ struct Config {
     bool   enable_blackbox         = true; // Low-overhead spike blackbox ring buffer
     int    blackbox_threshold_ms   = 0;    // 0 = auto (33.3ms@30Hz / 16.7ms@60Hz), or explicit ms
     int    hardware_tier           = 1;    // 0=low, 1=balanced (default), 2=unleashed
+    int    net_tick_rate_30hz      = 30;   // 30=fast dispatch (default), 15=vanilla legacy, 0=unmanaged
+    bool   enable_input_micro_flush = true; // Urgent Client->Server RPC zero-wait RakNet send-buffer wake
 };
 
 Config       g_cfg;
@@ -191,6 +196,25 @@ float*       g_netTickScalePtr = nullptr;
 void**       g_netMgrGlobalPtr = nullptr;
 std::atomic<int> g_activeSimTickRate{30};
 std::atomic<bool> g_netTickSynced60{false};
+
+// Base-1: persistent 30/60Hz NetworkTickRate policy state (guarded by g_netTickPolicyLock)
+hc_net_tick::State      g_netTickPolicyState{};
+std::atomic<bool>       g_startupNet30Done{false};
+std::atomic<uint64_t>   g_tickSeq{0};
+
+// Base-2/4: MSPT rolling-window telemetry (writer = sim thread, readers = HTTP/Lua)
+SRWLOCK                  g_tickWinLock = SRWLOCK_INIT;
+hc_telemetry::TickWindow g_tickWindow{};
+hc_telemetry::Thresholds g_tickThresh{};
+
+// Base-1+3: RakNet send-buffer wake capture (rel32 retarget of the verified SetEvent call site)
+alignas(8) std::atomic<void*> g_rakNetWakeObj{nullptr};    // rcx at the call site (RakNet signalled-event object)
+alignas(8) std::atomic<void*> g_rakNetWakeHandle{nullptr}; // [rcx] = real KERNEL32 HANDLE
+static_assert(std::atomic<void*>::is_always_lock_free, "wake capture requires lock-free pointer atomics");
+static_assert(alignof(std::atomic<void*>) >= 8, "wake capture requires 8-byte atomic pointer alignment");
+std::atomic<bool>     g_inputFlushActive{false};
+std::atomic<bool>     g_microFlushNoWakeLogged{false};
+std::atomic<uint64_t> g_microFlushWakeFailures{0};
 
 using SetNetworkTickRate_t     = void (*)(void* netMgr, uint32_t tickRate);
 using ServerFrameLimiterWait_t = void (*)(void* fl, uint8_t bSleep);
@@ -298,6 +322,12 @@ void LoadIniConfig() {
             g_cfg.blackbox_threshold_ms = (iv <= 0) ? 0 : std::clamp(iv, 5, 500);
         }
         else if (std::strcmp(k, "hardware_tier") == 0)           g_cfg.hardware_tier = static_cast<int>(hc_server_tier::ParseTier(v));
+        else if (std::strcmp(k, "net_tick_rate_30hz") == 0) {
+            // 0 = do not manage, <=15 = vanilla legacy 15Hz, anything else = fast 30Hz dispatch.
+            const int iv = std::atoi(v);
+            g_cfg.net_tick_rate_30hz = (iv <= 0) ? 0 : ((iv <= 15) ? 15 : 30);
+        }
+        else if (std::strcmp(k, "enable_input_micro_flush") == 0) g_cfg.enable_input_micro_flush = std::atoi(v) != 0;
     }
     std::fclose(f);
 }
@@ -784,6 +814,71 @@ bool InstallRel32CallRelay(uint8_t* callSite, void* detour) {
     return true;
 }
 
+// Base-1+3: builds the wake-handle capture relay in the W^X near-module slab and
+// retargets ONLY the rel32 of the verified `call <SetEvent wrapper>`.
+// Relay machine code (52 bytes, hand assembled, nothing relocated):
+//   48 85 C9                    test   rcx, rcx
+//   74 23                       jz     wrapper              ; skip capture if rcx is null
+//   49 89 CB                    mov    r11, rcx             ; preserve event object
+//   48 B8 <&g_rakNetWakeObj>    movabs rax, &g_rakNetWakeObj
+//   48 87 08                    xchg   [rax], rcx           ; atomic capture of object
+//   4C 89 D9                    mov    rcx, r11             ; restore event object
+//   4C 8B 19                    mov    r11, [rcx]           ; [rcx] = real kernel HANDLE
+//   48 B8 <&g_rakNetWakeHandle> movabs rax, &g_rakNetWakeHandle
+//   4C 87 18                    xchg   [rax], r11           ; atomic capture of handle
+//   48 B8 <wrapper>             movabs rax, wrapper
+//   FF E0                       jmp    rax                    ; original call already pushed
+//                                                           ; return address -> stack unchanged
+bool InstallRakNetWakeCaptureRelay(uint8_t* callSite, uint8_t* origWrapper) {
+    if (!callSite || callSite[0] != 0xE8 || !origWrapper || !g_trampSlab) return false;
+    constexpr size_t kRelayLen = 52;
+    if (g_trampUsed + kRelayLen > kTrampSlabSize) return false;
+    const size_t prevUsed = g_trampUsed;
+    uint8_t* relay = g_trampSlab + g_trampUsed;
+    g_trampUsed = (g_trampUsed + kRelayLen + 15) & ~size_t(15);
+
+    const intptr_t callDiff = reinterpret_cast<intptr_t>(relay) - reinterpret_cast<intptr_t>(callSite + 5);
+    if (callDiff < INT32_MIN || callDiff > INT32_MAX) {
+        g_trampUsed = prevUsed;
+        return false;
+    }
+
+    size_t w = 0;
+    auto emitMovabsRax = [&](const void* addr) {
+        relay[w++] = 0x48;
+        relay[w++] = 0xB8;
+        const uint64_t a = reinterpret_cast<uint64_t>(addr);
+        std::memcpy(relay + w, &a, sizeof(a));
+        w += sizeof(a);
+    };
+    relay[w++] = 0x48; relay[w++] = 0x85; relay[w++] = 0xC9;  // test rcx, rcx
+    relay[w++] = 0x74;                                       // jz wrapper (patched below)
+    const size_t skipCaptureDisp = w++;
+    relay[w++] = 0x49; relay[w++] = 0x89; relay[w++] = 0xCB;  // mov r11, rcx (preserve object)
+    emitMovabsRax(&g_rakNetWakeObj);
+    relay[w++] = 0x48; relay[w++] = 0x87; relay[w++] = 0x08;  // xchg [rax], rcx (atomic object capture)
+    relay[w++] = 0x4C; relay[w++] = 0x89; relay[w++] = 0xD9;  // mov rcx, r11 (restore object)
+    relay[w++] = 0x4C; relay[w++] = 0x8B; relay[w++] = 0x19;  // mov r11, [rcx] (real kernel HANDLE)
+    emitMovabsRax(&g_rakNetWakeHandle);
+    relay[w++] = 0x4C; relay[w++] = 0x87; relay[w++] = 0x18;  // xchg [rax], r11 (atomic handle capture)
+    relay[skipCaptureDisp] = static_cast<uint8_t>(w - (skipCaptureDisp + 1));
+    emitMovabsRax(origWrapper);
+    relay[w++] = 0xFF; relay[w++] = 0xE0;                     // jmp rax
+    if (w != kRelayLen) {
+        g_trampUsed = prevUsed;
+        return false;
+    }
+    FlushInstructionCache(GetCurrentProcess(), relay, w);
+    std::atomic_thread_fence(std::memory_order_release);
+
+    const int32_t rel = static_cast<int32_t>(callDiff);
+    if (!RestoreHookBytes(callSite + 1, reinterpret_cast<const uint8_t*>(&rel), 4)) {
+        g_trampUsed = prevUsed;
+        return false;
+    }
+    return true;
+}
+
 bool IsInTextSection(const uint8_t* p) {
     return p && g_textStart && p >= g_textStart && static_cast<size_t>(p - g_textStart) < g_textSize;
 }
@@ -916,6 +1011,101 @@ thread_local AsyncCaptureState tl_asyncCapture;
 hs_rpc_qos::Classifier g_rpcQos;
 Rpc4Call_t             g_origRpc4Call = nullptr;
 std::atomic<bool>      g_rpcQosActive{false};
+
+// =============================================================================
+// Base-1+3: Input Micro-Flush -> REAL zero-wait RakNet send-buffer wake
+// =============================================================================
+// The verified site kAobRakNetSendBufWake in ReliabilityLayer::SendBuffered is
+//     test r14d,r14d ; jne +0xC ; lea rcx,[<this>+0x6D0] ; call <wrapper>
+// and <wrapper> is literally `mov rcx,[rcx] ; jmp qword ptr [KERNEL32!SetEvent]`
+// (verified on the shipped server PE for this build: call site VA 0x1403371a1 ->
+// wrapper VA 0x1403592a0: 48 8B 09 / 48 FF 25 3E CF 0E 00 -> IAT VA 0x1404461e8 =
+// KERNEL32.dll!SetEvent; the `lea rcx,[rbp+0x6D0]` base is the instance pointer and
+// not a stack local: the enclosing function does `mov rbp,rcx` at 0x14033701c, and
+// the second site kAobRakNetSendBufListWake reaches the same wrapper with the same
+// +0x6D0 member offset from r13).
+//
+// InstallRakNetWakeCaptureRelay() only RETARGETS the rel32 of that single `call`
+// through a W^X near-module relay that records rcx (signalled-event object) plus
+// [rcx] (the real kernel HANDLE) and then tail-jumps to the untouched wrapper.
+// Therefore:
+//   * no instruction is relocated, the return address / stack layout is untouched,
+//     and no other caller of the wrapper is affected (the wrapper is NOT patched);
+//   * the captured value is a plain kernel HANDLE, so SetEvent() can never fault,
+//     never blocks (deadlock-free) and a stale/closed handle merely returns FALSE;
+//   * unavailable AOB/relay -> fail CLOSED: one-time log, no-op. The counters still
+//     count the urgent inputs that reached the flush point.
+void RequestRakNetFlush() {
+    if (!g_cfg.enable_input_micro_flush) return;
+    HANDLE h = static_cast<HANDLE>(g_rakNetWakeHandle.load(std::memory_order_acquire));
+    if (!h) {
+        if (!g_microFlushNoWakeLogged.exchange(true, std::memory_order_relaxed)) {
+            LogMsg("[MICROFLUSH] RakNet wake handle not captured -> fail-closed no-op (urgent inputs still counted/coalesced)");
+        }
+        return;
+    }
+    if (!::SetEvent(h)) {
+        g_microFlushWakeFailures.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void LogMicroFlushStats(const char* tag) {
+    LogMsg("[%s-MICROFLUSH] flushes=%llu inputs=%llu coalesced=%llu wakeObj=%p handle=%p wakeFail=%llu",
+           tag,
+           static_cast<unsigned long long>(g_rpcQos.MicroFlushCount()),
+           static_cast<unsigned long long>(g_rpcQos.MicroFlushInputs()),
+           static_cast<unsigned long long>(g_rpcQos.MicroFlushCoalesced()),
+           g_rakNetWakeObj.load(std::memory_order_relaxed),
+           g_rakNetWakeHandle.load(std::memory_order_relaxed),
+           static_cast<unsigned long long>(g_microFlushWakeFailures.load(std::memory_order_relaxed)));
+}
+
+// =============================================================================
+// Base-2/4: MSPT rolling-window + net-tick telemetry snapshot (SRWLOCK shared)
+// =============================================================================
+// NOTE: the TickWindow is fed with the per-tick WORK duration in ms (contract sec.5:
+// `totalUs * 0.001f`), i.e. the Simulation::Update cost, so the elastic 60Hz
+// thresholds (EMA>14.5ms / P95>16.0ms of a 16.667ms budget) mean "work is eating
+// the tick budget", which is exactly what HyperCore_Sim60Step() consumes.
+uint32_t CurrentNetTickRate() {
+    if (!g_netMgrGlobalPtr) return 0;
+    auto* netMgr = static_cast<uint8_t*>(*g_netMgrGlobalPtr);
+    if (!netMgr) return 0;
+    return *reinterpret_cast<uint32_t*>(netMgr + 0xD8);
+}
+
+struct NetTelemetrySnapshot {
+    int      simHz;
+    uint32_t netTickRate;
+    float    emaMs;
+    float    p95Ms;
+    float    effectiveHz;
+    int      overload;
+    uint64_t microFlushCount;
+    uint64_t microFlushInputs;
+    uint64_t microFlushCoalesced;
+    int      netTickMode;
+};
+
+NetTelemetrySnapshot SnapshotNetTelemetry() {
+    NetTelemetrySnapshot s{};
+    s.simHz       = g_activeSimTickRate.load(std::memory_order_acquire);
+    s.netTickRate = CurrentNetTickRate();
+    hc_telemetry::Thresholds thr{};
+    AcquireSRWLockShared(&g_tickWinLock);
+    s.emaMs       = g_tickWindow.EmaMs();
+    s.p95Ms       = g_tickWindow.P95Ms();
+    s.effectiveHz = g_tickWindow.EffectiveHz();
+    thr           = g_tickThresh;
+    s.overload    = g_tickWindow.Classify(thr);
+    ReleaseSRWLockShared(&g_tickWinLock);
+
+    s.microFlushCount     = g_rpcQos.MicroFlushCount();
+    s.microFlushInputs    = g_rpcQos.MicroFlushInputs();
+    s.microFlushCoalesced = g_rpcQos.MicroFlushCoalesced();
+    s.netTickMode         = g_cfg.net_tick_rate_30hz;
+    return s;
+}
 
 // Module 0B: Verified Sub-Phase Profiler & ReplicaManager3 Fast-Path Pointers
 using SimLuaUpdate_t      = uint8_t (*)(void* sim, float dt, uint8_t paused);
@@ -1096,8 +1286,7 @@ void RunZeroCopySpatialQuery(void* grid, const float* posXZ, float radius, void*
     const float z = posXZ[1];
     // Guard against math.huge / Inf / NaN / extreme radii (prevents float->int32_t UB!)
     // Exact vanilla parity: fall back cleanly to Klei's original SpatialGrid::Query.
-    if (!std::isfinite(x) || !std::isfinite(z) || !std::isfinite(radius) ||
-        radius < 0.0f || radius > 100000.0f) {
+    if (!hc_spatial::IsValidQuery(x, z, radius)) {
         if (orig) orig(grid, posXZ, radius, visitor);
         return;
     }
@@ -1877,8 +2066,9 @@ int Lua_HyperCore_GetStats(void* L) {
     if (!g_lua.ReadyForRegister()) return 0;
     double avg = 0, p95 = 0, p99 = 0;
     g_stats.ComputePercentiles(avg, p95, p99);
+    const auto net = SnapshotNetTelemetry();
 
-    g_lua.createtable(L, 0, 72);
+    g_lua.createtable(L, 0, 96);
     auto setNum = [&](const char* k, double v) {
         g_lua.pushnumber(L, v);
         g_lua.setfield(L, -2, k);
@@ -1980,6 +2170,16 @@ int Lua_HyperCore_GetStats(void* L) {
     setNum("replica_paced_parent_promotes",  static_cast<double>(g_replicaStats.paced_parent_promotes.load()));
     setNum("replica_paced_near_bypasses",    static_cast<double>(g_replicaStats.paced_near_bypasses.load()));
     setNum("sim_tick_rate",         static_cast<double>(g_activeSimTickRate.load(std::memory_order_relaxed)));
+    // Base-2/4: net-tick + MSPT rolling-window telemetry
+    setNum("tick_ema_ms",           static_cast<double>(net.emaMs));
+    setNum("tick_p95_recent_ms",    static_cast<double>(net.p95Ms));
+    setNum("effective_hz",          static_cast<double>(net.effectiveHz));
+    setNum("net_tick_rate",         static_cast<double>(net.netTickRate));
+    setNum("net_tick_mode",         static_cast<double>(net.netTickMode));
+    setNum("overload_level",        static_cast<double>(net.overload));
+    setNum("micro_flush_count",     static_cast<double>(net.microFlushCount));
+    setNum("micro_flush_inputs",    static_cast<double>(net.microFlushInputs));
+    setNum("micro_flush_coalesced", static_cast<double>(net.microFlushCoalesced));
     setNum("hardware_tier",         static_cast<double>(g_activeServerTier.load(std::memory_order_relaxed)));
     setNum("hw_cores",              static_cast<double>(g_hostCaps.logicalCores));
     setNum("hw_ram_mb",             static_cast<double>(g_hostCaps.totalRamMb));
@@ -1990,12 +2190,17 @@ int Lua_HyperCore_GetStats(void* L) {
 int Lua_HyperCore_ResetStats(void* /*L*/) {
     g_stats.Reset();
     GetAsyncSave().ResetTelemetry();
+    AcquireSRWLockExclusive(&g_tickWinLock);
+    g_tickWindow.Reset();
+    ReleaseSRWLockExclusive(&g_tickWinLock);
     return 0;
 }
 
 SRWLOCK  g_simTickLock         = SRWLOCK_INIT;
-uint32_t g_savedPre60NetRate   = 0; // saved before first 30->60 transition (0 = unset)
-bool     g_hasSavedPre60NetRate = false;
+// Dedicated lock for the NetworkTickRate policy state: ApplySimTickRate() calls
+// SyncServerNetworkTickRateForSimHz() while holding g_simTickLock, and SRWLOCK is
+// NOT recursive -> Sync must never acquire g_simTickLock itself.
+SRWLOCK  g_netTickPolicyLock   = SRWLOCK_INIT;
 
 bool PatchFloatProtected(float* ptr, float val) {
     if (!ptr) return false;
@@ -2021,36 +2226,77 @@ bool PatchDoubleProtected(double* ptr, double val) {
     return true;
 }
 
-void SyncServerNetworkTickRateForSimHz(int hz) {
-    if (!g_netMgrGlobalPtr || !g_fnSetNetTickRate) return;
+// Base-1: delegates the whole NetworkTickRate decision table to the pure, unit-tested
+// hc_net_tick::Decide() policy (native_plugin/net_tick_policy.h) and keeps the
+// pre-60Hz roll-back snapshot in a single persistent State under g_netTickPolicyLock.
+// The log line below is grepped by the live 60Hz suites -> format is FROZEN.
+bool SyncServerNetworkTickRateForSimHz(int hz) {
+    if (!g_netMgrGlobalPtr || !g_fnSetNetTickRate) return false;
     auto* netMgr = static_cast<uint8_t*>(*g_netMgrGlobalPtr);
-    if (!netMgr) return;
+    if (!netMgr) return false;
     void* replicaMgr = *reinterpret_cast<void**>(netMgr + 0x288);
-    if (!replicaMgr) return;
+    if (!replicaMgr) return false;
 
+    const hc_net_tick::Mode mode = hc_net_tick::ParseMode(g_cfg.net_tick_rate_30hz);
     const uint32_t curRate = *reinterpret_cast<uint32_t*>(netMgr + 0xD8);
-    uint32_t desiredRate = curRate;
-    if (hz == 60) {
-        // Snapshot pre-60Hz rate ONCE so switching 60 -> 30 restores exact vanilla/custom rate!
-        if (!g_hasSavedPre60NetRate) {
-            g_savedPre60NetRate = (curRate != 0) ? curRate : 15u;
-            g_hasSavedPre60NetRate = true;
-        }
-        // Default 15Hz -> upgrade to native 60Hz (U=60(1)) so server snapshots match 60Hz SimTick
-        // AND joining clients automatically disable RakNet download throttling (1000/60 <= 16.67ms -> D=0)!
-        // Respect explicit admin cluster.ini overrides (e.g., 20/30/60).
-        desiredRate = (curRate == 0 || curRate == 15) ? 60u : curRate;
-        g_netTickSynced60.store(true, std::memory_order_release);
-    } else {
-        desiredRate = g_hasSavedPre60NetRate ? g_savedPre60NetRate : ((curRate != 0) ? curRate : 15u);
-        g_hasSavedPre60NetRate = false;
-        g_savedPre60NetRate = 0;
-        g_netTickSynced60.store(false, std::memory_order_release);
+
+    hc_net_tick::Decision dec{};
+    {
+        AcquireSRWLockExclusive(&g_netTickPolicyLock);
+        dec = hc_net_tick::Decide(curRate, hz, mode, g_netTickPolicyState);
+        g_netTickPolicyState = dec.next;
+        ReleaseSRWLockExclusive(&g_netTickPolicyLock);
     }
-    g_fnSetNetTickRate(netMgr, desiredRate);
+
+    // Fail-closed: never write NetworkTickRate=0 (that disables snapshot pacing).
+    const uint32_t desiredRate = dec.desiredRate;
+    if (dec.shouldWrite && desiredRate == 0u) {
+        LogMsg("[SIMTICK] Refused NetworkTickRate=0 for %dHz SimTick (fail-closed)", hz);
+        return false;
+    }
+    // Always re-apply the desired rate (even when it equals the current one): the engine's
+    // SetNetworkTickRate also recomputes ReplicaManager3 ticks_per_snapshot from the CURRENT
+    // SimTick, which changes on every 30<->60 transition. Skipping the call left a stale
+    // ticks_per_snapshot (e.g. admin tick_rate=30 at 60Hz logged U=30(1) instead of U=30(2)).
+    if (dec.shouldWrite || mode == hc_net_tick::Mode::Fast30) {
+        g_fnSetNetTickRate(netMgr, desiredRate);
+    }
+    // Disabled mode leaves the engine rate untouched: report 60Hz as "handled" anyway so
+    // HookSimUpdate does not retry (and re-log) on every single tick.
+    const bool handled60 = (mode == hc_net_tick::Mode::Disabled) ? (hz == 60) : dec.synced60;
+    g_netTickSynced60.store(handled60, std::memory_order_release);
+
+    if (mode == hc_net_tick::Mode::Disabled) {
+        return true; // unmanaged: never touch, never log per tick
+    }
     const uint8_t ticksPerSnap = *(static_cast<uint8_t*>(replicaMgr) + 0x89D);
     LogMsg("[SIMTICK] Synced Server NetworkTickRate -> U=%u(%u) for %dHz SimTick",
            desiredRate, static_cast<unsigned>(ticksPerSnap), hz);
+    return true;
+}
+
+// Base-1: one-shot default-30Hz fast-dispatch upgrade, executed ON THE SIM THREAD from
+// HookSimUpdate (never inside DllMain / Loader Lock). Fires only when the ini mode is
+// Fast30, the active SimTick is 30 and the engine rate is still a vanilla default (0/15):
+// an explicit cluster.ini rate is never overwritten and an explicit
+// HyperCore_SetNetTickRateMode() call suppresses the upgrade.
+void MaybeUpgradeDefaultNetTickRateOnce() {
+    if (g_startupNet30Done.load(std::memory_order_acquire)) return;
+    if (hc_net_tick::ParseMode(g_cfg.net_tick_rate_30hz) != hc_net_tick::Mode::Fast30) {
+        g_startupNet30Done.store(true, std::memory_order_release);
+        return;
+    }
+    // 60Hz owns its own sync path (HookSimUpdate / ApplySimTickRate).
+    if (g_activeSimTickRate.load(std::memory_order_acquire) != 30) {
+        g_startupNet30Done.store(true, std::memory_order_release);
+        return;
+    }
+    // NetMgr not constructed yet -> retry next tick instead of burning the one-shot.
+    if (!g_netMgrGlobalPtr || !g_fnSetNetTickRate || !*g_netMgrGlobalPtr) return;
+
+    if (!SyncServerNetworkTickRateForSimHz(30)) return;
+    g_startupNet30Done.store(true, std::memory_order_release);
+    LogMsg("[SIMTICK] One-shot 30Hz fast-dispatch NetworkTickRate upgrade applied on sim thread");
 }
 
 bool ApplySimTickRate(int hz) {
@@ -2261,6 +2507,75 @@ int Lua_HyperCore_SetRpcChannelMasks(void* L) {
     const uint64_t srvHi = static_cast<uint64_t>(srv2);
     const uint64_t cliLo = static_cast<uint64_t>(cli0) | (static_cast<uint64_t>(cli1) << 32);
     g_rpcQos.SetMasks(srvLo, srvHi, cliLo, 0ULL);
+    g_lua.pushboolean(L, 1);
+    return 1;
+}
+
+// HyperCore_GetTelemetry() -> sim_hz, net_tick_rate, tick_ema_ms, tick_p95_recent_ms,
+//                             effective_hz, overload_level, micro_flush_count
+int Lua_HyperCore_GetTelemetry(void* L) {
+    if (!g_lua.pushnumber) return 0;
+    const auto s = SnapshotNetTelemetry();
+    g_lua.pushnumber(L, static_cast<double>(s.simHz));
+    g_lua.pushnumber(L, static_cast<double>(s.netTickRate));
+    g_lua.pushnumber(L, static_cast<double>(s.emaMs));
+    g_lua.pushnumber(L, static_cast<double>(s.p95Ms));
+    g_lua.pushnumber(L, static_cast<double>(s.effectiveHz));
+    g_lua.pushnumber(L, static_cast<double>(s.overload));
+    g_lua.pushnumber(L, static_cast<double>(s.microFlushCount));
+    return 7;
+}
+
+// HyperCore_SetInputFlushMasks(mLo,mHi,aLo,aHi,cLo,cHi,eLo,eHi) -> true
+// 4 categories x 2 x 32-bit halves (Lua 5.1 has no 64-bit integer). Each category
+// becomes ONE 64-bit RpcBitmask.lo word: (argLo | argHi << 32), because
+// RpcBitmask::Test() maps rpcId 1..63 to `lo` bit == rpcId and ids 64..127 to `hi`.
+// DST rpc ids are 1..~64, so `hi` stays 0. This matches server_mod/modmain.lua.
+int Lua_HyperCore_SetInputFlushMasks(void* L) {
+    if (!g_lua.tonumber || !g_lua.pushboolean) return 0;
+    const int nargs = g_lua.gettop ? g_lua.gettop(L) : 0;
+    double raw[8] = {};
+    for (int i = 0; i < 8; ++i) {
+        if (nargs >= i + 1) {
+            const double dv = g_lua.tonumber(L, i + 1);
+            raw[i] = (dv > 0.0) ? dv : 0.0; // fail-closed on negative / NaN
+        }
+    }
+    auto toU32 = [](double d) {
+        const double v = (d > 4294967295.0) ? 4294967295.0 : d;
+        return static_cast<uint64_t>(v);
+    };
+    hs_rpc_qos::InputFlushMasks masks{};
+    masks.Set(toU32(raw[0]) | (toU32(raw[1]) << 32), 0ULL,
+              toU32(raw[2]) | (toU32(raw[3]) << 32), 0ULL,
+              toU32(raw[4]) | (toU32(raw[5]) << 32), 0ULL,
+              toU32(raw[6]) | (toU32(raw[7]) << 32), 0ULL);
+    g_rpcQos.SetInputFlushMasks(masks);
+    LogMsg("[MICROFLUSH] Input flush masks set (movement=%d attack=%d cancel=%d equip=%d)",
+           masks.movement.IsEmpty() ? 0 : 1, masks.attack.IsEmpty() ? 0 : 1,
+           masks.actionCancel.IsEmpty() ? 0 : 1, masks.equip.IsEmpty() ? 0 : 1);
+    g_lua.pushboolean(L, 1);
+    return 1;
+}
+
+// HyperCore_SetNetTickRateMode(0|15|30) -> true when the mode value is valid
+int Lua_HyperCore_SetNetTickRateMode(void* L) {
+    if (!g_lua.pushboolean) return 0;
+    int want = 30;
+    if (g_lua.tonumber && (!g_lua.gettop || g_lua.gettop(L) >= 1)) {
+        want = static_cast<int>(g_lua.tonumber(L, 1));
+    }
+    if (want != 0 && want != 15 && want != 30) {
+        LogMsg("[SIMTICK] SetNetTickRateMode rejected invalid value %d (expected 0|15|30)", want);
+        g_lua.pushboolean(L, 0);
+        return 1;
+    }
+    g_cfg.net_tick_rate_30hz = want;
+    g_startupNet30Done.store(true, std::memory_order_release); // explicit choice wins
+    const int hz = g_activeSimTickRate.load(std::memory_order_acquire);
+    SyncServerNetworkTickRateForSimHz(hz);
+    LogMsg("[SIMTICK] NetTickRate mode -> %s (%d) applied for %dHz SimTick",
+           hc_net_tick::ModeName(hc_net_tick::ParseMode(want)), want, hz);
     g_lua.pushboolean(L, 1);
     return 1;
 }
@@ -2635,6 +2950,8 @@ void RegisterHyperCoreLuaGlobals(void* L) {
     const bool regGetSim   = (g_lua.pushnumber != nullptr);
     const bool regSetSim   = (g_lua.gettop != nullptr && g_lua.tonumber != nullptr && g_lua.pushboolean != nullptr);
     const bool regBlackbox = (g_lua.pushnumber != nullptr && g_lua.pushstring != nullptr);
+    const bool regTelemetry = (g_lua.pushnumber != nullptr);
+    const bool regInputFlush = (g_lua.tonumber != nullptr && g_lua.pushboolean != nullptr);
 
     if (regFastDump) regFn("HyperCore_FastDump",       &Lua_HyperCore_FastDump);
     if (regFastJson) {
@@ -2656,15 +2973,21 @@ void RegisterHyperCoreLuaGlobals(void* L) {
     if (regStats) {
         regFn("HyperCore_GetHardwareInfo", &Lua_HyperCore_GetHardwareInfo);
     }
+    if (regTelemetry) regFn("HyperCore_GetTelemetry", &Lua_HyperCore_GetTelemetry);
+    if (regInputFlush) {
+        regFn("HyperCore_SetInputFlushMasks",   &Lua_HyperCore_SetInputFlushMasks);
+        regFn("HyperCore_SetNetTickRateMode",   &Lua_HyperCore_SetNetTickRateMode);
+    }
     if (regBlackbox) {
         regFn("HyperCore_GetBlackbox",    &Lua_HyperCore_GetBlackbox);
         regFn("HyperCore_ExportBlackbox", &Lua_HyperCore_ExportBlackbox);
     }
     regFn("HyperCore_ClearBlackbox", &Lua_HyperCore_ClearBlackbox);
 
-    LogMsg("[LUA] Registered HyperCore APIs into Lua VM %p (fastDump=%d fastJson=%d stats=%d ver=%d getSim=%d setSim=%d sim=%dHz)",
+    LogMsg("[LUA] Registered HyperCore APIs into Lua VM %p (fastDump=%d fastJson=%d stats=%d ver=%d getSim=%d setSim=%d telem=%d flush=%d sim=%dHz)",
            L, regFastDump ? 1 : 0, regFastJson ? 1 : 0, regStats ? 1 : 0, regVersion ? 1 : 0,
-           regGetSim ? 1 : 0, regSetSim ? 1 : 0, g_activeSimTickRate.load(std::memory_order_relaxed));
+           regGetSim ? 1 : 0, regSetSim ? 1 : 0, regTelemetry ? 1 : 0, regInputFlush ? 1 : 0,
+           g_activeSimTickRate.load(std::memory_order_relaxed));
 }
 
 void HookLuaOpenLibs(void* L) {
@@ -2818,9 +3141,16 @@ uint8_t HookSimUpdate(void* sim, float dt, uint8_t flag) {
     if (!g_simStartedForGc.load(std::memory_order_relaxed)) {
         g_simStartedForGc.store(true, std::memory_order_release);
     }
+    // Base-1: tick sequence, exactly one increment per Simulation::Update (used for
+    // micro-flush same-tick coalescing).
+    g_tickSeq.fetch_add(1, std::memory_order_relaxed);
+
     if (g_activeSimTickRate.load(std::memory_order_relaxed) == 60 &&
         !g_netTickSynced60.load(std::memory_order_relaxed)) {
         SyncServerNetworkTickRateForSimHz(60);
+    } else {
+        // Base-1: one-shot 30Hz fast-dispatch NetworkTickRate upgrade (sim thread only).
+        MaybeUpgradeDefaultNetTickRateOnce();
     }
     g_stats.cur_tick_gc_us = 0;
     tl_tickProf = {};
@@ -2843,6 +3173,16 @@ uint8_t HookSimUpdate(void* sim, float dt, uint8_t flag) {
     const uint64_t budgetLimitUs = (simHz == 60) ? 16667ULL : 33333ULL;
     if (totalUs > budgetLimitUs) {
         g_stats.tick_overrun_count.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Base-2/4: push this tick's WORK duration (ms) and refresh the overload budget
+    // (1000 / sim_hz ms) so no reader can ever classify against a stale threshold.
+    {
+        const float tickMs = static_cast<float>(static_cast<double>(totalUs) * 0.001);
+        AcquireSRWLockExclusive(&g_tickWinLock);
+        g_tickWindow.Push(tickMs);
+        g_tickThresh = hc_telemetry::MakeThresholds(1000.0f / static_cast<float>(simHz > 0 ? simHz : 30));
+        ReleaseSRWLockExclusive(&g_tickWinLock);
     }
     uint64_t prevMax = g_stats.tick_us_max.load(std::memory_order_relaxed);
     while (totalUs > prevMax && !g_stats.tick_us_max.compare_exchange_weak(prevMax, totalUs)) {}
@@ -2879,6 +3219,7 @@ uint8_t HookSimUpdate(void* sim, float dt, uint8_t flag) {
     if (g_cfg.enable_profiler && g_cfg.log_interval_ticks > 0 &&
         (ticks % static_cast<uint64_t>(g_cfg.log_interval_ticks) == 0)) {
         LogTelemetrySummary("PROF");
+        if (g_cfg.enable_input_micro_flush) LogMicroFlushStats("PROF");
     }
     return ret;
 }
@@ -3085,17 +3426,28 @@ static void HookRpc4Call(void* thisPtr, const char* uniqueID, void* bitStream,
                          int priority, int reliability, uint8_t orderingChannel,
                          const void* systemIdentifier, uint8_t broadcast, uint8_t callLocally) {
     if (!g_origRpc4Call) return;
-    if (g_cfg.enable_rpc_qos &&
-        g_rpcQosActive.load(std::memory_order_acquire) &&
-        bitStream != nullptr) {
+    const bool qosOn   = g_cfg.enable_rpc_qos && g_rpcQosActive.load(std::memory_order_acquire);
+    const bool flushOn = g_cfg.enable_input_micro_flush && g_inputFlushActive.load(std::memory_order_acquire);
+    if (bitStream != nullptr && (qosOn || flushOn)) {
         const uint8_t* bs = static_cast<const uint8_t*>(bitStream);
         uint32_t bsBits = 0;
         const uint8_t* bsData = nullptr;
         std::memcpy(&bsBits, bs + 0x00, sizeof(bsBits));
         std::memcpy(&bsData, bs + 0x10, sizeof(bsData));
-        const auto cls = g_rpcQos.Classify(uniqueID, bsData, bsBits, priority, reliability, orderingChannel);
-        priority = cls.priority;
-        orderingChannel = cls.orderingChannel;
+
+        // Base-1+3: urgent Client->Server input -> REAL zero-wait RakNet send-buffer wake.
+        if (flushOn) {
+            const auto kind = g_rpcQos.ClassifyUrgentInput(uniqueID, bsData, bsBits);
+            if (g_rpcQos.NoteUrgentInput(kind, g_tickSeq.load(std::memory_order_relaxed))) {
+                RequestRakNetFlush();
+            }
+        }
+        // Module 9: the channel rewrite itself stays strictly gated by enable_rpc_qos.
+        if (qosOn) {
+            const auto cls = g_rpcQos.Classify(uniqueID, bsData, bsBits, priority, reliability, orderingChannel);
+            priority = cls.priority;
+            orderingChannel = cls.orderingChannel;
+        }
     }
     g_origRpc4Call(thisPtr, uniqueID, bitStream, priority, reliability, orderingChannel,
                    systemIdentifier, broadcast, callLocally);
@@ -3555,8 +3907,9 @@ DWORD WINAPI HttpMetricsThread(LPVOID) {
 
         double avg = 0, p95 = 0, p99 = 0;
         g_stats.ComputePercentiles(avg, p95, p99);
+        const auto net = SnapshotNetTelemetry();
 
-        char body[3072];
+        char body[3584];
         int blen = std::snprintf(body, sizeof(body),
             "{\"version\":\"DST-HyperCore-Server/1.6.0\","
             "\"sim_tick_rate\":%d,"
@@ -3577,7 +3930,10 @@ DWORD WINAPI HttpMetricsThread(LPVOID) {
             "\"fs_neg_hits\":%llu,\"fs_neg_misses\":%llu,"
             "\"async_save_enqueued\":%llu,\"async_save_committed\":%llu,\"async_save_bytes\":%llu,\"async_save_flushes\":%llu,\"async_save_errors\":%llu,"
             "\"deflate_calls\":%llu,\"deflate_main_calls\":%llu,\"deflate_us_sum\":%llu,\"deflate_in\":%llu,\"deflate_out\":%llu,"
-            "\"uncomp_calls\":%llu,\"uncomp_out_bytes\":%llu,\"uncomp_us_sum\":%llu,\"blackbox_spikes\":%llu}",
+            "\"uncomp_calls\":%llu,\"uncomp_out_bytes\":%llu,\"uncomp_us_sum\":%llu,"
+            "\"tick_ema_ms\":%.2f,\"tick_p95_recent_ms\":%.2f,\"effective_hz\":%.1f,"
+            "\"net_tick_rate\":%u,\"overload_level\":%d,\"micro_flush_count\":%llu,"
+            "\"blackbox_spikes\":%llu}",
             g_activeSimTickRate.load(std::memory_order_relaxed),
             static_cast<unsigned long long>(g_stats.ticks_total.load()), avg, p95, p99,
             static_cast<unsigned long long>(g_stats.tick_us_max.load()),
@@ -3636,6 +3992,9 @@ DWORD WINAPI HttpMetricsThread(LPVOID) {
             static_cast<unsigned long long>(g_stats.uncomp_calls.load()),
             static_cast<unsigned long long>(g_stats.uncomp_out_bytes.load()),
             static_cast<unsigned long long>(g_stats.uncomp_us_sum.load()),
+            static_cast<double>(net.emaMs), static_cast<double>(net.p95Ms), static_cast<double>(net.effectiveHz),
+            net.netTickRate, net.overload,
+            static_cast<unsigned long long>(net.microFlushCount),
             static_cast<unsigned long long>(g_blackboxTotalSpikes.load(std::memory_order_relaxed)));
         if (blen < 0) blen = 0;
         else if (blen >= static_cast<int>(sizeof(body))) blen = static_cast<int>(sizeof(body)) - 1;
@@ -4023,6 +4382,8 @@ void InitServerHooks() {
     if (FILE* f = _wfopen(g_logPath.c_str(), L"w")) std::fclose(f);
 
     LoadIniConfig();
+    // Base-1+3: arm the urgent-input classifier with the parsed micro-flush setting.
+    g_rpcQos.SetInputFlushEnabled(g_cfg.enable_input_micro_flush);
     g_hostCaps = hc_server_tier::ProbeHostCaps();
     ApplyServerHardwareTierLive(g_cfg.hardware_tier, false);
     LogMsg("=== DST HyperCore Server Native Engine v1.6.0 Boot (PID=%lu, outsideLoaderLock=%d) ===",
@@ -4034,6 +4395,10 @@ void InitServerHooks() {
            g_cfg.enable_fs_neg_cache, g_cfg.enable_async_save, g_cfg.enable_rpc_qos,
            g_cfg.enable_replica_fastpath, g_effectiveReplicaBudget.load(std::memory_order_relaxed),
            g_cfg.sim_tick_rate, g_cfg.enable_http_metrics);
+    LogMsg("Config[net]: net_tick_rate_30hz=%d(%s) input_micro_flush=%d",
+           g_cfg.net_tick_rate_30hz,
+           hc_net_tick::ModeName(hc_net_tick::ParseMode(g_cfg.net_tick_rate_30hz)),
+           g_cfg.enable_input_micro_flush ? 1 : 0);
 
     if (!InitTextSection() || !InitTrampolineSlab()) {
         LogMsg("[ERROR] Failed to initialize .text scanner or near-module trampoline slab!");
@@ -4404,31 +4769,42 @@ void InitServerHooks() {
     }
 
     // 10. RakNet Event-Driven Zero-Stall Wakeup (eliminates 0-10ms Server snapshot WaitOnEvent stall, 0% idle CPU)
-    if (g_cfg.enable_raknet_instant_wake) {
+    //     + Base-1+3 Input Micro-Flush wake-HANDLE capture on the very same verified site.
+    if (g_cfg.enable_raknet_instant_wake || g_cfg.enable_input_micro_flush) {
         uint8_t* pWake1 = FIND_AOB(kAobRakNetSendBufWake);
         uint8_t* pWake2 = FIND_AOB(kAobRakNetSendBufListWake);
         uint8_t* setEv1 = pWake1 ? ResolveRel32Call(pWake1 + 12) : nullptr;
         uint8_t* setEv2 = pWake2 ? ResolveRel32Call(pWake2 + 11) : nullptr;
-        if (pWake1 && pWake2 && setEv1 && setEv1 == setEv2) {
-            constexpr uint8_t kNop2[2]  = { 0x90, 0x90 };
-            constexpr uint8_t kOrig2[2] = { 0x75, 0x0C };
-            bool ok1 = RestoreHookBytes(pWake1 + 3, kNop2, 2);
-            bool ok2 = false;
-            bool rolledBack = true;
-            if (ok1) {
-                ok2 = RestoreHookBytes(pWake2 + 2, kNop2, 2);
-                if (!ok2) {
-                    // Paired rollback: never leave partial RakNet patch installed
-                    rolledBack = RestoreHookBytes(pWake1 + 3, kOrig2, 2);
+        if (g_cfg.enable_raknet_instant_wake) {
+            if (pWake1 && pWake2 && setEv1 && setEv1 == setEv2) {
+                constexpr uint8_t kNop2[2]  = { 0x90, 0x90 };
+                constexpr uint8_t kOrig2[2] = { 0x75, 0x0C };
+                bool ok1 = RestoreHookBytes(pWake1 + 3, kNop2, 2);
+                bool ok2 = false;
+                bool rolledBack = true;
+                if (ok1) {
+                    ok2 = RestoreHookBytes(pWake2 + 2, kNop2, 2);
+                    if (!ok2) {
+                        // Paired rollback: never leave partial RakNet patch installed
+                        rolledBack = RestoreHookBytes(pWake1 + 3, kOrig2, 2);
+                    }
                 }
+                LogMsg("[NET] RakNet Zero-Stall Event Wakeup @ (%p, %p, SetEvent=%p) -> %s",
+                       pWake1 + 3, pWake2 + 2, setEv1,
+                       (ok1 && ok2) ? "OK (0ms snapshot dispatch)"
+                                    : (rolledBack ? "FAIL (rolled back)" : "FAIL (CRITICAL: rollback failed!)"));
+            } else {
+                LogMsg("[NET] RakNet Zero-Stall skipped (Fail-Closed cross-check: p1=%p p2=%p ev1=%p ev2=%p)",
+                       pWake1, pWake2, setEv1, setEv2);
             }
-            LogMsg("[NET] RakNet Zero-Stall Event Wakeup @ (%p, %p, SetEvent=%p) -> %s",
-                   pWake1 + 3, pWake2 + 2, setEv1,
-                   (ok1 && ok2) ? "OK (0ms snapshot dispatch)"
-                                : (rolledBack ? "FAIL (rolled back)" : "FAIL (CRITICAL: rollback failed!)"));
-        } else {
-            LogMsg("[NET] RakNet Zero-Stall skipped (Fail-Closed cross-check: p1=%p p2=%p ev1=%p ev2=%p)",
-                   pWake1, pWake2, setEv1, setEv2);
+        }
+        // Base-1+3: capture the real RakNet send-buffer wake HANDLE (fail-closed no-op).
+        if (g_cfg.enable_input_micro_flush) {
+            const bool capOk = (pWake1 != nullptr) && (setEv1 != nullptr) &&
+                               InstallRakNetWakeCaptureRelay(pWake1 + 12, setEv1);
+            LogMsg("[MICROFLUSH] RakNet wake-handle capture @ %p (SetEvent wrapper=%p) -> %s",
+                   pWake1 ? static_cast<void*>(pWake1 + 12) : nullptr, static_cast<void*>(setEv1),
+                   capOk ? "OK (real KERNEL32 SetEvent on urgent input)" : "FAIL (fail-closed no-op)");
         }
     }
 
@@ -4491,13 +4867,19 @@ void InitServerHooks() {
         }
     }
 
-    // 13. Causal 3-Channel RakNet::RPC4 QoS Classifier
-    if (g_cfg.enable_rpc_qos) {
+    // 13. RakNet::RPC4::Call hook: Module 9 Causal QoS classifier + Base-1+3 Input
+    //     Micro-Flush. The hook installs when EITHER feature is on; the channel rewrite
+    //     itself stays strictly gated by enable_rpc_qos inside HookRpc4Call.
+    if (g_cfg.enable_rpc_qos || g_cfg.enable_input_micro_flush) {
         if (uint8_t* pRpc = FIND_AOB(kAobRpc4Call)) {
             bool ok = InstallHookOrdered(pRpc, reinterpret_cast<void*>(&HookRpc4Call), 14,
                                          reinterpret_cast<void**>(&g_origRpc4Call));
-            g_rpcQosActive.store(ok, std::memory_order_release);
+            g_rpcQosActive.store(ok && g_cfg.enable_rpc_qos, std::memory_order_release);
+            g_inputFlushActive.store(ok && g_cfg.enable_input_micro_flush, std::memory_order_release);
             LogMsg("[HOOK] RakNet::RPC4::Call CausalQoS @ %p -> %s", pRpc, ok ? "OK" : "FAIL");
+            LogMsg("[HOOK] RakNet::RPC4::Call InputMicroFlush @ %p -> %s (qos=%d microFlush=%d)",
+                   pRpc, ok ? "OK" : "FAIL",
+                   g_cfg.enable_rpc_qos ? 1 : 0, g_cfg.enable_input_micro_flush ? 1 : 0);
         }
     }
 

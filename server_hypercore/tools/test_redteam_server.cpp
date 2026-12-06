@@ -1,4 +1,19 @@
-// Standalone Red-Team Security & Correctness Test Suite for DST HyperCore Server v1.1.0
+// Standalone Red-Team Security & Correctness Test Suite for DST HyperCore Server v1.6.0
+//
+// BUILD (from tools/, MSYS-free zig toolchain; expand native_plugin/obj/ld_*.o explicitly):
+//   cd tools
+//   & "D:\环境\C++ 编译器\ziglang\zig.exe" c++ -target x86_64-windows-gnu -std=c++20 -O2 -DNDEBUG ^
+//       -I../native_plugin -I"../third_party/libdeflate-1.23" -I"../third_party/mimalloc-2.1.7/include" ^
+//       -o ../tmp/test_redteam_server.exe test_redteam_server.cpp ^
+//       ../native_plugin/obj/ld_adler32.o ../native_plugin/obj/ld_comp.o ../native_plugin/obj/ld_cpu.o ^
+//       ../native_plugin/obj/ld_decomp.o ../native_plugin/obj/ld_utils.o ../native_plugin/obj/ld_zcomp.o ^
+//       ../native_plugin/obj/ld_zdecomp.o ../native_plugin/obj/mimalloc_static.o ^
+//       -lws2_32 -lwinmm -ladvapi32 -lbcrypt -lpsapi
+//   (do NOT link native_plugin/obj/iphlpapi.o)
+// RUN (cwd MUST be tools/ — tests 23/27/28/29 read ../native_plugin and ../server_mod sources):
+//   cd tools ; ..\tmp\test_redteam_server.exe
+// Last stdout line must be: ALL 29 SERVER RED-TEAM REGRESSION TESTS PASSED!
+//
 // Tests FastDataDumper against:
 //   [1] Multi-branch cyclic tables (c.a = c; c.b = c) -> O(1) cycle_detected (stops 2^128 OOM)
 //   [2] Exponential shared non-cyclic DAG (2^25 leaves) -> node_limit_exceeded in milliseconds
@@ -19,6 +34,9 @@
 #include "../native_plugin/klei_save_codec.h"
 #include "../native_plugin/replica_fastpath.h"
 #include "../native_plugin/server_hardware_tier.h"
+#include "../native_plugin/net_tick_policy.h"
+#include "../native_plugin/net_telemetry.h"
+#include "../native_plugin/spatial_query_guard.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -219,31 +237,35 @@ static LuaApiTable MakeMockApi() {
     return api;
 }
 
-// Mirror the exact finite/bounds guard used in HookSpatialGridQuery
-static bool SpatialGuardAccepts(float x, float z, float radius,
-                                float gridMinX, float gridMinZ, float cellSize,
-                                int gridW, int gridH,
-                                int& x0, int& x1, int& z0, int& z1) {
-    if (!std::isfinite(x) || !std::isfinite(z) || !std::isfinite(radius) ||
-        radius < 0.0f || radius > 100000.0f) {
-        return false; // vanilla fallback
+// Directly exercise the production finite/radius guard shared with iphlpapi.cpp.
+static bool SpatialGuardAccepts(float x, float z, float radius) {
+    return hc_spatial::IsValidQuery(x, z, radius);
+}
+
+
+// Plain-text source loader used by the source-contract tests (27/28/29).
+// Paths are relative to cwd=tools/ (same convention as test 23).
+static std::string ReadSrcFile(const char* path) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) {
+        std::fprintf(stderr, "[FAIL] Cannot open source file for contract check: %s (cwd must be tools/)\n", path);
+        std::exit(1);
     }
-    if (gridW <= 0 || gridH <= 0 || cellSize <= 0.0f || !std::isfinite(cellSize)) {
-        return false;
+    std::string out;
+    char buf[8192];
+    while (size_t n = std::fread(buf, 1, sizeof(buf), f)) out.append(buf, n);
+    std::fclose(f);
+    CHECK(!out.empty());
+    return out;
+}
+
+static bool ContainsAll(const std::string& hay, std::initializer_list<const char*> needles) {
+    for (const char* nd : needles) {
+        if (hay.find(nd) == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] Missing source-contract token: %s\n", nd);
+            return false;
+        }
     }
-    double invCell = 1.0 / static_cast<double>(cellSize);
-    double dx0 = std::floor((static_cast<double>(x) - static_cast<double>(radius) - static_cast<double>(gridMinX)) * invCell);
-    double dx1 = std::floor((static_cast<double>(x) + static_cast<double>(radius) - static_cast<double>(gridMinX)) * invCell);
-    double dz0 = std::floor((static_cast<double>(z) - static_cast<double>(radius) - static_cast<double>(gridMinZ)) * invCell);
-    double dz1 = std::floor((static_cast<double>(z) + static_cast<double>(radius) - static_cast<double>(gridMinZ)) * invCell);
-    if (dx1 < 0.0 || dz1 < 0.0 || dx0 >= static_cast<double>(gridW) || dz0 >= static_cast<double>(gridH)) {
-        x0 = 1; x1 = 0; z0 = 1; z1 = 0; // legitimately outside grid
-        return true;
-    }
-    x0 = (dx0 < 0.0) ? 0 : static_cast<int>(dx0);
-    x1 = (dx1 >= static_cast<double>(gridW)) ? (gridW - 1) : static_cast<int>(dx1);
-    z0 = (dz0 < 0.0) ? 0 : static_cast<int>(dz0);
-    z1 = (dz1 >= static_cast<double>(gridH)) ? (gridH - 1) : static_cast<int>(dz1);
     return true;
 }
 
@@ -357,16 +379,16 @@ int main() {
         std::printf("[PASS] 5. NaN / +Inf / -Inf all rejected with Status::CorruptNumber\n");
     }
 
-    // [6] SpatialGrid math.huge / Inf / NaN / negative radius guard
+    // [6] SpatialGrid math.huge / Inf / NaN / negative radius guard (production helper)
     {
-        int x0 = -1, x1 = -1, z0 = -1, z1 = -1;
-        CHECK(!SpatialGuardAccepts(0.0f, 0.0f, std::numeric_limits<float>::infinity(), -1000, -1000, 8, 250, 250, x0, x1, z0, z1));
-        CHECK(!SpatialGuardAccepts(0.0f, 0.0f, std::numeric_limits<float>::quiet_NaN(), -1000, -1000, 8, 250, 250, x0, x1, z0, z1));
-        CHECK(!SpatialGuardAccepts(0.0f, 0.0f, -5.0f, -1000, -1000, 8, 250, 250, x0, x1, z0, z1));
-        CHECK(!SpatialGuardAccepts(0.0f, 0.0f, 200000.0f, -1000, -1000, 8, 250, 250, x0, x1, z0, z1));
-        CHECK(SpatialGuardAccepts(0.0f, 0.0f, 50000.0f, -1000, -1000, 8, 250, 250, x0, x1, z0, z1));
-        CHECK(x0 == 0 && x1 == 249 && z0 == 0 && z1 == 249);
-        std::printf("[PASS] 6. SpatialGrid math.huge/NaN/neg/huge-radius guards verified (clamped=%d..%d, %d..%d)\n", x0, x1, z0, z1);
+        CHECK(!SpatialGuardAccepts(0.0f, 0.0f, std::numeric_limits<float>::infinity()));
+        CHECK(!SpatialGuardAccepts(0.0f, 0.0f, std::numeric_limits<float>::quiet_NaN()));
+        CHECK(!SpatialGuardAccepts(std::numeric_limits<float>::infinity(), 0.0f, 1.0f));
+        CHECK(!SpatialGuardAccepts(0.0f, std::numeric_limits<float>::quiet_NaN(), 1.0f));
+        CHECK(!SpatialGuardAccepts(0.0f, 0.0f, -5.0f));
+        CHECK(!SpatialGuardAccepts(0.0f, 0.0f, 200000.0f));
+        CHECK(SpatialGuardAccepts(0.0f, 0.0f, 100000.0f));
+        std::printf("[PASS] 6. SpatialGrid production finite/radius guard verified\n");
     }
 
     buf.ShrinkIfLarge(0);
@@ -2145,6 +2167,632 @@ int main() {
         std::printf("[PASS] 23. Track 3B/3C Foreign Lua VM / LuaJIT2 Entry Probe & Windows/Linux Yield Contracts verified!\n");
     }
 
-    std::printf("ALL 23 SERVER RED-TEAM REGRESSION TESTS PASSED!\n");
+    // =========================================================================
+    // [24] Plan-A v2 Base-1: hc_net_tick net-tick-rate policy (Decide / ParseMode /
+    //      IsVanillaDefaultRate / synced60 flags / idempotency / 60<->30 restore)
+    // =========================================================================
+    {
+        using hc_net_tick::Mode;
+        using hc_net_tick::State;
+        using hc_net_tick::Decision;
+
+        // -- enum values are the raw ini contract (0 / 15 / 30)
+        CHECK(static_cast<int>(Mode::Disabled) == 0);
+        CHECK(static_cast<int>(Mode::Legacy15) == 15);
+        CHECK(static_cast<int>(Mode::Fast30)   == 30);
+
+        // -- ParseMode: <=0 Disabled, <=15 Legacy15, else Fast30
+        CHECK(hc_net_tick::ParseMode(0)   == Mode::Disabled);
+        CHECK(hc_net_tick::ParseMode(-1)  == Mode::Disabled);
+        CHECK(hc_net_tick::ParseMode(-99) == Mode::Disabled);
+        CHECK(hc_net_tick::ParseMode(1)   == Mode::Legacy15);
+        CHECK(hc_net_tick::ParseMode(14)  == Mode::Legacy15);
+        CHECK(hc_net_tick::ParseMode(15)  == Mode::Legacy15);
+        CHECK(hc_net_tick::ParseMode(16)  == Mode::Fast30);
+        CHECK(hc_net_tick::ParseMode(30)  == Mode::Fast30);
+        CHECK(hc_net_tick::ParseMode(99)  == Mode::Fast30);
+
+        // -- ModeName strings (used verbatim by logs / GetStats)
+        CHECK(std::strcmp(hc_net_tick::ModeName(Mode::Disabled), "disabled") == 0);
+        CHECK(std::strcmp(hc_net_tick::ModeName(Mode::Legacy15), "legacy15") == 0);
+        CHECK(std::strcmp(hc_net_tick::ModeName(Mode::Fast30),   "fast30")   == 0);
+
+        // -- IsVanillaDefaultRate: only 0 and 15 count as "not admin-customised"
+        CHECK(hc_net_tick::IsVanillaDefaultRate(0u));
+        CHECK(hc_net_tick::IsVanillaDefaultRate(15u));
+        CHECK(!hc_net_tick::IsVanillaDefaultRate(1u));
+        CHECK(!hc_net_tick::IsVanillaDefaultRate(20u));
+        CHECK(!hc_net_tick::IsVanillaDefaultRate(30u));
+        CHECK(!hc_net_tick::IsVanillaDefaultRate(60u));
+
+        const State fresh{};
+
+        // -- Vanilla 15Hz -> Fast30 dispatch upgrade
+        const Decision d15 = hc_net_tick::Decide(15u, 30, Mode::Fast30, fresh);
+        CHECK(d15.desiredRate == 30u && d15.shouldWrite && !d15.synced60);
+        CHECK(!d15.next.hasSavedPre60);
+
+        // -- 0 (vanilla "unmanaged") -> 30
+        const Decision d0 = hc_net_tick::Decide(0u, 30, Mode::Fast30, fresh);
+        CHECK(d0.desiredRate == 30u && d0.shouldWrite);
+
+        // -- Explicit admin custom 20Hz is NEVER overwritten at 30Hz sim
+        const Decision dCustom = hc_net_tick::Decide(20u, 30, Mode::Fast30, fresh);
+        CHECK(dCustom.desiredRate == 20u && !dCustom.shouldWrite);
+
+        // -- Custom 20 -> 60 is admin-recognised (no write) and remembered
+        const Decision dCustom60 = hc_net_tick::Decide(20u, 60, Mode::Fast30, fresh);
+        CHECK(dCustom60.desiredRate == 20u && !dCustom60.shouldWrite && dCustom60.synced60);
+        CHECK(dCustom60.next.hasSavedPre60 && dCustom60.next.savedPre60Rate == 20u);
+
+        // ... and 60 -> 30 restores the custom 20 (never coerced to 30/15)
+        const Decision dCustomBack = hc_net_tick::Decide(dCustom60.desiredRate, 30, Mode::Fast30, dCustom60.next);
+        CHECK(dCustomBack.desiredRate == 20u && !dCustomBack.shouldWrite && !dCustomBack.synced60);
+        CHECK(!dCustomBack.next.hasSavedPre60 && dCustomBack.next.savedPre60Rate == 0u);
+
+        // -- THE critical regression: vanilla 15 -> 60 -> 30 must land on FAST 30, never 15
+        const Decision v60 = hc_net_tick::Decide(15u, 60, Mode::Fast30, fresh);
+        CHECK(v60.desiredRate == 60u && v60.shouldWrite && v60.synced60);
+        CHECK(v60.next.hasSavedPre60 && v60.next.savedPre60Rate == 15u);
+        const Decision v60to30 = hc_net_tick::Decide(v60.desiredRate, 30, Mode::Fast30, v60.next);
+        CHECK(v60to30.desiredRate == 30u);
+        CHECK(v60to30.desiredRate != 15u);   // must NOT fall back to vanilla 15Hz
+        CHECK(v60to30.shouldWrite && !v60to30.synced60);
+        CHECK(!v60to30.next.hasSavedPre60);
+
+        // -- 30 -> 60 -> 30 on vanilla default is stable at 30 the whole way back
+        const Decision t60 = hc_net_tick::Decide(30u, 60, Mode::Fast30, fresh);
+        CHECK(t60.desiredRate == 30u && !t60.shouldWrite && t60.synced60);
+        const Decision t60to30 = hc_net_tick::Decide(t60.desiredRate, 30, Mode::Fast30, t60.next);
+        CHECK(t60to30.desiredRate == 30u && !t60to30.shouldWrite && !t60to30.synced60);
+
+        // -- INTEGRATION REGRESSION (found by the live headless 60Hz suite): after our OWN
+        //    Fast30 vanilla 15->30 upgrade, a 30->60 SimTick switch must STILL upgrade
+        //    snapshots to U=60. The managed 30 is not an admin cluster.ini value.
+        const Decision u30 = hc_net_tick::Decide(15u, 30, Mode::Fast30, fresh);
+        CHECK(u30.desiredRate == 30u && u30.shouldWrite && u30.next.fast30Applied);
+        const Decision u60 = hc_net_tick::Decide(u30.desiredRate, 60, Mode::Fast30, u30.next);
+        CHECK(u60.desiredRate == 60u && u60.shouldWrite && u60.synced60);
+        const Decision uBack = hc_net_tick::Decide(u60.desiredRate, 30, Mode::Fast30, u60.next);
+        CHECK(uBack.desiredRate == 30u && uBack.shouldWrite && uBack.next.fast30Applied);
+        // ... while an ADMIN-chosen 30 (fresh state, never upgraded by us) is preserved at 60Hz.
+        CHECK(!hc_net_tick::Decide(30u, 60, Mode::Fast30, fresh).shouldWrite);
+
+        // -- mode Disabled: never touch the net tick rate, preserve synced60 passthrough
+        const Decision dDis = hc_net_tick::Decide(15u, 60, Mode::Disabled, fresh);
+        CHECK(dDis.desiredRate == 15u && !dDis.shouldWrite && !dDis.synced60);
+        State latched{}; latched.synced60 = true;
+        const Decision dDis2 = hc_net_tick::Decide(15u, 30, Mode::Disabled, latched);
+        CHECK(dDis2.desiredRate == 15u && !dDis2.shouldWrite && dDis2.synced60);
+
+        // -- mode Legacy15: no 15->30 upgrade, but 60Hz sim still syncs to 60
+        const Decision dLegacy = hc_net_tick::Decide(15u, 30, Mode::Legacy15, fresh);
+        CHECK(dLegacy.desiredRate == 15u && !dLegacy.shouldWrite);
+        const Decision dLegacy60 = hc_net_tick::Decide(15u, 60, Mode::Legacy15, fresh);
+        CHECK(dLegacy60.desiredRate == 60u && dLegacy60.shouldWrite && dLegacy60.synced60);
+
+        // -- Idempotency: re-applying the produced state at the same simHz writes nothing
+        const Decision again = hc_net_tick::Decide(d15.desiredRate, 30, Mode::Fast30, d15.next);
+        CHECK(!again.shouldWrite);
+        const Decision again60 = hc_net_tick::Decide(v60.desiredRate, 60, Mode::Fast30, v60.next);
+        CHECK(!again60.shouldWrite && again60.synced60);
+
+        // -- Decide must be side-effect free (pure): feeding it must not mutate the input State
+        State pure{}; pure.savedPre60Rate = 7u; pure.hasSavedPre60 = true;
+        const State pureCopy = pure;
+        (void)hc_net_tick::Decide(7u, 30, Mode::Fast30, pure);
+        CHECK(pure.savedPre60Rate == pureCopy.savedPre60Rate && pure.hasSavedPre60 == pureCopy.hasSavedPre60);
+
+        std::printf("[PASS] 24. hc_net_tick policy matrix verified (ParseMode 0/15/30, vanilla 15->60->30==30 NOT 15, custom 20 preserved, Disabled/Legacy15 no-upgrade, idempotent)\n");
+    }
+
+    // =========================================================================
+    // [25] Plan-A v2 Base-1/3: RPC urgent-input micro-flush classification,
+    //      same-tick coalescing counters + RPC QoS Classify() regression
+    // =========================================================================
+    {
+        hs_rpc_qos::Classifier q;
+        using hs_rpc_qos::UrgentKind;
+
+        hs_rpc_qos::InputFlushMasks masks{};
+        CHECK(masks.Empty());  // zero-initialised -> empty
+
+        // movement {1,2} | attack {3} | actionCancel {4} | equip {5}
+        masks.Set((1ULL << 1) | (1ULL << 2), 0ULL,
+                  1ULL << 3, 0ULL,
+                  1ULL << 4, 0ULL,
+                  1ULL << 5, 0ULL);
+        CHECK(!masks.Empty());
+
+        // -- Disabled by default: nothing is ever classified urgent
+        CHECK(!q.InputFlushEnabled());
+        q.SetInputFlushMasks(masks);
+        uint8_t bsMove[4] = { 2, 0, 0, 0 };
+        CHECK(q.ClassifyUrgentInput("0", bsMove, 32u) == UrgentKind::None);
+
+        q.SetInputFlushEnabled(true);
+        CHECK(q.InputFlushEnabled());
+
+        // -- Per-category classification (rpcId = bsData[0] & 0x7F; high bit = tick flag)
+        uint8_t bsId1[4] = { 1, 0, 0, 0 };
+        uint8_t bsId2[4] = { static_cast<uint8_t>(0x80u | 2u), 0, 0, 0 }; // tick=1, id=2
+        uint8_t bsId3[4] = { 3, 0, 0, 0 };
+        uint8_t bsId4[4] = { 4, 0, 0, 0 };
+        uint8_t bsId5[4] = { 5, 0, 0, 0 };
+        uint8_t bsId6[4] = { 6, 0, 0, 0 }; // unmasked
+        CHECK(q.ClassifyUrgentInput("0", bsId1, 32u) == UrgentKind::Movement);
+        CHECK(q.ClassifyUrgentInput("0", bsId2, 32u) == UrgentKind::Movement);
+        CHECK(q.ClassifyUrgentInput("RPC", bsId3, 32u) == UrgentKind::Attack);
+        CHECK(q.ClassifyUrgentInput("0", bsId4, 32u) == UrgentKind::ActionCancel);
+        CHECK(q.ClassifyUrgentInput("0", bsId5, 32u) == UrgentKind::Equip);
+        CHECK(q.ClassifyUrgentInput("0", bsId6, 32u) == UrgentKind::None);
+
+        // -- Fail-closed guards: null slot, wrong slot, short bitstream, null data
+        CHECK(q.ClassifyUrgentInput(nullptr, bsId1, 32u) == UrgentKind::None);
+        CHECK(q.ClassifyUrgentInput("1", bsId1, 32u) == UrgentKind::None);
+        CHECK(q.ClassifyUrgentInput("2", bsId1, 32u) == UrgentKind::None);
+        CHECK(q.ClassifyUrgentInput("X", bsId1, 32u) == UrgentKind::None);
+        CHECK(q.ClassifyUrgentInput("", bsId1, 32u) == UrgentKind::None);
+        CHECK(q.ClassifyUrgentInput("0", bsId1, 7u) == UrgentKind::None);
+        CHECK(q.ClassifyUrgentInput("0", bsId1, 0u) == UrgentKind::None);
+        CHECK(q.ClassifyUrgentInput("0", nullptr, 32u) == UrgentKind::None);
+
+        // -- Classification alone must never bump flush counters
+        CHECK(q.MicroFlushCount() == 0u && q.MicroFlushCoalesced() == 0u);
+
+        // -- Same-tick coalescing: 10 urgent inputs in ONE tick -> exactly 1 flush, 9 coalesced
+        const uint64_t tick = 4242ULL;
+        for (int i = 0; i < 10; ++i) {
+            const UrgentKind kind = q.ClassifyUrgentInput("0", bsId1, 32u);
+            CHECK(kind == UrgentKind::Movement);
+            const bool flushed = q.NoteUrgentInput(kind, tick);
+            CHECK(flushed == (i == 0));   // only the first one actually wakes RakNet
+        }
+        CHECK(q.MicroFlushCount() == 1u);
+        CHECK(q.MicroFlushCoalesced() == 9u);
+        CHECK(q.MicroFlushInputs() == 10u);
+
+        // -- Cross-tick: a new tick always flushes again
+        CHECK(q.NoteUrgentInput(UrgentKind::Attack, tick + 1) == true);
+        CHECK(q.NoteUrgentInput(UrgentKind::Attack, tick + 1) == false); // coalesced in that tick
+        CHECK(q.MicroFlushCount() == 2u);
+        CHECK(q.MicroFlushCoalesced() == 10u);
+        CHECK(q.MicroFlushInputs() == 12u);
+
+        // -- kind == None is rejected and counts nothing
+        const uint64_t beforeFlush = q.MicroFlushCount();
+        const uint64_t beforeInputs = q.MicroFlushInputs();
+        const uint64_t beforeCoal = q.MicroFlushCoalesced();
+        CHECK(q.NoteUrgentInput(UrgentKind::None, tick + 99) == false);
+        CHECK(q.MicroFlushCount() == beforeFlush);
+        CHECK(q.MicroFlushInputs() == beforeInputs);
+        CHECK(q.MicroFlushCoalesced() == beforeCoal);
+
+        // -- Disabled classifier counts nothing at all (fail-closed)
+        hs_rpc_qos::Classifier qOff;
+        qOff.SetInputFlushMasks(masks);
+        CHECK(!qOff.NoteUrgentInput(UrgentKind::Movement, 1ULL));
+        CHECK(qOff.MicroFlushCount() == 0u && qOff.MicroFlushInputs() == 0u && qOff.MicroFlushCoalesced() == 0u);
+        CHECK(qOff.ClassifyUrgentInput("0", bsId1, 32u) == UrgentKind::None);
+
+        // -- QoS Classify() regression: enabling micro-flush must NOT change channel routing
+        hs_rpc_qos::Classifier qa, qb;   // qa = plain, qb = micro-flush enabled
+        const uint64_t srvLo  = (1ULL << 27);                                  // RPC 27 -> social
+        const uint64_t cliLo  = (1ULL << 1) | (1ULL << 8);
+        qa.SetMasks(srvLo, 0ULL, cliLo, 0ULL);
+        qb.SetMasks(srvLo, 0ULL, cliLo, 0ULL);
+        qb.SetInputFlushMasks(masks);
+        qb.SetInputFlushEnabled(true);
+
+        uint8_t bsSocial[4] = { static_cast<uint8_t>(0x80u | 27u), 0, 0, 0 };
+        uint8_t bsAttackRpc[4] = { static_cast<uint8_t>(0x80u | 4u), 0, 0, 0 };
+        uint8_t bsChat[4] = { static_cast<uint8_t>(0x80u | 8u), 0, 0, 0 };
+        uint8_t bsMod[4] = { 0x11, 0x22, 0x33, 0x44 };
+
+        const auto a0 = qa.Classify("0", bsAttackRpc, 32u, 1, 3, 0);
+        const auto b0 = qb.Classify("0", bsAttackRpc, 32u, 1, 3, 0);
+        CHECK(a0.priority == b0.priority && a0.orderingChannel == b0.orderingChannel &&
+              a0.promotedImmediate == b0.promotedImmediate && a0.movedOffCh0 == b0.movedOffCh0);
+        CHECK(b0.priority == 0 && b0.orderingChannel == 0 && b0.promotedImmediate && !b0.movedOffCh0);
+
+        const auto a1 = qa.Classify("0", bsSocial, 32u, 1, 3, 0);
+        const auto b1 = qb.Classify("0", bsSocial, 32u, 1, 3, 0);
+        CHECK(a1.priority == b1.priority && a1.orderingChannel == b1.orderingChannel &&
+              a1.movedOffCh0 == b1.movedOffCh0);
+        CHECK(b1.priority == 1 && b1.orderingChannel == 1 && b1.movedOffCh0);
+
+        const auto a2 = qa.Classify("2", bsChat, 32u, 1, 3, 0);
+        const auto b2 = qb.Classify("2", bsChat, 32u, 1, 3, 0);
+        CHECK(a2.priority == b2.priority && a2.orderingChannel == b2.orderingChannel && b2.movedOffCh0);
+        CHECK(b2.priority == 2 && b2.orderingChannel == 2);
+
+        const auto a3 = qa.Classify("1", bsMod, 128u, 1, 3, 0);
+        const auto b3 = qb.Classify("1", bsMod, 128u, 1, 3, 0);
+        CHECK(a3.priority == b3.priority && a3.orderingChannel == b3.orderingChannel);
+
+        // Fail-closed QoS passthrough is untouched by micro-flush too
+        const auto a4 = qa.Classify("X", bsAttackRpc, 32u, 1, 3, 0);
+        const auto b4 = qb.Classify("X", bsAttackRpc, 32u, 1, 3, 0);
+        CHECK(b4.priority == 1 && b4.orderingChannel == 0 && !b4.promotedImmediate && !b4.movedOffCh0);
+        CHECK(a4.priority == b4.priority && a4.orderingChannel == b4.orderingChannel);
+        CHECK(qb.ImmCount() == qa.ImmCount() && qb.OffCh0Count() == qa.OffCh0Count() &&
+              qb.TotalCalls() == qa.TotalCalls());
+
+        std::printf("[PASS] 25. RPC micro-flush classify (movement/attack/cancel/equip) + 10-input same-tick coalescing (1 flush/9 coalesced) + QoS Classify regression verified\n");
+    }
+
+    // =========================================================================
+    // [26] Plan-A v2 Base-2/4: hc_telemetry TickWindow EMA / P95 / EffectiveHz /
+    //      Classify thresholds / Reset / empty-window zero contract
+    // =========================================================================
+    {
+        using hc_telemetry::TickWindow;
+        using hc_telemetry::kGreen;
+        using hc_telemetry::kYellow;
+        using hc_telemetry::kRed;
+
+        CHECK(TickWindow::kCapacity == 64);
+        CHECK(std::fabs(TickWindow::kEmaAlpha - 0.2f) < 1e-6f);
+
+        // -- Thresholds: warn 0.87b / p95warn 0.96b / red 1.20b / p95red 1.44b for a 60Hz budget
+        const auto th = hc_telemetry::MakeThresholds(16.666667f);
+        CHECK(std::fabs(th.ema_warn_ms - 14.5f) < 0.05f);
+        CHECK(std::fabs(th.p95_warn_ms - 16.0f) < 0.05f);
+        CHECK(std::fabs(th.ema_red_ms  - 20.0f) < 0.05f);
+        CHECK(std::fabs(th.p95_red_ms  - 24.0f) < 0.05f);
+        // 30Hz budget (33.33ms) scales linearly
+        const auto th30 = hc_telemetry::MakeThresholds(1000.0f / 30.0f);
+        CHECK(std::fabs(th30.ema_warn_ms - 29.0f) < 0.1f);
+        CHECK(std::fabs(th30.ema_red_ms  - 40.0f) < 0.1f);
+
+        // -- Empty window: all zero, classify == green (no NaN, no div-by-zero)
+        TickWindow w;
+        CHECK(w.Count() == 0);
+        CHECK(w.EmaMs() == 0.0f && w.P95Ms() == 0.0f && w.EffectiveHz() == 0.0f);
+        CHECK(w.Classify(th) == kGreen);
+
+        // -- Steady 33.333ms stream -> 30Hz effective, P95 ~= 33.3ms, EMA converges
+        for (int i = 0; i < TickWindow::kCapacity; ++i) w.Push(1000.0f / 30.0f);
+        CHECK(w.Count() == TickWindow::kCapacity);
+        CHECK(std::fabs(w.EffectiveHz() - 30.0f) < 0.3f);          // 1% band
+        CHECK(std::fabs(w.P95Ms() - (1000.0f / 30.0f)) < 0.5f);
+        CHECK(std::fabs(w.EmaMs() - (1000.0f / 30.0f)) < 0.2f);
+        // A tick sitting exactly AT budget is already past the 87% warn line -> yellow (never green)
+        CHECK(w.Classify(th30) == hc_telemetry::kYellow);
+        // Comfortably under the 87% warn line on the same 30Hz budget -> green
+        TickWindow wFast30;
+        for (int i = 0; i < TickWindow::kCapacity; ++i) wFast30.Push(25.0f);
+        CHECK(wFast30.Classify(th30) == kGreen);
+
+        // -- Steady 16.667ms stream -> ~60Hz effective
+        TickWindow w60;
+        for (int i = 0; i < TickWindow::kCapacity; ++i) w60.Push(1000.0f / 60.0f);
+        CHECK(std::fabs(w60.EffectiveHz() - 60.0f) < 0.6f);
+        CHECK(std::fabs(w60.P95Ms() - (1000.0f / 60.0f)) < 0.5f);
+
+        // -- Reset() clears everything back to the empty contract
+        w60.Reset();
+        CHECK(w60.Count() == 0);
+        CHECK(w60.EmaMs() == 0.0f && w60.P95Ms() == 0.0f && w60.EffectiveHz() == 0.0f);
+        CHECK(w60.Classify(th) == kGreen);
+
+        // -- Classify band checks on a 60Hz budget: 5ms green / 15ms yellow / 25ms red
+        auto steadyClassify = [&](float ms) {
+            TickWindow tw;
+            for (int i = 0; i < TickWindow::kCapacity; ++i) tw.Push(ms);
+            return tw.Classify(th);
+        };
+        CHECK(steadyClassify(5.0f)   == kGreen);
+        CHECK(steadyClassify(14.0f)  == kGreen);
+        CHECK(steadyClassify(15.0f)  == kYellow);
+        CHECK(steadyClassify(17.0f)  == kYellow);   // p95 17 > p95warn 16
+        CHECK(steadyClassify(21.0f)  == kRed);      // ema 21 > red 20
+        CHECK(steadyClassify(25.0f)  == kRed);
+
+        // -- Ring buffer keeps only the newest kCapacity samples (no unbounded growth)
+        TickWindow wring;
+        for (int i = 0; i < TickWindow::kCapacity; ++i) wring.Push(50.0f);  // old, slow ticks
+        for (int i = 0; i < TickWindow::kCapacity; ++i) wring.Push(10.0f);  // newest, fast ticks
+        CHECK(wring.Count() == TickWindow::kCapacity);
+        CHECK(wring.P95Ms() < 11.0f);                       // old 50ms samples evicted
+        CHECK(std::fabs(wring.EffectiveHz() - 100.0f) < 1.5f);
+
+        // -- Extreme / hostile floats must never produce NaN Hz
+        TickWindow wbad;
+        wbad.Push(0.0f);
+        CHECK(wbad.Count() == 1);
+        CHECK(wbad.EffectiveHz() == 0.0f);                  // mean<=0 -> 0, never Inf/NaN
+        wbad.Reset();
+
+        std::printf("[PASS] 26. hc_telemetry TickWindow verified (empty zeros, 33.3ms->30Hz, 16.7ms->60Hz, thresholds {%.2f,%.2f,%.2f,%.2f}, green/yellow/red bands, ring eviction, reset)\n",
+                    th.ema_warn_ms, th.p95_warn_ms, th.ema_red_ms, th.p95_red_ms);
+    }
+
+    // =========================================================================
+    // [27] Plan-A v2: ApplySimTickRate 60<->30 elastic idempotency at policy level
+    //      + source-contract assertions on iphlpapi.cpp
+    // =========================================================================
+    {
+        using hc_net_tick::Mode;
+        using hc_net_tick::State;
+
+        // -- Elastic sequence driven exactly like ApplySimTickRate does: one persistent State,
+        //    Decide(curRate, simHz, mode, state), then apply desiredRate when shouldWrite.
+        State st{};
+        uint32_t netRate = 15u;   // vanilla default net tick rate
+
+        // Startup one-shot 30Hz upgrade: 15 -> 30 (Base-1 default dispatch speed)
+        auto d = hc_net_tick::Decide(netRate, 30, Mode::Fast30, st);
+        CHECK(d.shouldWrite && d.desiredRate == 30u);
+        netRate = d.desiredRate; st = d.next;
+
+        // Steady 30Hz: no further writes (idempotent)
+        d = hc_net_tick::Decide(netRate, 30, Mode::Fast30, st);
+        CHECK(!d.shouldWrite && d.desiredRate == 30u);
+        netRate = d.desiredRate; st = d.next;
+
+        // Elastic UP from a vanilla 15Hz net rate (boot straight into 60Hz sim): 15 -> 60
+        State boot60{};
+        auto b60 = hc_net_tick::Decide(15u, 60, Mode::Fast30, boot60);
+        CHECK(b60.shouldWrite && b60.desiredRate == 60u && b60.synced60);
+        CHECK(b60.next.hasSavedPre60 && b60.next.savedPre60Rate == 15u);
+
+        // Second 60Hz tick: idempotent, no rewrite
+        auto b60b = hc_net_tick::Decide(b60.desiredRate, 60, Mode::Fast30, b60.next);
+        CHECK(!b60b.shouldWrite && b60b.desiredRate == 60u && b60b.synced60);
+
+        // Elastic DOWN: 60 -> 30 restores FAST 30 (never vanilla 15)
+        auto down = hc_net_tick::Decide(b60b.desiredRate, 30, Mode::Fast30, b60b.next);
+        CHECK(down.shouldWrite && down.desiredRate == 30u && down.desiredRate != 15u && !down.synced60);
+        CHECK(!down.next.hasSavedPre60);
+
+        // Second 30Hz tick after the downgrade: idempotent again (no oscillation / no flip-flop)
+        auto down2 = hc_net_tick::Decide(down.desiredRate, 30, Mode::Fast30, down.next);
+        CHECK(!down2.shouldWrite && down2.desiredRate == 30u);
+
+        // Plan-A integration semantics (revised after the live headless 60Hz suite caught the
+        // regression): a 30Hz rate that WE upgraded (fast30Applied) is NOT an explicit admin
+        // value, so a later 60Hz SimTick MUST upgrade snapshots to U=60 (otherwise 60Hz
+        // clients receive 30Hz snapshots = slow motion). An admin cluster.ini tick_rate=30
+        // (fresh state, never upgraded by us) is still preserved verbatim at 60Hz.
+        auto up30to60 = hc_net_tick::Decide(30u, 60, Mode::Fast30, down2.next);
+        CHECK(up30to60.desiredRate == 60u && up30to60.shouldWrite && up30to60.synced60);
+        // ... and going back to 30Hz restores our managed FAST 30 again
+        auto back30 = hc_net_tick::Decide(up30to60.desiredRate, 30, Mode::Fast30, up30to60.next);
+        CHECK(back30.desiredRate == 30u && back30.shouldWrite && back30.next.fast30Applied);
+        // Explicit admin 30 (never touched by our 15->30 upgrade) is preserved at 60Hz
+        const State admin30{};
+        auto a30 = hc_net_tick::Decide(30u, 60, Mode::Fast30, admin30);
+        CHECK(a30.desiredRate == 30u && !a30.shouldWrite && !a30.next.fast30Applied);
+
+        // -- Admin custom 20Hz survives a full 60Hz excursion untouched
+        State cst{}; uint32_t customRate = 20u;
+        auto c1 = hc_net_tick::Decide(customRate, 60, Mode::Fast30, cst);
+        CHECK(!c1.shouldWrite && c1.desiredRate == 20u);
+        customRate = c1.desiredRate;
+        auto c2 = hc_net_tick::Decide(customRate, 30, Mode::Fast30, c1.next);
+        CHECK(c2.desiredRate == 20u && !c2.shouldWrite);
+
+        // -- Source contracts on the real Win native engine (cwd = tools/)
+        const std::string iphlp = ReadSrcFile("../native_plugin/iphlpapi.cpp");
+        CHECK(ContainsAll(iphlp, {
+            "g_simTickLock",              // SRWLOCK-guarded tick rate transitions
+            "SRWLOCK",
+            "AcquireSRWLockExclusive",
+            "ReleaseSRWLockExclusive",
+            "rollbackAll",                // transactional rollback on partial failure
+            "g_activeSimTickRate",        // single source of truth for active sim hz
+            "ApplySimTickRate",
+            "SyncServerNetworkTickRateForSimHz",
+            "hc_net_tick::Decide",        // policy delegated to the new header
+            "hc_net_tick::ParseMode",
+            "net_tick_rate_30hz",
+            "enable_input_micro_flush",
+            "RequestRakNetFlush",
+            "[SIMTICK] Synced Server NetworkTickRate -> U=%u(%u) for %dHz SimTick",  // log format preserved
+            "SetNetworkTickRate",
+        }));
+        // The 60<->30 path must be idempotent: no double-apply of the same hz
+        CHECK(iphlp.find("prevHz") != std::string::npos);
+        // Startup default-30Hz upgrade must live on the sim thread, never inside DllMain
+        CHECK(iphlp.find("HookSimUpdate") != std::string::npos);
+
+        std::printf("[PASS] 27. ApplySimTickRate 60<->30 elastic idempotency + iphlpapi.cpp source contracts (SRWLOCK/rollbackAll/Decide/SIMTICK log/RequestRakNetFlush) verified\n");
+    }
+
+    // =========================================================================
+    // [28] Plan-A v2 Base-1: native_plugin/dst_hypercore.ini default contract
+    //      (new keys + every pre-existing key preserved, read from disk)
+    // =========================================================================
+    {
+        const std::string ini = ReadSrcFile("../native_plugin/dst_hypercore.ini");
+
+        auto IniValueOf = [&](const char* key) -> std::string {
+            const std::string needle = std::string("\n") + key;
+            size_t p = ini.find(needle);
+            if (p == std::string::npos) return std::string();
+            if (p == 0) {
+                p = ini.find(key);
+            } else {
+                p += 1;
+            }
+            size_t eq = ini.find('=', p);
+            if (eq == std::string::npos) return std::string();
+            size_t eol = ini.find('\n', eq);
+            std::string v = ini.substr(eq + 1, (eol == std::string::npos ? ini.size() : eol) - (eq + 1));
+            // trim spaces / CR / comments
+            size_t h = v.find_first_not_of(" \t\r");
+            if (h == std::string::npos) return std::string();
+            v = v.substr(h);
+            size_t cm = v.find_first_of("#;");
+            if (cm != std::string::npos) v = v.substr(0, cm);
+            size_t t = v.find_last_not_of(" \t\r");
+            if (t == std::string::npos) return std::string();
+            return v.substr(0, t + 1);
+        };
+
+        // -- NEW Base-1 keys with the frozen defaults
+        CHECK(IniValueOf("net_tick_rate_30hz") == "30");
+        CHECK(IniValueOf("enable_input_micro_flush") == "1");
+        // ... and the new keys must be documented (Chinese + English comment block)
+        CHECK(ContainsAll(ini, { "net_tick_rate_30hz", "enable_input_micro_flush" }));
+        {
+            const size_t p = ini.find("net_tick_rate_30hz");
+            CHECK(p != std::string::npos);
+            const std::string around = ini.substr(p > 400 ? p - 400 : 0, 900);
+            CHECK(around.find("#") != std::string::npos);           // has an explanatory comment
+        }
+
+        // -- Every PRE-EXISTING key must still be present with its original default
+        const std::pair<const char*, const char*> legacyKeys[] = {
+            { "hardware_tier",             "balanced" },
+            { "enable_profiler",           "1" },
+            { "log_interval_ticks",        "300" },
+            { "enable_mimalloc",           "1" },
+            { "enable_spatial_zerocopy",   "1" },
+            { "enable_adaptive_gc",        "1" },
+            { "enable_anti_stw_gc",        "1" },
+            { "gc_spare_target_ms",        "28.0" },
+            { "gc_calm_max_ms",            "4.0" },
+            { "gc_busy_min_ms",            "0.4" },
+            { "gc_emergency_add_mb",       "256" },
+            { "enable_libdeflate",         "1" },
+            { "libdeflate_level",          "5" },
+            { "enable_fast_load",          "1" },
+            { "enable_fast_dumper",        "1" },
+            { "enable_timer_boost",        "1" },
+            { "enable_http_metrics",       "0" },
+            { "http_port",                 "7869" },
+            { "enable_blackbox",           "1" },
+            { "blackbox_threshold_ms",     "0" },
+            { "sim_tick_rate",             "30" },
+            { "enable_raknet_instant_wake","1" },
+            { "enable_fast_astar",         "1" },
+            { "enable_fs_neg_cache",       "1" },
+            { "enable_async_save",         "1" },
+            { "enable_rpc_qos",            "1" },
+            { "enable_replica_fastpath",   "1" },
+            { "replica_construct_budget",  "auto" },
+        };
+        for (const auto& kv : legacyKeys) {
+            const std::string got = IniValueOf(kv.first);
+            if (got != kv.second) {
+                std::fprintf(stderr, "[FAIL] ini key %s expected '%s' got '%s'\n", kv.first, kv.second, got.c_str());
+            }
+            CHECK(got == kv.second);
+        }
+
+        std::printf("[PASS] 28. dst_hypercore.ini contract verified (net_tick_rate_30hz=30, enable_input_micro_flush=1, %zu legacy keys unchanged)\n",
+                    sizeof(legacyKeys) / sizeof(legacyKeys[0]));
+    }
+
+    // =========================================================================
+    // [29] Plan-A v2 source contracts: new Lua APIs, telemetry stat keys,
+    //      micro-flush symbols, HyperCoreProto RPC names, mod options
+    // =========================================================================
+    {
+        const std::string iphlp = ReadSrcFile("../native_plugin/iphlpapi.cpp");
+        const std::string modmain = ReadSrcFile("../server_mod/modmain.lua");
+        const std::string modinfo = ReadSrcFile("../server_mod/modinfo.lua");
+
+        // -- Native Lua APIs (Win engine)
+        CHECK(ContainsAll(iphlp, {
+            "HyperCore_GetTelemetry",
+            "HyperCore_SetInputFlushMasks",
+            "HyperCore_SetNetTickRateMode",
+        }));
+
+        // -- HyperCore_GetStats() must expose the 9 new telemetry keys
+        CHECK(ContainsAll(iphlp, {
+            "tick_ema_ms",
+            "tick_p95_recent_ms",
+            "effective_hz",
+            "net_tick_rate",
+            "net_tick_mode",
+            "overload_level",
+            "micro_flush_count",
+            "micro_flush_inputs",
+            "micro_flush_coalesced",
+        }));
+
+        // -- Micro-flush plumbing symbols
+        CHECK(ContainsAll(iphlp, {
+            "ClassifyUrgentInput",
+            "NoteUrgentInput",
+            "SetInputFlushMasks",
+            "InputFlushMasks",
+            "RequestRakNetFlush",
+            "MicroFlushCount",
+            "MicroFlushCoalesced",
+        }));
+        // The real zero-wait wake must go through a captured SetEvent handle (fail-closed no-op otherwise)
+        CHECK(ContainsAll(iphlp, { "SetEvent" }));
+        CHECK(iphlp.find("kAobRakNetSendBufWake") != std::string::npos);
+
+        // -- Lua 8-arg -> 64-bit RpcBitmask packing drift guard: ids 32..63 arrive in the
+        //    second half-word and MUST be shifted into the SAME category's `lo` word
+        //    (RpcBitmask::hi means ids 64..127, so writing them into `hi` silently drops
+        //    every StopWalking/StopControl-class urgent RPC). This exact regression was
+        //    caught during Plan-A integration; keep the packed form pinned.
+        CHECK(ContainsAll(iphlp, {
+            "toU32(raw[0]) | (toU32(raw[1]) << 32), 0ULL",
+            "toU32(raw[2]) | (toU32(raw[3]) << 32), 0ULL",
+            "toU32(raw[4]) | (toU32(raw[5]) << 32), 0ULL",
+            "toU32(raw[6]) | (toU32(raw[7]) << 32), 0ULL",
+        }));
+
+        // -- HTTP metrics JSON carries the 6 telemetry fields
+        CHECK(ContainsAll(iphlp, { "tick_p95_recent_ms", "overload_level" }));
+
+        // -- Server mod: HyperCoreProto protocol + elastic 60Hz state machine + console commands
+        CHECK(ContainsAll(modmain, {
+            "HyperCoreProto",
+            "ServerTelemetry",
+            "ClientHello",
+            "ClientAck",
+            "SimTickRate",
+            "HyperCore_Sim60Step",
+            "c_hyper60",
+            "HyperCore_SetNetTickRateMode",
+            "HyperCore_SetInputFlushMasks",
+            "HyperCore_GetTelemetry",
+            "opt_net30",
+            "opt_sim60_policy",
+            "opt_telemetry_broadcast",
+        }));
+        // Micro-flush / elastic sections in c_hyperstats
+        CHECK(ContainsAll(modmain, { "[ELASTIC60]", "[NET30]", "[MICROFLUSH]" }));
+        // Elastic policy strings
+        CHECK(ContainsAll(modmain, { "auto", "overload", "force" }));
+
+        // -- modinfo: DNH repo + the 3 new configuration options
+        CHECK(ContainsAll(modinfo, {
+            "dnh_github = \"wangxu1428/DST-HyperCore-Server\"",
+            "dnh_github_asset = \"iphlpapi.dll\"",
+            "opt_net30",
+            "opt_sim60_policy",
+            "opt_telemetry_broadcast",
+        }));
+        // Pre-existing options must survive untouched
+        CHECK(ContainsAll(modinfo, {
+            "opt_fast_dumper",
+            "opt_merm_retarget",
+            "opt_staggered_wake",
+            "opt_lazy_perishable",
+            "opt_offline_autostack",
+            "opt_wild_beefalo_cap",
+            "opt_sim_60hz",
+            "opt_replica_pacing",
+            "hardware_tier",
+        }));
+        // Bare sandbox: no forbidden globals referenced in modinfo.lua
+        CHECK(modinfo.find("pairs(") == std::string::npos);
+        CHECK(modinfo.find("ipairs(") == std::string::npos);
+        CHECK(modinfo.find("tostring(") == std::string::npos);
+
+        std::printf("[PASS] 29. Source contracts verified (GetTelemetry/SetInputFlushMasks/SetNetTickRateMode + 9 stat keys + micro-flush symbols + HyperCoreProto SimTickRate/ServerTelemetry/ClientHello/ClientAck/Sim60Step + dnh_github + 3 new options)\n");
+    }
+
+    std::printf("ALL 29 SERVER RED-TEAM REGRESSION TESTS PASSED!\n");
     return 0;
 }

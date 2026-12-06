@@ -5,7 +5,6 @@ pure-UCRT imports, and strict non-server process isolation.
 """
 import ctypes
 import glob
-import os
 from pathlib import Path
 import pefile
 
@@ -13,10 +12,8 @@ ROOT = Path(__file__).resolve().parent.parent
 NP_DIR = ROOT / "native_plugin"
 DLL_PATH = str(NP_DIR / "iphlpapi.dll")
 
-# Clean any leftover log files before test
-for p in glob.glob(str(NP_DIR / "dst_hypercore*.log")):
-    os.remove(p)
-
+# Preserve existing diagnostics and compare against this run's baseline.
+logs_before = set(glob.glob(str(NP_DIR / "dst_hypercore*.log")))
 # 0. PE Static Inspection: exports, imports, SEH .pdata, zero ordinal pinning
 pe = pefile.PE(DLL_PATH)
 exports = [e.name.decode() for e in pe.DIRECTORY_ENTRY_EXPORT.symbols if e.name]
@@ -84,6 +81,6 @@ assert closed != 0, f"IcmpCloseHandle failed: {closed}"
 print(f"[PASS] IcmpCreateFile/IcmpCloseHandle through ASM thunk -> handle={hex(h_icmp)}, closed={closed}")
 
 # 7. Verify strict non-server isolation: NO dst_hypercore*.log created in non-server process!
-leftover_logs = glob.glob(str(NP_DIR / "dst_hypercore*.log"))
-assert not leftover_logs, f"FAIL: Non-server process created logs: {leftover_logs}"
-print("[PASS] Non-server host isolation verified (0 hooks, 0 logs in client/other processes)")
+new_logs = set(glob.glob(str(NP_DIR / "dst_hypercore*.log"))) - logs_before
+assert not new_logs, f"FAIL: Non-server process created logs: {sorted(new_logs)}"
+print("[PASS] Non-server host isolation verified (0 hooks, 0 new logs)")

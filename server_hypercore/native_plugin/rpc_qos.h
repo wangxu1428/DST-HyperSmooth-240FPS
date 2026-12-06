@@ -36,6 +36,11 @@ struct RpcBitmask {
         }
         return (hi.load(std::memory_order_acquire) & (1ULL << (rpcId - 64u))) != 0ULL;
     }
+
+    // Raw word snapshots (needed to copy a mask set without touching atomics directly).
+    uint64_t LoadLo() const noexcept { return lo.load(std::memory_order_acquire); }
+    uint64_t LoadHi() const noexcept { return hi.load(std::memory_order_acquire); }
+    bool     IsEmpty() const noexcept { return LoadLo() == 0ULL && LoadHi() == 0ULL; }
 };
 
 struct Classification {
@@ -43,6 +48,35 @@ struct Classification {
     uint8_t orderingChannel;
     bool    promotedImmediate;
     bool    movedOffCh0;
+};
+
+// -----------------------------------------------------------------------------
+// Base-1+3: Input Micro-Flush (zero-wait RakNet wake for urgent Client->Server input)
+// -----------------------------------------------------------------------------
+// Urgent = gameplay-latency-critical Client->Server slots "0"/"RPC" whose 7-bit
+// Lua RPC id is registered by the mod through GLOBAL.RPC names (no invented ids).
+enum class UrgentKind : uint8_t {
+    None         = 0,
+    Movement     = 1,
+    Attack       = 2,
+    ActionCancel = 3,
+    Equip        = 4,
+};
+
+struct InputFlushMasks {
+    RpcBitmask movement, attack, actionCancel, equip;
+
+    void Set(uint64_t mLo, uint64_t mHi, uint64_t aLo, uint64_t aHi,
+             uint64_t cLo, uint64_t cHi, uint64_t eLo, uint64_t eHi) noexcept {
+        movement.SetMask(mLo, mHi);
+        attack.SetMask(aLo, aHi);
+        actionCancel.SetMask(cLo, cHi);
+        equip.SetMask(eLo, eHi);
+    }
+
+    bool Empty() const noexcept {
+        return movement.IsEmpty() && attack.IsEmpty() && actionCancel.IsEmpty() && equip.IsEmpty();
+    }
 };
 
 class Classifier {
@@ -193,12 +227,90 @@ public:
     int64_t OffCh0Count() const noexcept { return offCh0Count_.load(std::memory_order_relaxed); }
     int64_t TotalCalls() const noexcept { return totalCalls_.load(std::memory_order_relaxed); }
 
+    // ---- Base-1+3: Input Micro-Flush API (see iphlpapi.cpp RequestRakNetFlush) ----
+    void SetInputFlushEnabled(bool on) noexcept {
+        inputFlushEnabled_.store(on, std::memory_order_release);
+    }
+    bool InputFlushEnabled() const noexcept {
+        return inputFlushEnabled_.load(std::memory_order_acquire);
+    }
+    void SetInputFlushMasks(const InputFlushMasks& m) noexcept {
+        movementMask_.SetMask(m.movement.LoadLo(), m.movement.LoadHi());
+        attackMask_.SetMask(m.attack.LoadLo(), m.attack.LoadHi());
+        actionCancelMask_.SetMask(m.actionCancel.LoadLo(), m.actionCancel.LoadHi());
+        equipMask_.SetMask(m.equip.LoadLo(), m.equip.LoadHi());
+    }
+
+    // Fail-closed: None on disabled/null/foreign slot/short bitstream/unknown rpc id.
+    // Priority order: movement -> attack -> actionCancel -> equip.
+    UrgentKind ClassifyUrgentInput(const char* uniqueID,
+                                   const uint8_t* bsData,
+                                   uint32_t bsBits) const noexcept {
+        if (!inputFlushEnabled_.load(std::memory_order_acquire)) return UrgentKind::None;
+        if (!uniqueID || !bsData || bsBits < 8u) return UrgentKind::None;
+
+        // Only the two Client->Server RPC slots are urgent input.
+        bool isServerInputSlot = false;
+        if (uniqueID[0] != '\0' && uniqueID[1] == '\0') {
+            isServerInputSlot = (uniqueID[0] == '0');
+        } else {
+            isServerInputSlot = (std::strcmp(uniqueID, "RPC") == 0);
+        }
+        if (!isServerInputSlot) return UrgentKind::None;
+
+        // DST wire layout for slot "0": bit0 = tick flag, bits1..7 = 7-bit Lua RPC id.
+        const uint8_t rpcId = static_cast<uint8_t>(bsData[0] & 0x7Fu);
+        if (movementMask_.Test(rpcId))     return UrgentKind::Movement;
+        if (attackMask_.Test(rpcId))       return UrgentKind::Attack;
+        if (actionCancelMask_.Test(rpcId)) return UrgentKind::ActionCancel;
+        if (equipMask_.Test(rpcId))        return UrgentKind::Equip;
+        return UrgentKind::None;
+    }
+
+    // Returns true only when a flush must actually be issued; duplicates inside the
+    // same sim tick are coalesced (counter++ only). Thread-safe (CAS on lastFlushTick_).
+    bool NoteUrgentInput(UrgentKind kind, uint64_t tickSeq) noexcept {
+        if (!inputFlushEnabled_.load(std::memory_order_acquire) || kind == UrgentKind::None) {
+            return false;
+        }
+        microFlushInputs_.fetch_add(1, std::memory_order_relaxed);
+        uint64_t prev = lastFlushTick_.load(std::memory_order_relaxed);
+        for (;;) {
+            if (prev == tickSeq) {
+                microFlushCoalesced_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            if (lastFlushTick_.compare_exchange_weak(prev, tickSeq,
+                                                     std::memory_order_acq_rel,
+                                                     std::memory_order_relaxed)) {
+                break;
+            }
+        }
+        microFlushCount_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    uint64_t MicroFlushCount() const noexcept { return microFlushCount_.load(std::memory_order_relaxed); }
+    uint64_t MicroFlushInputs() const noexcept { return microFlushInputs_.load(std::memory_order_relaxed); }
+    uint64_t MicroFlushCoalesced() const noexcept { return microFlushCoalesced_.load(std::memory_order_relaxed); }
+
 private:
     RpcBitmask           serverNonCombatMask_{};
     RpcBitmask           clientNonEntityMask_{};
     std::atomic<int64_t> immCount_{0};
     std::atomic<int64_t> offCh0Count_{0};
     std::atomic<int64_t> totalCalls_{0};
+
+    // Base-1+3 Input Micro-Flush state (all lock-free)
+    std::atomic<bool>     inputFlushEnabled_{false};
+    RpcBitmask            movementMask_{};
+    RpcBitmask            attackMask_{};
+    RpcBitmask            actionCancelMask_{};
+    RpcBitmask            equipMask_{};
+    std::atomic<uint64_t> lastFlushTick_{UINT64_MAX};
+    std::atomic<uint64_t> microFlushCount_{0};
+    std::atomic<uint64_t> microFlushInputs_{0};
+    std::atomic<uint64_t> microFlushCoalesced_{0};
 };
 
 } // namespace hs_rpc_qos

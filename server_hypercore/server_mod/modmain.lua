@@ -76,6 +76,17 @@ local OPT_HARDWARE_TIER     = GetModConfigData("hardware_tier")
 if OPT_HARDWARE_TIER == nil then OPT_HARDWARE_TIER = 1 end
 local OPT_REPLICA_PACING    = GetModConfigData("opt_replica_pacing")
 if OPT_REPLICA_PACING == nil then OPT_REPLICA_PACING = -1 end
+-- [Base-1] Default 30Hz fast packet dispatch
+local OPT_NET30 = GetModConfigData("opt_net30")
+if OPT_NET30 == nil then OPT_NET30 = true end
+-- [Base-2] Elastic 60Hz policy: "auto" | "overload" | "force"
+local OPT_SIM60_POLICY = GetModConfigData("opt_sim60_policy")
+if type(OPT_SIM60_POLICY) ~= "string" or (OPT_SIM60_POLICY ~= "auto" and OPT_SIM60_POLICY ~= "overload" and OPT_SIM60_POLICY ~= "force") then
+    OPT_SIM60_POLICY = "auto"
+end
+-- [Base-4] HUD telemetry broadcast (HyperCoreProto/ServerTelemetry)
+local OPT_TELEMETRY_BROADCAST = GetModConfigData("opt_telemetry_broadcast")
+if OPT_TELEMETRY_BROADCAST == nil then OPT_TELEMETRY_BROADCAST = true end
 
 -- Internal Lua telemetry counters
 local HC_LUA_STATS = {
@@ -95,6 +106,16 @@ local HC_LUA_STATS = {
     replica_pacing_budget = -1,
     builder_memo_hits = 0,
     builder_memo_misses = 0,
+    -- [Base-1/2/4] Net-30Hz + elastic 60Hz + mixed-client shield + telemetry
+    net_tick_mode = 30,
+    sim60_reason = 0,
+    sim60_ups = 0,
+    sim60_downs = 0,
+    sim60_mixed_downgrades = 0,
+    sim60_client_acks = 0,
+    sim60_unacked_snapshot = 0,
+    sim60_mixed_snapshot = 0,
+    telemetry_sends = 0,
 }
 rawset(G, "HyperCoreLuaStats", HC_LUA_STATS)
 
@@ -143,26 +164,50 @@ if active_sim_hz == 60 then
     end)
     -- Replicate "hypercore_sim60" tag on ALL world_network prefabs (surface/caves/events)
     -- AND send ClientModRPC on player join for 100% reliable client auto-negotiation!
+    -- NOTE: tags and the join SimTickRate use the LIVE active_sim_hz so an elastic
+    -- 60->30 downgrade is never contradicted by a stale boot-time literal.
     for _, net_prefab in ipairs({ "forest_network", "cave_network", "lavaarena_network", "quagmire_network", "world" }) do
         AddPrefabPostInit(net_prefab, function(inst)
-            inst:AddTag("hypercore_sim60")
+            if active_sim_hz == 60 then
+                inst:AddTag("hypercore_sim60")
+            end
         end)
     end
     AddSimPostInit(function()
         local w = G.TheWorld
         if w ~= nil and w.ismastersim then
-            w:AddTag("hypercore_sim60")
-            if w.net ~= nil then
-                w.net:AddTag("hypercore_sim60")
-            end
-            w:ListenForEvent("ms_playerjoined", function(_, player)
-                if player ~= nil and player.userid ~= nil then
-                    SendModRPCToClient(GetClientModRPC("HyperCoreProto", "SimTickRate"), player.userid, 60)
+            if active_sim_hz == 60 then
+                w:AddTag("hypercore_sim60")
+                if w.net ~= nil then
+                    w.net:AddTag("hypercore_sim60")
                 end
-            end)
+            end
+            -- The guarded protocol listener below owns join RPC delivery so a
+            -- duplicate raw SendModRPCToClient path cannot bypass handshake policy.
         end
     end)
 end
+
+-- =============================================================================
+-- [Base-1] Default 30Hz Fast Packet Dispatch mode (native plugin; silent no-op)
+-- =============================================================================
+-- Raises the server RakNet network snapshot tick rate from vanilla 15Hz to 30Hz
+-- at 30Hz sim (U=30(1)); at 60Hz the native side auto-syncs U=60(1) and restores
+-- FAST 30Hz (never 15Hz) on rollback. Missing DLL => pure no-op, zero errors.
+local _hcSetNetTickMode = rawget(G, "HyperCore_SetNetTickRateMode")
+local function ApplyNetTickRateMode()
+    local fn = _hcSetNetTickMode
+    if type(fn) ~= "function" then return false end
+    local want = OPT_NET30 and 30 or 15
+    local ok, applied = pcall(fn, want)
+    if ok and applied == true then
+        HC_LUA_STATS.net_tick_mode = want
+        return true
+    end
+    return false
+end
+ApplyNetTickRateMode()
+AddSimPostInit(ApplyNetTickRateMode)
 
 local _hcVersion = rawget(G, "HyperCore_Version")
 local has_native = (type(_hcVersion) == "function")
@@ -244,6 +289,707 @@ end
 G.HyperCore_RegisterRpcQosMasks = RegisterServerRpcQosMasks
 RegisterServerRpcQosMasks()
 AddSimPostInit(RegisterServerRpcQosMasks)
+
+-- =============================================================================
+-- [Base-3] Urgent-Input Micro-Flush Masks (built ONLY from GLOBAL.RPC NAMES)
+-- =============================================================================
+-- Categories (contract §4): Movement -> Attack -> ActionCancel -> Equip.
+-- Every lookup is guarded by type(id)=="number" and 1 <= id < 64; no invented ids.
+-- 32-bit halves are packed exactly like RegisterServerRpcQosMasks above.
+local HC_MOVEMENT_RPC_NAMES = {
+    "DirectWalking", "DragWalking", "StopWalking", "StartHop", "SteerBoat",
+    "ControllerAltActionButtonPoint",
+}
+local HC_ATTACK_RPC_NAMES = {
+    "LeftClick", "RightClick", "ActionButton", "ControllerAttackButton",
+    "RepeatHeldAction",
+}
+local HC_CANCEL_RPC_NAMES = {
+    "StopControl", "StopAllControls", "ClearActionHold", "ReturnActiveItem",
+}
+local HC_EQUIP_RPC_NAMES = {
+    "EquipActiveItem", "EquipActionItem", "SwapEquipWithActiveItem",
+    "TakeActiveItemFromEquipSlot",
+}
+
+local function PackRpcNameHalves(names, rpc_tbl)
+    local lo, hi = 0, 0
+    if type(rpc_tbl) ~= "table" then return lo, hi end
+    local seen = {}
+    for _, name in ipairs(names) do
+        local id = rpc_tbl[name]
+        if type(id) == "number" and id >= 1 and id < 64 and math.floor(id) == id and not seen[id] then
+            seen[id] = true
+            if id < 32 then
+                lo = lo + (2 ^ id)
+            else
+                hi = hi + (2 ^ (id - 32))
+            end
+        end
+    end
+    return lo, hi
+end
+
+local function RegisterServerInputFlushMasks()
+    local fnSetFlush = rawget(G, "HyperCore_SetInputFlushMasks")
+    if type(fnSetFlush) ~= "function" then return end
+    local rpc_tbl = rawget(G, "RPC")
+    if type(rpc_tbl) ~= "table" then return end
+    local mLo, mHi = PackRpcNameHalves(HC_MOVEMENT_RPC_NAMES, rpc_tbl)
+    local aLo, aHi = PackRpcNameHalves(HC_ATTACK_RPC_NAMES, rpc_tbl)
+    local cLo, cHi = PackRpcNameHalves(HC_CANCEL_RPC_NAMES, rpc_tbl)
+    local eLo, eHi = PackRpcNameHalves(HC_EQUIP_RPC_NAMES, rpc_tbl)
+    pcall(fnSetFlush, mLo, mHi, aLo, aHi, cLo, cHi, eLo, eHi)
+end
+
+G.HyperCore_RegisterInputFlushMasks = RegisterServerInputFlushMasks
+RegisterServerInputFlushMasks()
+AddSimPostInit(RegisterServerInputFlushMasks)
+
+-- =============================================================================
+-- [Base-2 / Base-4] Elastic 60Hz State Machine + Mixed-Client Shield + Telemetry
+-- =============================================================================
+-- Reason codes: 0=steady 1=overload 2=mixed_client 3=recovering 4=force 5=disabled 6=capability_query
+local HC_REASON_NAMES = {
+    [0] = "steady", [1] = "overload", [2] = "mixed_client",
+    [3] = "recovering", [4] = "force", [5] = "disabled", [6] = "capability_query",
+}
+local HC_SIM60_HIGH_EMA      = 14.5
+local HC_SIM60_HIGH_P95      = 16.0
+local HC_SIM60_LOW_EMA       = 10.5
+local HC_SIM60_LOW_P95       = 12.5
+local HC_SIM60_HIGH_SAMPLES  = 3
+local HC_SIM60_LOW_SAMPLES   = 20
+local HC_SIM60_COOLDOWN_SEC  = 10.0
+local HC_SHIELD_GRACE_SEC    = 8.0
+
+-- Pure/deterministic transition function (REQUIRED GLOBAL API for tests; production
+-- calls this exact closure below, so tested behaviour == shipped behaviour).
+-- state  = { mixed, unacked, low_streak, high_streak, cooldown_left, sim_hz, last_reason }
+-- sample = { sim_hz, net_hz, ema, p95, overload, unacked, mixed, policy, dt }
+-- decision = { action = "up"|"down"|"none", reason = 0..5, hz = 30|60 }
+local function HyperCore_Sim60Step(state, sample)
+    local st = (type(state) == "table") and state or {}
+    local sp = (type(sample) == "table") and sample or {}
+    -- Local numeric sanitizer; NaN-safe (x ~= x) and never mutates inputs/globals.
+    local function Num(v, default)
+        if type(v) == "number" and v == v then return v end
+        return default
+    end
+    local cur_hz = Num(sp.sim_hz, Num(st.sim_hz, 30))
+    if cur_hz >= 60 then cur_hz = 60 else cur_hz = 30 end
+    local ema = Num(sp.ema, 0)
+    local p95 = Num(sp.p95, 0)
+    local overload = Num(sp.overload, 0)
+    local mixed = Num(sp.mixed, Num(st.mixed, 0))
+    local unacked = Num(sp.unacked, Num(st.unacked, 0))
+    local policy = (type(sp.policy) == "string") and sp.policy or "auto"
+    local dt = Num(sp.dt, 1.0)
+    if dt <= 0 or dt > 60 then dt = 1.0 end
+    local low_streak = Num(st.low_streak, 0)
+    local high_streak = Num(st.high_streak, 0)
+    local cooldown_left = Num(st.cooldown_left, 0)
+    local last_reason = Num(st.last_reason, 0)
+    if low_streak < 0 then low_streak = 0 end
+    if high_streak < 0 then high_streak = 0 end
+    if cooldown_left > 0 then
+        cooldown_left = cooldown_left - dt
+        if cooldown_left < 0 then cooldown_left = 0 end
+    end
+
+    local decision = { action = "none", reason = 0, hz = cur_hz }
+    local next_state = {
+        mixed = mixed,
+        unacked = unacked,
+        low_streak = low_streak,
+        high_streak = high_streak,
+        cooldown_left = cooldown_left,
+        sim_hz = cur_hz,
+        last_reason = last_reason,
+    }
+
+    local function Commit(new_hz, new_reason)
+        decision.action = (new_hz == 60) and "up" or "down"
+        decision.reason = new_reason
+        decision.hz = new_hz
+        next_state.sim_hz = new_hz
+        next_state.cooldown_left = HC_SIM60_COOLDOWN_SEC
+        next_state.low_streak = 0
+        next_state.high_streak = 0
+        next_state.last_reason = new_reason
+        return decision, next_state
+    end
+
+    -- policy "force": never auto-transition (manual c_hyper60 only).
+    if policy == "force" then
+        decision.reason = 4
+        next_state.last_reason = 4
+        return decision, next_state
+    end
+
+    if cur_hz >= 60 then
+        -- Mixed/vanilla client conflict downgrades immediately (no 3-sample streak needed).
+        -- policy "overload" disables the shield (operator accepts the risk).
+        if policy ~= "overload" and mixed > 0 then
+            return Commit(30, 2)
+        end
+        local high_now = (ema > HC_SIM60_HIGH_EMA) or (p95 > HC_SIM60_HIGH_P95) or (overload >= 2)
+        if high_now then
+            high_streak = high_streak + 1
+        else
+            high_streak = 0
+        end
+        next_state.high_streak = high_streak
+        next_state.low_streak = 0
+        if high_streak >= HC_SIM60_HIGH_SAMPLES and cooldown_left <= 0 then
+            return Commit(30, 1)
+        end
+        return decision, next_state
+    end
+
+    -- 30Hz: upgrade only after N consecutive low samples, clean clients and cooldown expiry.
+    local low_now = (ema < HC_SIM60_LOW_EMA) and (p95 < HC_SIM60_LOW_P95) and (overload <= 0)
+    if low_now then
+        low_streak = low_streak + 1
+    else
+        low_streak = 0
+    end
+    next_state.low_streak = low_streak
+    next_state.high_streak = 0
+    local clean = (mixed <= 0) and (unacked <= 0)
+    if policy == "overload" then clean = true end
+    if low_streak >= HC_SIM60_LOW_SAMPLES and clean and cooldown_left <= 0 then
+        return Commit(60, 3)
+    end
+    return decision, next_state
+end
+
+rawset(G, "HyperCore_Sim60Step", HyperCore_Sim60Step)
+
+local HC_SIM60_STATE = {
+    mixed = 0, unacked = 0, low_streak = 0, high_streak = 0,
+    cooldown_left = 0, sim_hz = active_sim_hz, last_reason = 0,
+}
+local HC_CLIENTS = {}          -- userid -> { ack, proto, sim_hz, compatible, join_t, warned }
+local HC_SIM60_RUNTIME = { task = nil, world = nil, dynamic_time = false }
+
+local function HC_Now()
+    local fn = rawget(G, "GetTimeRealSeconds")
+    if type(fn) == "function" then
+        local ok, t = pcall(fn)
+        if ok and type(t) == "number" then return t end
+    end
+    local fn2 = rawget(G, "GetTime")
+    if type(fn2) == "function" then
+        local ok, t = pcall(fn2)
+        if ok and type(t) == "number" then return t end
+    end
+    return 0
+end
+
+-- Dynamic GetTime/GetStaticTime so a runtime 30 -> 60 transition never reads the
+-- stale boot-time tick_time upvalue (identical to the boot-time 60Hz wrapper).
+local function HC_EnsureDynamicTime(force)
+    if HC_SIM60_RUNTIME.dynamic_time and not force then return end
+    local sim = G.TheSim
+    if sim == nil then return end
+    -- TheSim is a bound engine object (userdata/table) — probe methods defensively.
+    local ok_probe = pcall(function() return sim:GetTick(), sim:GetTickTime(), sim:GetStaticTick() end)
+    if not ok_probe then return end
+    HC_SIM60_RUNTIME.dynamic_time = true
+    rawset(G, "GetTime", function()
+        return G.TheSim:GetTick() * G.TheSim:GetTickTime()
+    end)
+    rawset(G, "GetStaticTime", function()
+        return G.TheSim:GetStaticTick() * G.TheSim:GetTickTime()
+    end)
+end
+
+local function HC_SetSim60Tags(on)
+    local w = G.TheWorld
+    if w == nil or not w.ismastersim then return end
+    local has_add = type(w.AddTag) == "function"
+    local has_rm = type(w.RemoveTag) == "function"
+    if has_add and has_rm then
+        if on then w:AddTag("hypercore_sim60") else w:RemoveTag("hypercore_sim60") end
+    end
+    local net = w.net
+    if net ~= nil and type(net.AddTag) == "function" and type(net.RemoveTag) == "function" then
+        if on then net:AddTag("hypercore_sim60") else net:RemoveTag("hypercore_sim60") end
+    end
+end
+
+local function HC_GetClientRpcSlot(name)
+    local rpc_tbl = rawget(G, "CLIENT_MOD_RPC")
+    local ns = type(rpc_tbl) == "table" and rpc_tbl["HyperCoreProto"] or nil
+    if type(ns) ~= "table" or ns[name] == nil then return nil end
+    local fn = rawget(G, "GetClientModRPC")
+    if type(fn) ~= "function" then return nil end
+    local ok, rpc = pcall(fn, "HyperCoreProto", name)
+    if ok and type(rpc) == "table" then return rpc end
+    return nil
+end
+
+local function HC_SendClientRpc(name, userid, ...)
+    local rpc = HC_GetClientRpcSlot(name)
+    if rpc == nil then return false end
+    local fn = rawget(G, "SendModRPCToClient")
+    if type(fn) ~= "function" then return false end
+    local ok = pcall(fn, rpc, userid, ...)
+    return ok
+end
+
+local function HC_ReadTelemetry()
+    local fn = rawget(G, "HyperCore_GetTelemetry")
+    if type(fn) ~= "function" then return nil end
+    local ok, a, b, c, d, e, f, g = pcall(fn)
+    if not ok then return nil end
+    local function N(v)
+        if type(v) == "number" and v == v then return v end
+        return 0
+    end
+    return {
+        sim_hz = N(a), net_hz = N(b), ema = N(c), p95 = N(d),
+        effective_hz = N(e), overload = N(f), micro_flush = N(g),
+    }
+end
+
+local function HC_ProtocolAckCompatible(rec, ok, expected_hz)
+    return rec ~= nil and (ok == true or ok == 1)
+        and rec.proto == 2 and (rec.sim_hz == 30 or rec.sim_hz == 60)
+        and rec.sim_hz == expected_hz
+end
+rawset(G, "HyperCore_ProtocolAckCompatible", HC_ProtocolAckCompatible)
+
+local function HC_ShouldSendTelemetry(rec)
+    return rec ~= nil and rec.ack == true and rec.compatible == true
+        and rec.proto == 2 and (rec.sim_hz == 30 or rec.sim_hz == 60)
+end
+rawset(G, "HyperCore_ShouldSendTelemetry", HC_ShouldSendTelemetry)
+
+local function HC_SendTelemetryIfCompatible(userid, rec, sim_hz, net_hz, mspt_x10, p95_x10, overload_state, reason_code)
+    if not OPT_TELEMETRY_BROADCAST or not HC_ShouldSendTelemetry(rec) then return false end
+    return HC_SendClientRpc("ServerTelemetry", userid,
+        sim_hz, net_hz, mspt_x10, p95_x10, overload_state, reason_code or 0)
+end
+rawset(G, "HyperCore_SendTelemetryIfCompatible", HC_SendTelemetryIfCompatible)
+
+local function HC_ClientCompatible(userid)
+    local rec = HC_CLIENTS[userid]
+    return rec ~= nil and HC_ShouldSendTelemetry(rec)
+end
+
+-- Count shielded clients: "mixed" = grace expired without ack (or explicit reject),
+-- "unacked" = still inside the 8s handshake grace.
+local function HC_CollectClientCounts()
+    local now = HC_Now()
+    local mixed, unacked = 0, 0
+    local players = G.AllPlayers
+    if type(players) ~= "table" then return 0, 0 end
+    for i = 1, #players do
+        local p = players[i]
+        if p ~= nil and p.userid ~= nil then
+            local rec = HC_CLIENTS[p.userid]
+            if rec == nil then
+                rec = { ack = false, proto = 0, sim_hz = 0, compatible = nil, join_t = now }
+                HC_CLIENTS[p.userid] = rec
+            end
+            if HC_ClientCompatible(p.userid) then
+                -- Fully validated protocol v2 client: no shield penalty.
+            elseif rec.compatible == false then
+                mixed = mixed + 1
+            elseif (now - rec.join_t) >= HC_SHIELD_GRACE_SEC then
+                mixed = mixed + 1
+            else
+                unacked = unacked + 1
+            end
+        end
+    end
+    return mixed, unacked
+end
+
+local function HC_BroadcastTelemetry(reason_code)
+    if not OPT_TELEMETRY_BROADCAST then return end
+    local tel = HC_ReadTelemetry()
+    if tel == nil then return end
+    local players = G.AllPlayers
+    if type(players) ~= "table" then return end
+    local sim_hz = math.floor(tel.sim_hz + 0.5)
+    if sim_hz ~= 60 then sim_hz = 30 end
+    local net_hz = math.floor(tel.net_hz + 0.5)
+    local mspt_x10 = math.floor(tel.ema * 10 + 0.5)
+    local p95_x10 = math.floor(tel.p95 * 10 + 0.5)
+    local overload_state = math.floor(tel.overload + 0.5)
+    if overload_state < 0 then overload_state = 0 end
+    if overload_state > 2 then overload_state = 2 end
+    local sent = 0
+    for i = 1, #players do
+        local p = players[i]
+        if p ~= nil and p.userid ~= nil then
+            local rec = HC_CLIENTS[p.userid]
+            if HC_SendTelemetryIfCompatible(p.userid, rec,
+                    sim_hz, net_hz, mspt_x10, p95_x10, overload_state, reason_code or 0) then
+                sent = sent + 1
+            end
+        end
+    end
+    if sent > 0 then
+        HC_LUA_STATS.telemetry_sends = HC_LUA_STATS.telemetry_sends + sent
+    end
+end
+
+local function HC_SendCapabilityQuery(userid)
+    if userid == nil then return end
+    -- SimTickRate is the sole legacy-compatible capability signal. The client
+    -- starts its ClientHello after receiving it; no ServerTelemetry is sent here.
+    HC_SendClientRpc("SimTickRate", userid, active_sim_hz)
+end
+
+local function HC_BroadcastSimTickRate(hz, only_userid)
+    local players = G.AllPlayers
+    if type(players) ~= "table" then return end
+    if only_userid ~= nil then
+        HC_SendClientRpc("SimTickRate", only_userid, hz)
+        return
+    end
+    for i = 1, #players do
+        local p = players[i]
+        if p ~= nil and p.userid ~= nil then
+            HC_SendClientRpc("SimTickRate", p.userid, hz)
+        end
+    end
+end
+
+-- Apply a SimTickRate transition: native setter + tags + dynamic time + broadcast.
+local function HC_ApplySimHz(hz, reason_code)
+    hz = (hz == 60) and 60 or 30
+    local fnSet = _hcSetSimTick
+    if type(fnSet) ~= "function" then return false end
+    if hz == active_sim_hz then
+        HC_SetSim60Tags(hz == 60)
+        return true
+    end
+    local ok, applied = pcall(fnSet, hz)
+    if not ok or applied == false then return false end
+    active_sim_hz = hz
+    HC_LUA_STATS.sim_tick_rate = hz
+    HC_LUA_STATS.sim60_reason = reason_code or 0
+    if hz == 60 then
+        HC_EnsureDynamicTime(false)
+        HC_LUA_STATS.sim60_ups = HC_LUA_STATS.sim60_ups + 1
+    else
+        HC_LUA_STATS.sim60_downs = HC_LUA_STATS.sim60_downs + 1
+        if (reason_code or 0) == 2 then
+            HC_LUA_STATS.sim60_mixed_downgrades = HC_LUA_STATS.sim60_mixed_downgrades + 1
+        end
+    end
+    HC_SetSim60Tags(hz == 60)
+    HC_BroadcastSimTickRate(hz, nil)
+    if hz == 60 then
+        -- Capability query to every online player right after 60Hz activation.
+        local players = G.AllPlayers
+        if type(players) == "table" then
+            for i = 1, #players do
+                local p = players[i]
+                if p ~= nil and p.userid ~= nil then
+                    HC_SendCapabilityQuery(p.userid)
+                end
+            end
+        end
+    end
+    local zh = ResolveServerIsZh()
+    local rname = HC_REASON_NAMES[reason_code or 0] or tostring(reason_code or 0)
+    if hz == 30 and (reason_code or 0) == 2 then
+        -- Contract-mandated bilingual marker line.
+        print(zh and string.format("[HyperCore] 60Hz->30Hz reason=mixed_client（检测到原版/未确认客户端，已自动回退 30Hz）")
+                 or string.format("[HyperCore] 60Hz->30Hz reason=mixed_client (vanilla/un-acked client detected, auto reverted to 30Hz)"))
+    else
+        print(zh and string.format("[HyperCore] 弹性逻辑刻 %dHz -> %dHz reason=%s", (hz == 60 and 30 or 60), hz, rname)
+                 or string.format("[HyperCore] Elastic SimTick %dHz -> %dHz reason=%s", (hz == 60 and 30 or 60), hz, rname))
+    end
+    return true
+end
+
+local function HC_OnPlayerJoined(_, player)
+    if player == nil or player.userid == nil then return end
+    local uid = player.userid
+    HC_CLIENTS[uid] = {
+        ack = false, proto = 0, sim_hz = 0, compatible = nil,
+        join_t = HC_Now(),
+    }
+    -- Capability query on join (8s grace starts now); harmless for vanilla clients.
+    HC_SendCapabilityQuery(uid)
+end
+
+local function HC_OnPlayerLeft(_, player)
+    if player ~= nil and player.userid ~= nil then
+        HC_CLIENTS[player.userid] = nil
+    end
+end
+
+-- ModRPC (Client -> Server) handlers: guarded registration, no duplicate slots.
+local function HC_OnClientHello(sender, proto_version, sim_hz, features)
+    local player = (type(sender) == "table" and sender.userid ~= nil) and sender or nil
+    local uid = player ~= nil and player.userid or (type(sender) == "string" and sender or nil)
+    if uid == nil then return end
+    local rec = HC_CLIENTS[uid]
+    if rec == nil then
+        rec = { join_t = HC_Now() }
+        HC_CLIENTS[uid] = rec
+    end
+    rec.proto = (type(proto_version) == "number") and proto_version or 0
+    rec.sim_hz = (type(sim_hz) == "number") and sim_hz or 0
+    rec.ack = false
+    rec.compatible = (rec.proto == 2) and (rec.sim_hz == 30 or rec.sim_hz == 60)
+    if rec.compatible then
+        -- A legal ClientHello proves the peer knows protocol v2, but only its
+        -- subsequent positive Ack makes it eligible for telemetry/60Hz.
+        HC_SendClientRpc("SimTickRate", uid, active_sim_hz)
+    end
+    HC_LUA_STATS.sim60_client_acks = HC_LUA_STATS.sim60_client_acks + 1
+end
+
+local function HC_OnClientAck(sender, ok)
+    local player = (type(sender) == "table" and sender.userid ~= nil) and sender or nil
+    local uid = player ~= nil and player.userid or (type(sender) == "string" and sender or nil)
+    if uid == nil then return end
+    local rec = HC_CLIENTS[uid]
+    if rec == nil then
+        rec = { join_t = HC_Now() }
+        HC_CLIENTS[uid] = rec
+    end
+    rec.ack = (ok == true or ok == 1)
+    rec.compatible = HC_ProtocolAckCompatible(rec, ok, active_sim_hz)
+    if not rec.compatible then rec.ack = false end
+    HC_LUA_STATS.sim60_client_acks = HC_LUA_STATS.sim60_client_acks + 1
+end
+
+local function HC_RegisterProtoHandlers()
+    local add_mod_rpc = AddModRPCHandler
+    if type(add_mod_rpc) == "function" then
+        local mod_rpc_tbl = rawget(G, "MOD_RPC")
+        local ns = type(mod_rpc_tbl) == "table" and mod_rpc_tbl["HyperCoreProto"] or nil
+        if type(ns) ~= "table" or ns["ClientHello"] == nil then
+            pcall(add_mod_rpc, "HyperCoreProto", "ClientHello", HC_OnClientHello)
+        end
+        mod_rpc_tbl = rawget(G, "MOD_RPC")
+        ns = type(mod_rpc_tbl) == "table" and mod_rpc_tbl["HyperCoreProto"] or nil
+        if type(ns) ~= "table" or ns["ClientAck"] == nil then
+            pcall(add_mod_rpc, "HyperCoreProto", "ClientAck", HC_OnClientAck)
+        end
+    end
+    local add_cli_rpc = AddClientModRPCHandler
+    if type(add_cli_rpc) == "function" then
+        local rpc_tbl = rawget(G, "CLIENT_MOD_RPC")
+        local ns = type(rpc_tbl) == "table" and rpc_tbl["HyperCoreProto"] or nil
+        if type(ns) ~= "table" or ns["ServerTelemetry"] == nil then
+            pcall(add_cli_rpc, "HyperCoreProto", "ServerTelemetry", function() end)
+        end
+    end
+end
+HC_RegisterProtoHandlers()
+
+local function HC_ElasticTick()
+    local w = G.TheWorld
+    if w == nil or not w.ismastersim then return end
+    if HC_SIM60_RUNTIME.world ~= nil and HC_SIM60_RUNTIME.world ~= w then
+        -- World changed without a clean AddSimPostInit cycle: stop and never leak.
+        if HC_SIM60_RUNTIME.task ~= nil then pcall(function() HC_SIM60_RUNTIME.task:Cancel() end) end
+        HC_SIM60_RUNTIME.task = nil
+        HC_SIM60_RUNTIME.world = nil
+        return
+    end
+    local fnTel = rawget(G, "HyperCore_GetTelemetry")
+    if type(fnTel) ~= "function" then return end
+
+    local mixed, unacked = HC_CollectClientCounts()
+    HC_LUA_STATS.sim60_mixed_snapshot = mixed
+    HC_LUA_STATS.sim60_unacked_snapshot = unacked
+
+    if OPT_SIM_60HZ then
+        local tel = HC_ReadTelemetry()
+        if tel ~= nil then
+            HC_SIM60_STATE.sim_hz = active_sim_hz
+            local sample = {
+                sim_hz = active_sim_hz,
+                net_hz = tel.net_hz,
+                ema = tel.ema,
+                p95 = tel.p95,
+                overload = tel.overload,
+                unacked = unacked,
+                mixed = mixed,
+                policy = OPT_SIM60_POLICY,
+                dt = 1.0,
+            }
+            local decision, next_state = HyperCore_Sim60Step(HC_SIM60_STATE, sample)
+            HC_SIM60_STATE = next_state
+            if decision.action ~= "none" then
+                if HC_ApplySimHz(decision.hz, decision.reason) then
+                    HC_SIM60_STATE.sim_hz = active_sim_hz
+                    HC_SIM60_STATE.cooldown_left = HC_SIM60_COOLDOWN_SEC
+                    HC_BroadcastTelemetry(decision.reason)
+                else
+                    -- Native refused (e.g. missing DLL): keep the state honest.
+                    HC_SIM60_STATE.sim_hz = active_sim_hz
+                    HC_SIM60_STATE.cooldown_left = HC_SIM60_COOLDOWN_SEC
+                end
+            end
+        end
+    end
+
+    if OPT_TELEMETRY_BROADCAST then
+        local reason = 0
+        if not OPT_SIM_60HZ then
+            reason = 5
+        elseif OPT_SIM60_POLICY == "force" then
+            reason = 4
+        elseif mixed > 0 then
+            reason = 2
+        else
+            local tel2 = HC_ReadTelemetry()
+            if tel2 ~= nil and tel2.overload >= 1 then reason = 1 end
+        end
+        HC_BroadcastTelemetry(reason)
+    end
+end
+
+local function HC_StopElasticTask()
+    if HC_SIM60_RUNTIME.task ~= nil then
+        pcall(function() HC_SIM60_RUNTIME.task:Cancel() end)
+        HC_SIM60_RUNTIME.task = nil
+    end
+    local w = HC_SIM60_RUNTIME.world
+    if w ~= nil then
+        pcall(function() w:RemoveEventCallback("ms_playerjoined", HC_OnPlayerJoined, w) end)
+        pcall(function() w:RemoveEventCallback("ms_playerleft", HC_OnPlayerLeft, w) end)
+        pcall(function() w:RemoveEventCallback("ms_worldreset", HC_StopElasticTask, w) end)
+    end
+    HC_SIM60_RUNTIME.world = nil
+    HC_CLIENTS = {}
+end
+
+local function HC_StartElasticTask()
+    local w = G.TheWorld
+    if w == nil or not w.ismastersim then return end
+    local has_tel = type(rawget(G, "HyperCore_GetTelemetry")) == "function"
+    if not (OPT_SIM_60HZ or OPT_TELEMETRY_BROADCAST) then return end
+    if not has_tel then return end
+    HC_StopElasticTask()
+    HC_SIM60_RUNTIME.world = w
+    HC_SIM60_STATE = {
+        mixed = 0, unacked = 0, low_streak = 0, high_streak = 0,
+        cooldown_left = 0, sim_hz = active_sim_hz, last_reason = 0,
+    }
+    HC_CLIENTS = {}
+    if w.ismastersim then
+        w:ListenForEvent("ms_playerjoined", HC_OnPlayerJoined, w)
+        w:ListenForEvent("ms_playerleft", HC_OnPlayerLeft, w)
+        w:ListenForEvent("ms_worldreset", HC_StopElasticTask, w)
+    end
+    HC_SIM60_RUNTIME.task = w:DoPeriodicTask(1.0, HC_ElasticTick)
+    if active_sim_hz == 60 then
+        HC_EnsureDynamicTime(false)
+        HC_SetSim60Tags(true)
+        HC_RegisterProtoHandlers()
+        -- Capability query on 60Hz activation for players already online (e.g. rollback reload).
+        local players = G.AllPlayers
+        if type(players) == "table" then
+            for i = 1, #players do
+                local p = players[i]
+                if p ~= nil and p.userid ~= nil then HC_SendCapabilityQuery(p.userid) end
+            end
+        end
+    end
+end
+AddSimPostInit(HC_StartElasticTask)
+
+-- =============================================================================
+-- Console helper: c_hyper60() / c_hyper60(true|false)
+-- =============================================================================
+rawset(G, "c_hyper60", function(force)
+    local zh = ResolveServerIsZh()
+    if force ~= nil then
+        local target = force and 60 or 30
+        local fnSet = _hcSetSimTick
+        if type(fnSet) ~= "function" then
+            print(zh and "[HyperCore 弹性60Hz] 原生引擎未安装，无法切换逻辑刻。"
+                     or "[HyperCore Elastic60] Native engine not installed; cannot switch SimTick.")
+            return false
+        end
+        local ok, applied = pcall(fnSet, target)
+        if not ok or applied == false then
+            print(zh and string.format("[HyperCore 弹性60Hz] 手动切换 %dHz 失败（原生引擎拒绝）。", target)
+                     or string.format("[HyperCore Elastic60] Manual switch to %dHz failed (native engine refused).", target))
+            return false
+        end
+        active_sim_hz = target
+        HC_LUA_STATS.sim_tick_rate = target
+        HC_LUA_STATS.sim60_reason = 4
+        if target == 60 then
+            HC_EnsureDynamicTime(false)
+            HC_LUA_STATS.sim60_ups = HC_LUA_STATS.sim60_ups + 1
+        else
+            HC_LUA_STATS.sim60_downs = HC_LUA_STATS.sim60_downs + 1
+        end
+        HC_SetSim60Tags(target == 60)
+        HC_BroadcastSimTickRate(target, nil)
+        HC_SIM60_STATE.sim_hz = active_sim_hz
+        HC_SIM60_STATE.low_streak = 0
+        HC_SIM60_STATE.high_streak = 0
+        HC_SIM60_STATE.cooldown_left = HC_SIM60_COOLDOWN_SEC
+        HC_SIM60_STATE.last_reason = 4
+        if target == 60 then
+            local players = G.AllPlayers
+            if type(players) == "table" then
+                for i = 1, #players do
+                    local p = players[i]
+                    if p ~= nil and p.userid ~= nil then HC_SendCapabilityQuery(p.userid) end
+                end
+            end
+        end
+        print(zh and string.format("[HyperCore 弹性60Hz] 已手动强制逻辑刻为 %dHz（reason=force）。", target)
+                 or string.format("[HyperCore Elastic60] Manually forced SimTick to %dHz (reason=force).", target))
+        return true
+    end
+
+    local tel = HC_ReadTelemetry()
+    local zh2 = ResolveServerIsZh()
+    local sim_hz = tel ~= nil and math.floor(tel.sim_hz + 0.5) or active_sim_hz
+    local net_hz = tel ~= nil and math.floor(tel.net_hz + 0.5) or 0
+    local ema = tel ~= nil and tel.ema or 0
+    local p95 = tel ~= nil and tel.p95 or 0
+    local overload = tel ~= nil and math.floor(tel.overload + 0.5) or 0
+    local micro = tel ~= nil and tel.micro_flush or 0
+    local mixed, unacked = HC_CollectClientCounts()
+    local reason = HC_SIM60_STATE.last_reason or 0
+    local rname = HC_REASON_NAMES[reason] or tostring(reason)
+    if zh2 then
+        print(string.format("=== HyperCore 弹性60Hz 状态 (逻辑刻=%dHz 策略=%s) ===", sim_hz, OPT_SIM60_POLICY))
+        print(string.format("  [运行] 弹性启用=%s | 网络快照=%dHz | 混装护盾=%s (%d秒宽限)",
+            tostring(OPT_SIM_60HZ), net_hz, tostring(OPT_SIM60_POLICY ~= "overload"), HC_SHIELD_GRACE_SEC))
+        print(string.format("  [遥测] EMA=%.2fms P95=%.2fms 过载=%d 微冲刷=%d | 最后原因=%d(%s)",
+            ema, p95, overload, micro, reason, rname))
+        print(string.format("  [客户端] 已确认=%d 未确认(宽限中)=%d 混装冲突=%d | 低载连续=%d/%d 过载连续=%d/%d 冷却=%.1fs",
+            HC_LUA_STATS.sim60_client_acks, unacked, mixed,
+            HC_SIM60_STATE.low_streak, HC_SIM60_LOW_SAMPLES,
+            HC_SIM60_STATE.high_streak, HC_SIM60_HIGH_SAMPLES,
+            HC_SIM60_STATE.cooldown_left))
+        print("  用法: c_hyper60() 查看状态 | c_hyper60(true) 强制 60Hz | c_hyper60(false) 强制 30Hz")
+    else
+        print(string.format("=== HyperCore Elastic60 Status (SimTick=%dHz policy=%s) ===", sim_hz, OPT_SIM60_POLICY))
+        print(string.format("  [Runtime] elastic=%s | net_snapshot=%dHz | mixed_shield=%s (%ds grace)",
+            tostring(OPT_SIM_60HZ), net_hz, tostring(OPT_SIM60_POLICY ~= "overload"), HC_SHIELD_GRACE_SEC))
+        print(string.format("  [Telemetry] EMA=%.2fms P95=%.2fms overload=%d micro_flush=%d | last_reason=%d(%s)",
+            ema, p95, overload, micro, reason, rname))
+        print(string.format("  [Clients] acked=%d unacked(grace)=%d mixed_conflict=%d | low_streak=%d/%d high_streak=%d/%d cooldown=%.1fs",
+            HC_LUA_STATS.sim60_client_acks, unacked, mixed,
+            HC_SIM60_STATE.low_streak, HC_SIM60_LOW_SAMPLES,
+            HC_SIM60_STATE.high_streak, HC_SIM60_HIGH_SAMPLES,
+            HC_SIM60_STATE.cooldown_left))
+        print("  Usage: c_hyper60() status | c_hyper60(true) force 60Hz | c_hyper60(false) force 30Hz")
+    end
+    return sim_hz
+end)
 
 -- =============================================================================
 -- [L2-1] C++ FastDataDumper Bridge (100% Byte-Compatible Vanilla Save Format)
@@ -1727,6 +2473,60 @@ rawset(G, "c_hyperstats", function()
             and "  [原生] 未安装原生插件 (当前以纯 Lua 优化模式运行)"
             or "  [Native] iphlpapi.dll / libhypercore.so not installed (running pure-Lua Layer 2/3 mode)")
     end
+    -- [Base-1/2/4] Elastic 60Hz + Net-30Hz + Input Micro-Flush telemetry (pcall-guarded)
+    do
+        local tel = HC_ReadTelemetry()
+        local net_stats = nil
+        do
+            local fnS = rawget(G, "HyperCore_GetStats")
+            if type(fnS) == "function" then
+                local okS, sS = pcall(fnS)
+                if okS and type(sS) == "table" then net_stats = sS end
+            end
+        end
+        local tel_sim = (tel ~= nil) and tel.sim_hz or 0
+        local tel_net = (tel ~= nil) and tel.net_hz or ((net_stats ~= nil and type(net_stats.net_tick_rate) == "number") and net_stats.net_tick_rate or 0)
+        local tel_ema = (tel ~= nil) and tel.ema or 0
+        local tel_p95 = (tel ~= nil) and tel.p95 or 0
+        local tel_eff = (tel ~= nil) and tel.effective_hz or 0
+        local tel_ovl = (tel ~= nil) and math.floor(tel.overload + 0.5) or 0
+        local tel_mf = (tel ~= nil) and tel.micro_flush or 0
+        local net_mode = (net_stats ~= nil and type(net_stats.net_tick_mode) == "number") and net_stats.net_tick_mode or HC_LUA_STATS.net_tick_mode
+        local ovl_name = (tel_ovl >= 2) and (zh and "红" or "RED") or ((tel_ovl == 1) and (zh and "黄" or "YELLOW") or (zh and "绿" or "GREEN"))
+        local streak_txt = string.format("%d/%d", HC_SIM60_STATE.low_streak or 0, HC_SIM60_LOW_SAMPLES)
+        local down_txt = string.format("%d/%d", HC_SIM60_STATE.high_streak or 0, HC_SIM60_HIGH_SAMPLES)
+        local rname = HC_REASON_NAMES[HC_SIM60_STATE.last_reason or 0] or tostring(HC_SIM60_STATE.last_reason or 0)
+        if zh then
+            print(string.format("  [ELASTIC60] 策略=%s 启用=%s | 逻辑刻=%dHz 有效=%.1fHz | MSPT=%.2fms P95=%.2fms 过载=%d(%s) | 低载连续=%s 过载连续=%s 冷却=%.1fs | 最后原因=%s | 混装冲突=%d 宽限=%d",
+                OPT_SIM60_POLICY, tostring(OPT_SIM_60HZ), math.floor(tel_sim + 0.5), tel_eff,
+                tel_ema, tel_p95, tel_ovl, ovl_name, streak_txt, down_txt,
+                HC_SIM60_STATE.cooldown_left or 0, rname,
+                HC_LUA_STATS.sim60_mixed_snapshot, HC_LUA_STATS.sim60_unacked_snapshot))
+            print(string.format("  [NET30] 模式=%s 网络快照=%dHz 配置=%s | 升降档=%d/%d (混装降档=%d)",
+                tostring(net_mode), math.floor(tel_net + 0.5),
+                tostring(OPT_NET30 and 30 or 15),
+                HC_LUA_STATS.sim60_ups, HC_LUA_STATS.sim60_downs, HC_LUA_STATS.sim60_mixed_downgrades))
+            local mf_in = (net_stats ~= nil and type(net_stats.micro_flush_inputs) == "number") and net_stats.micro_flush_inputs or 0
+            local mf_co = (net_stats ~= nil and type(net_stats.micro_flush_coalesced) == "number") and net_stats.micro_flush_coalesced or 0
+            print(string.format("  [MICROFLUSH] 实际唤醒=%d 归类输入=%d 同刻合并=%d | 握手确认=%d 遥测发送=%d",
+                tel_mf, mf_in, mf_co, HC_LUA_STATS.sim60_client_acks, HC_LUA_STATS.telemetry_sends))
+        else
+            print(string.format("  [ELASTIC60] policy=%s enabled=%s | sim=%dHz eff=%.1fHz | MSPT=%.2fms P95=%.2fms overload=%d(%s) | low_streak=%s high_streak=%s cooldown=%.1fs | last_reason=%s | mixed=%d grace=%d",
+                OPT_SIM60_POLICY, tostring(OPT_SIM_60HZ), math.floor(tel_sim + 0.5), tel_eff,
+                tel_ema, tel_p95, tel_ovl, ovl_name, streak_txt, down_txt,
+                HC_SIM60_STATE.cooldown_left or 0, rname,
+                HC_LUA_STATS.sim60_mixed_snapshot, HC_LUA_STATS.sim60_unacked_snapshot))
+            print(string.format("  [NET30] mode=%s net_tick_rate=%dHz cfg=%s | transitions up/down=%d/%d (mixed_downs=%d)",
+                tostring(net_mode), math.floor(tel_net + 0.5),
+                tostring(OPT_NET30 and 30 or 15),
+                HC_LUA_STATS.sim60_ups, HC_LUA_STATS.sim60_downs, HC_LUA_STATS.sim60_mixed_downgrades))
+            local mf_in = (net_stats ~= nil and type(net_stats.micro_flush_inputs) == "number") and net_stats.micro_flush_inputs or 0
+            local mf_co = (net_stats ~= nil and type(net_stats.micro_flush_coalesced) == "number") and net_stats.micro_flush_coalesced or 0
+            print(string.format("  [MICROFLUSH] flushes=%d inputs=%d coalesced=%d | client_acks=%d telemetry_sends=%d",
+                tel_mf, mf_in, mf_co, HC_LUA_STATS.sim60_client_acks, HC_LUA_STATS.telemetry_sends))
+        end
+    end
+
     print(zh
         and string.format("  [Lua优化] 鱼人短路=%d 过滤=%d 错峰苏醒=%d 惰性腐烂(暂停=%d 同步=%d 退让=%d) 极速存档=%d/%d 自动堆叠=%d 野牛拦截=%d",
             HC_LUA_STATS.merm_retarget_shortcircuits,

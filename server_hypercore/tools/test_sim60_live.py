@@ -15,7 +15,8 @@ R3.1 End-to-End Live Headless Verification of DST HyperCore Server:
     - Verifies FastDataDumper fail-reason safety live in Server Lua (cycle -> slow cycle-safe,
       NaN -> controlled pcall error).
     - Stage 1C (Live 60->30Hz): calls HyperCore_SetSimTickRate(30), verifies GetTickTime==1/30,
-      measures 1.0s real-time pacing (~30 ticks), verifies U=15(2) RESTORED in DLL log!
+      measures 1.0s real-time pacing (~30 ticks), verifies FAST U=30(n) RESTORED in DLL log
+    (Plan-A default net_tick_rate_30hz=30 upgrades vanilla 15Hz -> 30Hz instead of falling back to 15Hz)!
     - Records exact carrot/meat freshness, triggers ms_save, waits for snapshot write, c_shutdown(true).
   Phase 2 (100% Pure 30Hz Vanilla Reload of Exact Phase 1 Save):
     - Removes iphlpapi.dll and disables dst_hypercore_server mod.
@@ -33,7 +34,7 @@ import shutil
 import subprocess
 import sys
 
-ROOT = r"C:\Users\Administrator\.gemini\antigravity\scratch\dst_hypercore_server"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME = os.path.join(ROOT, "bench_runtime")
 BIN64 = os.path.join(RUNTIME, "bin64")
 MODS_DIR = os.path.join(RUNTIME, "mods")
@@ -158,8 +159,8 @@ AddSimPostInit(function()
                 assert(meat_pct < 0.72 and meat_pct > 0.10, "meat StopPerishing lazy settlement anomalous: " .. tostring(meat_pct))
 
                 -- Verify live Server FastDataDumper fail-reason safety (#06) + v1.4.0 FastJson/EntityScript/c_hyperprof!
-                assert(G.HyperCore_Version() == "DST-HyperCore-Server/1.5.0",
-                       "Expected v1.5.0 HyperCore_Version, got " .. tostring(G.HyperCore_Version()))
+                assert(G.HyperCore_Version() == "DST-HyperCore-Server/1.6.0",
+                       "Expected v1.6.0 HyperCore_Version, got " .. tostring(G.HyperCore_Version()))
                 local cyc = {}
                 cyc.self_ref = cyc
                 local dumped_cyc = G.DataDumper(cyc, nil, true)
@@ -399,7 +400,12 @@ def main():
         assert m_fsn and (int(m_fsn.group(1)) + int(m_fsn.group(2))) > 0, f"FAIL: FsNeg still (0/0) in live server log! m={m_fsn and m_fsn.groups()}"
         print(f"[SIM60_VERIFY] Live FsNeg verified active: hits={m_fsn.group(1)} misses={m_fsn.group(2)}")
         assert "Synced Server NetworkTickRate -> U=60(1) for 60Hz SimTick" in dll_log1, "FAIL (#04): 60Hz U=60(1) sync missing!"
-        assert "Synced Server NetworkTickRate -> U=15(2) for 30Hz SimTick" in dll_log1, "FAIL (#04): 60->30Hz U=15(2) restore missing!"
+        # Plan-A 底座1: default net_tick_rate_30hz=30 (Fast30) means the 30Hz restore is the FAST 30Hz
+        # dispatch (U=30), never the laggy vanilla 15Hz. ticks-per-snapshot = simHz / U.
+        assert re.search(r"Synced Server NetworkTickRate -> U=30\(\d+\) for 30Hz SimTick", dll_log1), \
+            "FAIL (#04): 60->30Hz fast U=30(n) restore missing!"
+        assert "Synced Server NetworkTickRate -> U=15(2) for 30Hz SimTick" not in dll_log1, \
+            "FAIL (#04): 60->30Hz must NOT regress to vanilla 15Hz under default Fast30 mode!"
 
         m_mark = re.search(r"PRE_SAVE_MARKERS carrot_pct=([0-9.]+) meat_pct=([0-9.]+)", out1)
         assert m_mark, "Missing PRE_SAVE_MARKERS in Phase 1 output!"

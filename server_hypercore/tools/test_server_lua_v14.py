@@ -16,7 +16,8 @@ import shutil
 import subprocess
 import sys
 
-SERVER_REPO = r"C:\Users\Administrator\.gemini\antigravity\scratch\dst_hypercore_server"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SERVER_REPO = ROOT
 SERVER_MOD  = os.path.join(SERVER_REPO, "server_mod")
 BENCH_RT    = os.path.join(SERVER_REPO, "bench_runtime")
 BIN64       = os.path.join(BENCH_RT, "bin64")
@@ -67,10 +68,11 @@ AddSimPostInit(function()
             }
             setfenv(fn_info, env_zh)
             fn_info()
-            assert(env_zh.version == "1.6.0-beta3", "Expected ZH modinfo version 1.6.0-beta3, got " .. tostring(env_zh.version))
-            assert(env_zh.dnh_github == "wangxu1428/DST-HyperSmooth-240FPS" and env_zh.dnh_github_asset == "iphlpapi.dll",
-                "Missing/invalid DNH declaration in server modinfo.lua")
-            assert(#env_zh.configuration_options == 9, "Expected 9 server modinfo options, got " .. tostring(#env_zh.configuration_options))
+            assert(env_zh.version == "1.6.0-beta5", "Expected ZH modinfo version 1.6.0-beta5, got " .. tostring(env_zh.version))
+            assert(env_zh.dnh_github == "wangxu1428/DST-HyperCore-Server" and env_zh.dnh_github_asset == "iphlpapi.dll",
+                "Missing/invalid DNH declaration in server modinfo.lua (got " .. tostring(env_zh.dnh_github) .. ")")
+            assert(#env_zh.configuration_options == 12,
+                "Expected 12 server modinfo options (9 legacy + 3 new), got " .. tostring(#env_zh.configuration_options))
 
             local env_en = {
                 folder_name = "hypercore_server",
@@ -79,11 +81,11 @@ AddSimPostInit(function()
             }
             setfenv(fn_info, env_en)
             fn_info()
-            assert(env_en.version == "1.6.0-beta3", "Expected EN modinfo version 1.6.0-beta3, got " .. tostring(env_en.version))
+            assert(env_en.version == "1.6.0-beta5", "Expected EN modinfo version 1.6.0-beta5, got " .. tostring(env_en.version))
             assert(type(env_en.name) == "string" and env_en.name ~= env_zh.name, "EN/ZH server name must differ")
             assert(type(env_en.description) == "string" and env_en.description ~= env_zh.description, "EN/ZH server description must differ")
-            assert(#env_en.configuration_options == 9, "Expected 9 EN options")
-            for i = 1, 9 do
+            assert(#env_en.configuration_options == 12, "Expected 12 EN options, got " .. tostring(#env_en.configuration_options))
+            for i = 1, 12 do
                 local z = env_zh.configuration_options[i]
                 local e = env_en.configuration_options[i]
                 assert(z.name == e.name, "Option key mismatch at index " .. tostring(i))
@@ -93,11 +95,36 @@ AddSimPostInit(function()
                     assert(z.options[j].data == e.options[j].data, "Sub-option data mismatch for " .. tostring(z.name))
                 end
             end
+            -- The 9 pre-existing options must be untouched (names + defaults byte-identical)
+            local legacy_names = {
+                "opt_fast_dumper", "opt_merm_retarget", "opt_staggered_wake", "opt_lazy_perishable",
+                "opt_offline_autostack", "opt_wild_beefalo_cap", "opt_sim_60hz", "hardware_tier",
+                "opt_replica_pacing",
+            }
+            for i = 1, 9 do
+                assert(env_en.configuration_options[i].name == legacy_names[i],
+                    "Legacy option #" .. tostring(i) .. " renamed: " .. tostring(env_en.configuration_options[i].name))
+            end
             assert(env_en.configuration_options[8].name == "hardware_tier" and env_en.configuration_options[8].default == 1,
                 "Expected option #8 to be hardware_tier with default 1")
             assert(env_en.configuration_options[9].name == "opt_replica_pacing" and env_en.configuration_options[9].default == -1,
                 "Expected option #9 to be opt_replica_pacing with default -1")
-            print("[SERVER_V14_TEST] 1. Bare-sandbox server modinfo.lua ZH+EN PASS (v1.6.0, 9 opts)")
+            -- The 3 NEW Plan-A options (底座1/2/4) with their frozen defaults
+            local o10 = env_en.configuration_options[10]
+            local o11 = env_en.configuration_options[11]
+            local o12 = env_en.configuration_options[12]
+            assert(o10.name == "opt_net30" and o10.default == true,
+                "Expected #10 opt_net30 default true, got " .. tostring(o10.name) .. "/" .. tostring(o10.default))
+            assert(o11.name == "opt_sim60_policy" and o11.default == "auto",
+                "Expected #11 opt_sim60_policy default 'auto', got " .. tostring(o11.name) .. "/" .. tostring(o11.default))
+            assert(o12.name == "opt_telemetry_broadcast" and o12.default == true,
+                "Expected #12 opt_telemetry_broadcast default true, got " .. tostring(o12.name) .. "/" .. tostring(o12.default))
+            -- opt_sim60_policy must offer exactly auto|overload|force
+            local pol = {}
+            for _, sub in ipairs(o11.options) do pol[tostring(sub.data)] = true end
+            assert(pol["auto"] and pol["overload"] and pol["force"],
+                "opt_sim60_policy must offer auto|overload|force")
+            print("[SERVER_V14_TEST] 1. Bare-sandbox server modinfo.lua ZH+EN PASS (v1.6.0-beta5, 12 opts, DNH=DST-HyperCore-Server)")
         end
 
         -- =====================================================================
@@ -469,6 +496,161 @@ AddSimPostInit(function()
                             wag:Remove()
                             tool:Remove()
                             print("[SERVER_V14_TEST] 10. Wagstaff 60Hz erode() Tick-Boundary Guard PASS (wagstaff_npc + wagstaff_tool_1)")
+                        end
+
+                        -- =====================================================
+                        -- Test 11: Plan-A 底座2+4 native MSPT rolling-window telemetry
+                        --          + 底座1 NetTickRate mode + 底座3 input micro-flush masks
+                        -- =====================================================
+                        do
+                            assert(type(G.HyperCore_GetTelemetry) == "function", "Test 11a: missing HyperCore_GetTelemetry")
+                            assert(type(G.HyperCore_SetInputFlushMasks) == "function", "Test 11b: missing HyperCore_SetInputFlushMasks")
+                            assert(type(G.HyperCore_SetNetTickRateMode) == "function", "Test 11c: missing HyperCore_SetNetTickRateMode")
+                            assert(type(G.HyperCore_RegisterInputFlushMasks) == "function", "Test 11d: missing G.HyperCore_RegisterInputFlushMasks")
+
+                            local sim_hz, net_hz, ema, p95, eff, overload, flush = G.HyperCore_GetTelemetry()
+                            assert(type(sim_hz) == "number" and (sim_hz == 30 or sim_hz == 60),
+                                "Test 11e: sim_hz invalid: " .. G.tostring(sim_hz))
+                            assert(type(net_hz) == "number" and net_hz >= 0 and net_hz <= 250,
+                                "Test 11f: net_hz invalid: " .. G.tostring(net_hz))
+                            assert(type(ema) == "number" and ema >= 0 and ema < 10000, "Test 11g: tick_ema_ms invalid")
+                            assert(type(p95) == "number" and p95 >= 0, "Test 11h: tick_p95_recent_ms invalid")
+                            assert(type(eff) == "number" and eff >= 0, "Test 11i: effective_hz invalid")
+                            assert(type(overload) == "number" and overload >= 0 and overload <= 2,
+                                "Test 11j: overload_level must be 0..2, got " .. G.tostring(overload))
+                            assert(type(flush) == "number" and flush >= 0, "Test 11k: micro_flush_count invalid")
+
+                            -- 8-arg contract packing must be accepted (zeros = clear all categories)
+                            assert(G.HyperCore_SetInputFlushMasks(0, 0, 0, 0, 0, 0, 0, 0) == true,
+                                "Test 11l: SetInputFlushMasks(8 args) must return true")
+                            -- restore the real name-derived masks registered by modmain
+                            G.HyperCore_RegisterInputFlushMasks()
+                            assert(G.HyperCore_SetNetTickRateMode(30) == true,
+                                "Test 11m: SetNetTickRateMode(30) must return true for a valid mode")
+
+                            local st = G.HyperCore_GetStats()
+                            assert(type(st["tick_ema_ms"]) == "number", "Test 11n: missing stats key tick_ema_ms")
+                            assert(type(st["tick_p95_recent_ms"]) == "number", "Test 11o: missing stats key tick_p95_recent_ms")
+                            assert(type(st["effective_hz"]) == "number", "Test 11p: missing stats key effective_hz")
+                            assert(type(st["net_tick_rate"]) == "number", "Test 11q: missing stats key net_tick_rate")
+                            assert(type(st["net_tick_mode"]) == "number", "Test 11r: missing stats key net_tick_mode")
+                            assert(type(st["overload_level"]) == "number", "Test 11s: missing stats key overload_level")
+                            assert(type(st["micro_flush_count"]) == "number", "Test 11t: missing stats key micro_flush_count")
+                            assert(type(st["micro_flush_inputs"]) == "number", "Test 11u: missing stats key micro_flush_inputs")
+                            assert(type(st["micro_flush_coalesced"]) == "number", "Test 11v: missing stats key micro_flush_coalesced")
+                            print(G.string.format("[SERVER_V14_TEST] 11. Native MSPT rolling-window telemetry + NetTickRate mode + input micro-flush mask API PASS (sim=%dHz net=%dHz ema=%.2fms p95=%.2fms ov=%d flush=%d)",
+                                sim_hz, net_hz, ema, p95, overload, flush))
+                        end
+
+                        -- =====================================================
+                        -- Test 12: Plan-A 底座2 elastic 60Hz state machine + mixed-client shield
+                        --          + HyperCoreProto protocol slots + c_hyper60/c_hyperstats
+                        -- =====================================================
+                        do
+                            assert(type(G.HyperCore_Sim60Step) == "function", "Test 12a: missing G.HyperCore_Sim60Step")
+
+                            -- 3 consecutive overload samples at 60Hz -> down to 30Hz, reason 1 (overload)
+                            local st1 = { mixed = 0, unacked = 0, low_streak = 0, high_streak = 0, cooldown_left = 0, sim_hz = 60, last_reason = 0 }
+                            local dec
+                            for i = 1, 3 do
+                                dec, st1 = G.HyperCore_Sim60Step(st1,
+                                    { sim_hz = 60, net_hz = 60, ema = 18.0, p95 = 20.0, overload = 2, unacked = 0, mixed = 0, policy = "auto", dt = 1.0 })
+                            end
+                            assert(dec.action == "down" and dec.reason == 1 and dec.hz == 30,
+                                "Test 12b: 3x overload must downgrade 60->30 reason=1, got " .. G.tostring(dec.action) .. "/" .. G.tostring(dec.reason))
+
+                            -- mixed/vanilla client -> immediate downgrade, reason 2 (mixed_client)
+                            local dec2 = G.HyperCore_Sim60Step(
+                                { mixed = 0, unacked = 0, low_streak = 0, high_streak = 0, cooldown_left = 0, sim_hz = 60, last_reason = 0 },
+                                { sim_hz = 60, net_hz = 60, ema = 5.0, p95 = 6.0, overload = 0, unacked = 1, mixed = 1, policy = "auto", dt = 1.0 })
+                            assert(dec2.action == "down" and dec2.reason == 2 and dec2.hz == 30,
+                                "Test 12c: mixed client must downgrade immediately reason=2, got " .. G.tostring(dec2.action) .. "/" .. G.tostring(dec2.reason))
+
+                            -- policy "force" -> never auto-transition
+                            local dec3 = G.HyperCore_Sim60Step(
+                                { sim_hz = 60, cooldown_left = 0 },
+                                { sim_hz = 60, ema = 30.0, p95 = 40.0, overload = 2, mixed = 2, policy = "force", dt = 1.0 })
+                            assert(dec3.action == "none", "Test 12d: policy force must not auto-transition")
+                            local dec3b = G.HyperCore_Sim60Step(
+                                { sim_hz = 30, cooldown_left = 0, low_streak = 999 },
+                                { sim_hz = 30, ema = 1.0, p95 = 1.0, overload = 0, mixed = 0, policy = "force", dt = 1.0 })
+                            assert(dec3b.action == "none", "Test 12e: policy force must not auto-upgrade either")
+
+                            -- 19 low clean samples -> still none; 20th -> up reason 3 (recovering)
+                            local st4 = { mixed = 0, unacked = 0, low_streak = 0, high_streak = 0, cooldown_left = 0, sim_hz = 30, last_reason = 2 }
+                            local dec4
+                            for i = 1, 19 do
+                                dec4, st4 = G.HyperCore_Sim60Step(st4,
+                                    { sim_hz = 30, net_hz = 30, ema = 8.0, p95 = 9.0, overload = 0, unacked = 0, mixed = 0, policy = "auto", dt = 1.0 })
+                            end
+                            assert(dec4.action == "none", "Test 12f: 19 low samples must NOT recover yet (hysteresis)")
+                            dec4, st4 = G.HyperCore_Sim60Step(st4,
+                                { sim_hz = 30, net_hz = 30, ema = 8.0, p95 = 9.0, overload = 0, unacked = 0, mixed = 0, policy = "auto", dt = 1.0 })
+                            assert(dec4.action == "up" and dec4.reason == 3 and dec4.hz == 60,
+                                "Test 12g: 20th low clean sample must recover 30->60 reason=3, got " .. G.tostring(dec4.action) .. "/" .. G.tostring(dec4.reason))
+
+                            -- no flip-flop: a single high sample after recovery must NOT downgrade again
+                            local dec5 = G.HyperCore_Sim60Step({ sim_hz = 60, cooldown_left = 0 },
+                                { sim_hz = 60, ema = 18.0, p95 = 20.0, overload = 2, policy = "auto", dt = 1.0 })
+                            assert(dec5.action == "none", "Test 12h: single high sample must not flip 60->30 (3-sample debounce)")
+
+                            -- malformed / nil sample must never raise
+                            local ok_step, dec6 = G.pcall(G.HyperCore_Sim60Step, nil, nil)
+                            assert(ok_step and type(dec6) == "table" and dec6.action ~= nil,
+                                "Test 12i: Sim60Step(nil,nil) must be nil-safe")
+
+                            -- Production protocol predicates: only strict positive Ack plus
+                            -- legal v2 Hello/current rate can count as compatible or receive telemetry.
+                            local ack_ok = G.HyperCore_ProtocolAckCompatible
+                            local telemetry_ok = G.HyperCore_ShouldSendTelemetry
+                            assert(type(ack_ok) == "function" and type(telemetry_ok) == "function",
+                                "Test 12j: missing production protocol predicates")
+                            local valid = { proto = 2, sim_hz = 30, compatible = true, ack = true }
+                            assert(ack_ok(valid, 1, 30) and ack_ok(valid, true, 30),
+                                "Test 12k: positive v2 Ack must validate")
+                            assert(not ack_ok(valid, 0, 30) and not ack_ok(valid, false, 30)
+                                and not ack_ok(valid, nil, 30) and not ack_ok(valid, "1", 30),
+                                "Test 12l: zero/false/nil/invalid Ack must reject")
+                            assert(not ack_ok({ proto = 1, sim_hz = 30 }, 1, 30)
+                                and not ack_ok({ proto = 2, sim_hz = 29 }, 1, 30)
+                                and not ack_ok({ proto = 2, sim_hz = 60 }, 1, 30),
+                                "Test 12m: illegal proto or reported rate must reject")
+                            assert(telemetry_ok(valid), "Test 12o: compatible acked v2 client must receive telemetry")
+                            local old_send = G.SendModRPCToClient
+                            local send_calls = {}
+                            G.SendModRPCToClient = function(rpc, userid, ...)
+                                send_calls[#send_calls + 1] = { rpc = rpc, userid = userid }
+                                return true
+                            end
+                            local unacked_sent = G.HyperCore_SendTelemetryIfCompatible(
+                                "hc_test_unacked", { proto = 0, sim_hz = 30, compatible = nil, ack = false }, 30, 30, 0, 0, 0, 6)
+                            assert(unacked_sent == false and #send_calls == 0,
+                                "Test 12p: unhandshaken player must cause zero ServerTelemetry SendModRPCToClient calls")
+                            local acked_sent = G.HyperCore_SendTelemetryIfCompatible(
+                                "hc_test_acked", valid, 30, 30, 0, 0, 0, 0)
+                            local telemetry_slot = G.CLIENT_MOD_RPC["HyperCoreProto"]["ServerTelemetry"]
+                            assert(acked_sent == true and #send_calls == 1
+                                and send_calls[1].rpc == telemetry_slot
+                                and send_calls[1].userid == "hc_test_acked",
+                                "Test 12q: compatible acked player must cause exactly one ServerTelemetry call")
+                            G.SendModRPCToClient = old_send
+
+                            -- console commands must be pcall-clean (native present here)
+                            local ok_c60, _ = G.pcall(G.c_hyper60)
+                            assert(ok_c60, "Test 12r: c_hyper60() raised a Lua error")
+                            local ok_cst, _ = G.pcall(G.c_hyperstats)
+                            assert(ok_cst, "Test 12s: c_hyperstats() raised a Lua error")
+
+                            -- HyperCoreProto protocol slots (SimTickRate legacy + ServerTelemetry new)
+                            local cmr = G.rawget(G, "CLIENT_MOD_RPC")
+                            local ns = type(cmr) == "table" and cmr["HyperCoreProto"] or nil
+                            assert(type(ns) == "table" and ns["SimTickRate"] ~= nil,
+                                "Test 12l: HyperCoreProto/SimTickRate slot missing")
+                            assert(ns["ServerTelemetry"] ~= nil,
+                                "Test 12m: HyperCoreProto/ServerTelemetry slot missing (new telemetry RPC)")
+                            assert(G.HyperCoreLuaStats ~= nil and G.HyperCoreLuaStats.net_tick_mode ~= nil,
+                                "Test 12n: HyperCoreLuaStats.net_tick_mode missing")
+                            print("[SERVER_V14_TEST] 12. Elastic 60Hz Sim60Step state machine + mixed-client shield + c_hyper60/c_hyperstats + HyperCoreProto slots PASS")
                         end
 
                         print("[SERVER_V14_TEST] ALL_PASS")

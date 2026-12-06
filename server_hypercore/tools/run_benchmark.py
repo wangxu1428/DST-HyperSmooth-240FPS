@@ -32,7 +32,7 @@ import subprocess
 import threading
 import time
 
-ROOT = r"C:\Users\Administrator\.gemini\antigravity\scratch\dst_hypercore_server"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DST_DIR = r"D:\steam\steamapps\common\Don't Starve Together"
 RUNTIME = os.path.join(ROOT, "bench_runtime")
 BIN64 = os.path.join(RUNTIME, "bin64")
