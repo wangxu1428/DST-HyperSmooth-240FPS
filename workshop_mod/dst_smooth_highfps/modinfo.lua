@@ -10,6 +10,11 @@ name = L("HyperSmooth · 饥荒超帧丝滑纯净引擎", "DST HyperSmooth — P
 description = L([[
 让《饥荒联机版》真正顺滑起来的纯客户端高帧加速模组（标准纯净版 · 100% 不改原版画面）。
 
+【v2.9.9-pure 暗夜工坊新版面板 & 局内实时阻尼微调】
+1. 全新重绘「暗夜工坊 · 曜石暖金」局内面板：自研 4× 超采抗锯齿圆角图集、柔和阴影、240Hz 缓动胶囊开关与机械圆形进度滑块，告别旧版直角菜单。
+2. 新增局内实时微调条：面板直接实时调节「走路微抖阻尼」「镜头平滑阻尼」与「面板显示大小（75%~150%）」，点数值一键重置，同时修复英文副标题排版溢出。
+3. 100% 保持纯血零画质接管：完全不碰任何着色器或画面滤镜，直接兼容现有 v2.9.8-pure 的 bin64/dinput8.dll。
+
 【v2.9.8-pure 手感与稳帧大更新】
 1. 关掉「行为预测」走路不再一顿一顿的：打 Boss 关预测走位更跟手，撞墙不穿模回弹，人物、影子、光源和镜头完全同步不劈叉。
 2. 走路和转镜头的「丝滑阻尼感」回来了：起步/急停/转向、镜头跟随、按 Q/E 旋转和滚轮缩放都更柔和顺手，不会生硬也不会晃过头（模组配置可自由选档，或局内按 ~ 用 c_hsopt('walkdamp', 1) / c_hsopt('camdamp', 1) 实时微调）。
@@ -29,6 +34,11 @@ description = L([[
 ]], [[
 Pure client-side high-FPS & smooth-motion engine for Don't Starve Together (Standard Pure Edition — 100% stock visuals, zero shader or lighting overrides).
 
+[What's New in v2.9.9-pure]
+1. Redesigned Obsidian & Warm Brass Atelier Panel: Custom 4x-supersampled anti-aliased rounded UI atlas, soft drop shadows, 240Hz animated capsule switches, and machined slider knobs.
+2. Live In-Game Damping & Scale Controls: Adjust Walk Micro-Jitter Damping, Camera Follow Smoothing, and Panel Display Scale (75%-150%) live in-game (click any value to reset), plus fixed EN header spacing.
+3. Still 100% Pure Zero-Visual-Hooks: Zero shader overrides; fully compatible with existing v2.9.8-pure bin64/dinput8.dll.
+
 [What's New in v2.9.8-pure]
 1. Smooth Walking Even With Lag Compensation OFF: No more choppy stutter or sticky starts during boss kiting; wall-safe responsiveness keeps character, shadow, light, and camera perfectly aligned.
 2. Silky Character & Camera Damping: Naturally damped walk start/stop/turn, smooth camera follow, Q/E rotation, and mouse-wheel zoom with zero overshoot (configurable in Mod Config or live via c_hsopt('walkdamp', 1) / c_hsopt('camdamp', 1)).
@@ -46,7 +56,7 @@ Check out our brand-new HyperShade v3.0.0 Studio Edition on GitHub (studio-editi
 GitHub: github.com/wangxu1428/DST-HyperSmooth-240FPS
 ]])
 author = "Hakimi Tech Lab"
-version = "2.9.8-pure"
+version = "2.9.9-pure"
 dnh_github = "wangxu1428/DST-HyperSmooth-240FPS"
 dnh_github_asset = "dinput8.dll"
 

@@ -20,7 +20,12 @@ local tonumber = GLOBAL.tonumber
 local tostring = GLOBAL.tostring
 local select = GLOBAL.select
 
--- Pure Performance Edition: zero custom shaders or visual override assets.
+-- Pure Performance Edition: zero custom shaders or world visual override assets.
+-- Only register the in-game UI panel sprite atlas (pure HUD widget graphics).
+Assets = {
+    Asset("ATLAS", "images/hs_ui_atlas.xml"),
+    Asset("IMAGE", "images/hs_ui_atlas.tex"),
+}
 HS_TogglePanel = false
 HS_PanelTickTelemetry = false
 HS_PanelNotifySync = false
@@ -320,6 +325,9 @@ local TUNE_BOUNDS = {
     power_b        = { min = 0.50,  max = 1.60,  default = 1.00 },
     vignette       = { min = 0.00,  max = 0.50,  default = 0.00 },
     grain          = { min = 0.00,  max = 0.60,  default = 0.00 },
+    -- Pure Motion Feel Controls (zero visual hooks; live damping tuning)
+    walk_damping   = { min = 0.00,  max = 1.50,  default = 1.00 },
+    camera_damping = { min = 0.00,  max = 1.50,  default = 1.00 },
     -- Reversible Vanilla Filters
     vanilla_cc     = { min = 0.00,  max = 1.00,  default = 1.00 },
     snow_cap       = { min = 0.00,  max = 1.00,  default = 1.00 },
@@ -433,10 +441,12 @@ local function ClampTuneValue(key, v)
 end
 
 local function GetActiveVisTune()
-    if current_visual_preset == 3 then
-        return vis_tune
+    local t = (current_visual_preset == 3) and vis_tune or (PRESET_TUNE[current_visual_preset] or PRESET_TUNE[0])
+    if type(t) == "table" then
+        t.walk_damping   = (type(HS_CFG.WALK_DAMPING) == "number") and HS_CFG.WALK_DAMPING or 1.0
+        t.camera_damping = (type(HS_CFG.CAMERA_DAMPING) == "number") and HS_CFG.CAMERA_DAMPING or 1.0
     end
-    return PRESET_TUNE[current_visual_preset] or PRESET_TUNE[0]
+    return t
 end
 local current_skeletal_tween = HS_CFG.SKELETAL_TWEEN and true or false
 local current_low_latency = HS_CFG.LOW_LATENCY_INPUT and true or false
@@ -8707,7 +8717,29 @@ HS_PanelApi = {
         hud_dirty_now = true
     end,
     StepTune = function(field, delta)
-        if (field ~= "anim_spline" and field ~= "anim_crossfade") or TUNE_BOUNDS[field] == nil or type(delta) ~= "number" then
+        if TUNE_BOUNDS[field] == nil or type(delta) ~= "number" then
+            return
+        end
+        if field == "walk_damping" then
+            local cur_w = (type(HS_CFG.WALK_DAMPING) == "number") and HS_CFG.WALK_DAMPING or 1.0
+            local cv = ClampTuneValue(field, cur_w + delta)
+            HS_CFG.WALK_DAMPING = cv
+            vis_tune.walk_damping = cv
+            if PRESET_TUNE[0] then PRESET_TUNE[0].walk_damping = cv end
+            current_visual_preset = 0
+            hud_dirty_now = true
+            return
+        elseif field == "camera_damping" then
+            local cur_c = (type(HS_CFG.CAMERA_DAMPING) == "number") and HS_CFG.CAMERA_DAMPING or 1.0
+            local cv = ClampTuneValue(field, cur_c + delta)
+            HS_CFG.CAMERA_DAMPING = cv
+            vis_tune.camera_damping = cv
+            if PRESET_TUNE[0] then PRESET_TUNE[0].camera_damping = cv end
+            current_visual_preset = 0
+            hud_dirty_now = true
+            return
+        end
+        if field ~= "anim_spline" and field ~= "anim_crossfade" then
             return
         end
         local cur_val = vis_tune[field]
@@ -8720,7 +8752,21 @@ HS_PanelApi = {
         hud_dirty_now = true
     end,
     SetTune = function(field, val)
-        if field == "anim_spline" or field == "anim_crossfade" then
+        if field == "walk_damping" then
+            local cv = ClampTuneValue(field, val)
+            HS_CFG.WALK_DAMPING = cv
+            vis_tune.walk_damping = cv
+            if PRESET_TUNE[0] then PRESET_TUNE[0].walk_damping = cv end
+            current_visual_preset = 0
+            hud_dirty_now = true
+        elseif field == "camera_damping" then
+            local cv = ClampTuneValue(field, val)
+            HS_CFG.CAMERA_DAMPING = cv
+            vis_tune.camera_damping = cv
+            if PRESET_TUNE[0] then PRESET_TUNE[0].camera_damping = cv end
+            current_visual_preset = 0
+            hud_dirty_now = true
+        elseif field == "anim_spline" or field == "anim_crossfade" then
             local cv = ClampTuneValue(field, val)
             vis_tune[field] = cv
             if PRESET_TUNE[0] then PRESET_TUNE[0][field] = cv end
@@ -8733,7 +8779,19 @@ HS_PanelApi = {
     ResetTuneField = function(field)
         local b = TUNE_BOUNDS[field]
         if not b then return end
-        if field == "anim_spline" or field == "anim_crossfade" then
+        if field == "walk_damping" then
+            HS_CFG.WALK_DAMPING = b.default
+            vis_tune.walk_damping = b.default
+            if PRESET_TUNE[0] then PRESET_TUNE[0].walk_damping = b.default end
+            current_visual_preset = 0
+            hud_dirty_now = true
+        elseif field == "camera_damping" then
+            HS_CFG.CAMERA_DAMPING = b.default
+            vis_tune.camera_damping = b.default
+            if PRESET_TUNE[0] then PRESET_TUNE[0].camera_damping = b.default end
+            current_visual_preset = 0
+            hud_dirty_now = true
+        elseif field == "anim_spline" or field == "anim_crossfade" then
             vis_tune[field] = b.default
             if PRESET_TUNE[0] then PRESET_TUNE[0][field] = b.default end
             current_visual_preset = 0
