@@ -7,8 +7,8 @@ local TEMPLATES = GLOBAL.require("widgets/redux/templates")
 local pcall = GLOBAL.pcall
 local rawget = GLOBAL.rawget
 local rawset = GLOBAL.rawset
-local getmetatable = GLOBAL.getmetatable
-local setmetatable = GLOBAL.setmetatable
+local getmetatable = GLOBAL.getmetatable or rawget(_G or GLOBAL, "getmetatable")
+local setmetatable = GLOBAL.setmetatable or rawget(_G or GLOBAL, "setmetatable")
 local type = GLOBAL.type
 local pairs = GLOBAL.pairs
 local ipairs = GLOBAL.ipairs
@@ -23,6 +23,173 @@ local _os_tbl = rawget(GLOBAL, "os")
 local _os_clock = (type(_os_tbl) == "table" and type(_os_tbl.clock) == "function") and _os_tbl.clock or nil
 local _ok_ib, ImageButton = pcall(GLOBAL.require, "widgets/imagebutton")
 if not _ok_ib then ImageButton = nil end
+
+if type(modimport) == "function" then
+    pcall(modimport, "hs_locale")
+end
+
+local function NormalizeLangCode(code)
+    if type(HS_Locale) == "table" and type(HS_Locale.NormalizeLang) == "function" then
+        return HS_Locale.NormalizeLang(code)
+    end
+    if type(code) ~= "string" then return nil end
+    local s = code:lower():gsub("^%s+", ""):gsub("%s+$", "")
+    if s == "zh" or s == "zhr" or s == "zht" or s == "cn" or s == "chs" or s == "cht" or s == "chinese" then
+        return "zh"
+    elseif s == "en" or s == "eng" or s == "english" then
+        return "en"
+    elseif s == "ja" or s == "jp" or s == "jpn" or s == "japanese" then
+        return "ja"
+    elseif s == "ko" or s == "kr" or s == "kor" or s == "korean" then
+        return "ko"
+    elseif s == "auto" then
+        return "auto"
+    end
+    return nil
+end
+
+local current_mod_lang = "auto"
+do
+    local cfg_lang = (type(GetModConfigData) == "function") and GetModConfigData("mod_lang") or nil
+    local norm = NormalizeLangCode(cfg_lang)
+    if norm ~= nil then
+        current_mod_lang = norm
+    end
+end
+
+local function DetectGameLocale()
+    if type(HS_Locale) == "table" and type(HS_Locale.DetectGameLang) == "function" then
+        local ok_l, res_l = pcall(HS_Locale.DetectGameLang, GLOBAL)
+        if ok_l and (res_l == "zh" or res_l == "en" or res_l == "ja" or res_l == "ko") then
+            return res_l
+        end
+    end
+    local lt = rawget(GLOBAL, "LanguageTranslator")
+    if type(lt) == "table" and type(lt.defaultlang) == "string" and #lt.defaultlang > 0 then
+        local dl = lt.defaultlang:lower()
+        if dl == "zh" or dl == "zhr" or dl == "zht" or dl:sub(1, 2) == "zh" then
+            return "zh"
+        elseif dl == "ja" or dl == "jp" or dl == "jpn" or dl:sub(1, 2) == "ja" then
+            return "ja"
+        elseif dl == "ko" or dl == "kr" or dl == "kor" or dl:sub(1, 2) == "ko" then
+            return "ko"
+        elseif dl ~= "en" then
+            return "en"
+        end
+    end
+    local prof = rawget(GLOBAL, "Profile")
+    if type(prof) == "table" and type(prof.GetLanguageID) == "function" then
+        local ok_id, lid = pcall(prof.GetLanguageID, prof)
+        if ok_id and type(lid) == "number" then
+            if lid == 21 or lid == 22 or lid == 23 then return "zh" end
+            if lid == 20 then return "ja" end
+            if lid == 19 then return "ko" end
+        end
+    end
+    local strings = rawget(GLOBAL, "STRINGS")
+    local opt_str = type(strings) == "table" and type(strings.UI) == "table" and strings.UI.OPTIONS or nil
+    if type(opt_str) == "table" and type(opt_str.ENABLED) == "string" then
+        local ev = opt_str.ENABLED
+        if ev == "启用" or ev == "啟用" then return "zh" end
+        if ev == "オン" or ev == "有効" then return "ja" end
+        if ev == "켜짐" or ev == "사용" then return "ko" end
+    end
+    return "en"
+end
+
+local function IsGameChineseLocale()
+    return DetectGameLocale() == "zh"
+end
+
+local function ResolveUiLang()
+    if current_mod_lang == "zh" or current_mod_lang == "en"
+        or current_mod_lang == "ja" or current_mod_lang == "ko" then
+        return current_mod_lang
+    end
+    return DetectGameLocale()
+end
+
+local function ResolveUiIsZh()
+    return ResolveUiLang() == "zh"
+end
+
+local function L(zh, en, ja, ko)
+    local lang = ResolveUiLang()
+    if type(HS_Locale) == "table" and type(HS_Locale.Tr) == "function" then
+        return HS_Locale.Tr(lang, zh, en, ja, ko)
+    end
+    if lang == "zh" then return zh end
+    if lang == "ja" and ja ~= nil then return ja end
+    if lang == "ko" and ko ~= nil then return ko end
+    return en
+end
+
+local function GetDualModConflictMsg()
+    return L(
+        "[冲突提醒] 请勿同时启用标准纯净版与专业版！请仅保留一个并重进游戏",
+        "[Conflict] Do not enable Pure & Pro editions together! Keep only one enabled.",
+        "[競合警告] 純粋版とPro版を同時に有効にしないでください！どちらか1つのみ有効にしてください",
+        "[충돌 경고] 순수 버전과 프로 버전을 동시에 활성화하지 마세요! 하나만 켜 주세요"
+    )
+end
+
+-- Dual-Mod Mutual Exclusion Shield (Pure workshop-3843218492 vs Pro)
+if rawget(GLOBAL, "__HYPERSMOOTH_MOD_ACTIVE") ~= nil then
+    local cmsg = GetDualModConflictMsg()
+    if type(GLOBAL.print) == "function" then
+        GLOBAL.print("[HyperSmooth] WARNING: " .. cmsg .. " (active=" .. tostring(rawget(GLOBAL, "__HYPERSMOOTH_MOD_ACTIVE")) .. ")")
+    end
+    if type(AddClassPostConstruct) == "function" then
+        local conflict_banner_shown = false
+        AddClassPostConstruct("screens/playerhud", function(self)
+            if conflict_banner_shown then return end
+            conflict_banner_shown = true
+            if Text ~= nil and type(self) == "table" and type(self.AddChild) == "function" then
+                pcall(function()
+                    local wtxt = self:AddChild(Text(rawget(GLOBAL, "NUMBERFONT") or rawget(GLOBAL, "BODYTEXTFONT"), 22, GetDualModConflictMsg()))
+                    if wtxt.SetHAnchor and rawget(GLOBAL, "ANCHOR_RIGHT") ~= nil then wtxt:SetHAnchor(rawget(GLOBAL, "ANCHOR_RIGHT")) end
+                    if wtxt.SetVAnchor and rawget(GLOBAL, "ANCHOR_TOP") ~= nil then wtxt:SetVAnchor(rawget(GLOBAL, "ANCHOR_TOP")) end
+                    if wtxt.SetRegionSize then wtxt:SetRegionSize(1280, 30) end
+                    if wtxt.SetHAlign and rawget(GLOBAL, "ANCHOR_RIGHT") ~= nil then wtxt:SetHAlign(rawget(GLOBAL, "ANCHOR_RIGHT")) end
+                    if wtxt.SetPosition then wtxt:SetPosition(-795, -48, 0) end
+                    if wtxt.SetColour then wtxt:SetColour(1.0, 0.85, 0.32, 0.98) end
+                    if wtxt.SetClickable then wtxt:SetClickable(false) end
+                    if self.inst and type(self.inst.DoTaskInTime) == "function" then
+                        self.inst:DoTaskInTime(12.0, function()
+                            if wtxt and wtxt.inst and wtxt.inst:IsValid() then
+                                if wtxt.Kill then wtxt:Kill() elseif wtxt.Hide then wtxt:Hide() end
+                            end
+                        end)
+                    end
+                end)
+            end
+        end)
+    end
+    return
+end
+rawset(GLOBAL, "__HYPERSMOOTH_MOD_ACTIVE", "pro-3.0.0")
+
+local dual_mod_conflict_detected = false
+local dual_mod_conflict_toast_shown = false
+if type(KnownModIndex) == "table" then
+    local ok_c, has_pure = pcall(function()
+        if type(KnownModIndex.IsModEnabledAny) == "function" then
+            return KnownModIndex:IsModEnabledAny("workshop-3843218492")
+        elseif type(KnownModIndex.IsModEnabled) == "function" then
+            return KnownModIndex:IsModEnabled("workshop-3843218492")
+        end
+        return false
+    end)
+    if ok_c and has_pure == true then
+        dual_mod_conflict_detected = true
+        if type(GLOBAL.print) == "function" then
+            GLOBAL.print("[HyperSmooth] WARNING: " .. GetDualModConflictMsg())
+        end
+    end
+end
+
+HS_GetUiLang = ResolveUiLang
+HS_IsUiZh = function() return ResolveUiLang() == "zh" end
 
 local function CompareKeptPointSlots(a, b)
     if a.weight ~= b.weight then return a.weight > b.weight end
@@ -532,7 +699,6 @@ end
 local current_skeletal_tween = HS_CFG.SKELETAL_TWEEN and true or false
 local current_low_latency = HS_CFG.LOW_LATENCY_INPUT and true or false
 local current_show_fps_hud = HS_CFG.SHOW_FPS_HUD and true or false
-local current_mod_lang = "auto"
 local current_hud_mode = HS_CFG.HUD_MODE
 local fps_hud_text = nil
 local hud_dirty_now = false
@@ -545,33 +711,6 @@ end
 local function DecodeHudMode(v)
     return (v == 1) and "detail" or "simple"
 end
-
-local function IsGameChineseLocale()
-    local lt = rawget(GLOBAL, "LanguageTranslator")
-    if type(lt) == "table" and type(lt.defaultlang) == "string" and #lt.defaultlang > 0 then
-        local dl = lt.defaultlang
-        if dl == "zh" or dl == "zhr" or dl == "zht" then
-            return true
-        end
-        if dl ~= "en" then
-            return false
-        end
-    end
-    local strings = rawget(GLOBAL, "STRINGS")
-    local opt_str = type(strings) == "table" and type(strings.UI) == "table" and strings.UI.OPTIONS or nil
-    if type(opt_str) == "table" and type(opt_str.ENABLED) == "string" then
-        return opt_str.ENABLED == "启用" or opt_str.ENABLED == "啟用"
-    end
-    return false
-end
-
-local function ResolveUiIsZh()
-    if current_mod_lang == "zh" then return true end
-    if current_mod_lang == "en" then return false end
-    return IsGameChineseLocale()
-end
-
-HS_IsUiZh = ResolveUiIsZh
 
 local function IsRenderBackendOpenGL(val)
     return val == true or val == "opengl"
@@ -1198,7 +1337,7 @@ do
         spore_small = true, lightflier = true,
     }
 
-    local handheld_angle_cache = setmetatable({}, { __mode = "k" })
+    local handheld_angle_cache = (type(setmetatable) == "function") and setmetatable({}, { __mode = "k" }) or {}
     local handheld_cache_tick = 0
     function HS_M2.TickHandheldCache()
         handheld_cache_tick = handheld_cache_tick + 1
@@ -3575,6 +3714,9 @@ local function GetDllVersionStatus()
         return "outdated", "<2.8.0", EXPECTED_DLL_VERSION
     end
     local ok, raw_ver = pcall(fnVer)
+    if ok and type(raw_ver) == "string" and raw_ver:lower():find("pure", 1, true) then
+        return "wrong_flavor", raw_ver, EXPECTED_DLL_VERSION
+    end
     local dll_num, dll_clean = ParseSemVer(ok and raw_ver or nil)
     local exp_num = ParseSemVer(EXPECTED_DLL_VERSION) or 20900
     if not dll_num then
@@ -4971,7 +5113,6 @@ local TUNE_ALIASES = {
 }
 
 rawset(GLOBAL, "c_hstune", function(key, val)
-    local ui_zh = ResolveUiIsZh()
     if type(key) ~= "string" then
         local tn = GetActiveVisTune()
         GLOBAL.print(string.format(
@@ -4986,14 +5127,20 @@ rawset(GLOBAL, "c_hstune", function(key, val)
     if k == "reset" then
         for tk, b in pairs(TUNE_BOUNDS) do vis_tune[tk] = b.default end
         SyncToNativePlugin(true)
-        GLOBAL.print(ui_zh and "[HyperSmooth] 全部 80 项画质/光影/调色参数已重置为默认" or "[HyperSmooth] All 80 studio parameters reset to defaults")
+        GLOBAL.print(L(
+            "[HyperSmooth] 全部 80 项画质/光影/调色参数已重置为默认",
+            "[HyperSmooth] All 80 studio parameters reset to defaults",
+            "[HyperSmooth] 全80項目の画質/光影/調色パラメータを初期値にリセットしました",
+            "[HyperSmooth] 80개 화질/조명/색감 파라미터가 기본값으로 초기화되었습니다"
+        ))
         return
     end
     local field = TUNE_ALIASES[k] or (TUNE_BOUNDS[k] and k or nil)
     if not field then
-        GLOBAL.print(ui_zh
-            and "[HyperSmooth] 未知参数。支持全部 80 项，例如: sharp/ink/exposure/temp/tint/gamma/sun_fill/slope_r/bloom_warmth/god_rays/surface_light/shade_cool/shadow_density/shadow_length/shadow_sway/shadow_fade/shadow_smooth/glint_str/vanilla_cc/snow_cap/reset"
-            or "[HyperSmooth] Unknown param. Supports all 80 knobs e.g. sharp, ink, exposure, temp, tint, gamma, sun_fill, slope_r, bloom_warmth, god_rays, surface_light, shade_cool, shadow_density, shadow_length, shadow_sway, shadow_fade, shadow_smooth, glint_str, vanilla_cc, snow_cap, reset")
+        GLOBAL.print(L(
+            "[HyperSmooth] 未知参数。支持全部 80 项，例如: sharp/ink/exposure/temp/tint/gamma/sun_fill/slope_r/bloom_warmth/god_rays/surface_light/shade_cool/shadow_density/shadow_length/shadow_sway/shadow_fade/shadow_smooth/glint_str/vanilla_cc/snow_cap/reset",
+            "[HyperSmooth] Unknown param. Supports all 80 knobs e.g. sharp, ink, exposure, temp, tint, gamma, sun_fill, slope_r, bloom_warmth, god_rays, surface_light, shade_cool, shadow_density, shadow_length, shadow_sway, shadow_fade, shadow_smooth, glint_str, vanilla_cc, snow_cap, reset"
+        ))
         return
     end
     local b = TUNE_BOUNDS[field]
@@ -5013,24 +5160,26 @@ rawset(GLOBAL, "c_hstune", function(key, val)
 end)
 
 rawset(GLOBAL, "c_hsslot", function(action, idx)
-    local ui_zh = ResolveUiIsZh()
     local n = tonumber(idx)
     if type(action) == "string" and (action:lower() == "save" or action:lower() == "s") and n then
         local ok = SaveUserCustomSlot(n)
         GLOBAL.print(ok
-            and (ui_zh and ("[HyperSmooth] 已保存当前方案到自定义槽位 " .. n) or ("[HyperSmooth] Saved current look to Custom Slot " .. n))
+            and (L("[HyperSmooth] 已保存当前方案到自定义槽位 ", "[HyperSmooth] Saved current look to Custom Slot ", "[HyperSmooth] 現在の設定をカスタムスロットに保存: ", "[HyperSmooth] 현재 설정을 사용자 슬롯에 저장됨: ") .. n)
             or "[HyperSmooth] Invalid slot (1..3)")
         return
     elseif type(action) == "string" and (action:lower() == "load" or action:lower() == "l") and n then
         local ok = LoadUserCustomSlot(n)
         GLOBAL.print(ok
-            and (ui_zh and ("[HyperSmooth] 已载入自定义槽位 " .. n) or ("[HyperSmooth] Loaded Custom Slot " .. n))
-            or (ui_zh and ("[HyperSmooth] 槽位 " .. n .. " 为空") or ("[HyperSmooth] Custom Slot " .. n .. " is empty")))
+            and (L("[HyperSmooth] 已载入自定义槽位 ", "[HyperSmooth] Loaded Custom Slot ", "[HyperSmooth] カスタムスロットを読込: ", "[HyperSmooth] 사용자 슬롯 불러옴: ") .. n)
+            or string.format(L("[HyperSmooth] 槽位 %s 为空", "[HyperSmooth] Custom Slot %s is empty", "[HyperSmooth] スロット %s は空です", "[HyperSmooth] 슬롯 %s 이(가) 비어 있습니다"), tostring(n)))
         return
     end
-    GLOBAL.print(ui_zh
-        and "[HyperSmooth] 用法: c_hsslot('save'|'load', 1|2|3)"
-        or "[HyperSmooth] Usage: c_hsslot('save'|'load', 1|2|3)")
+    GLOBAL.print(L(
+        "[HyperSmooth] 用法: c_hsslot('save'|'load', 1|2|3)",
+        "[HyperSmooth] Usage: c_hsslot('save'|'load', 1|2|3)",
+        "[HyperSmooth] 用法: c_hsslot('save'|'load', 1|2|3)",
+        "[HyperSmooth] 사용법: c_hsslot('save'|'load', 1|2|3)"
+    ))
 end)
 
 --------------------------------------------------------------------------------
@@ -5615,7 +5764,7 @@ if type(HS_ExtRuntime) == "table" and type(HS_ExtRuntime.SetHooks) == "function"
     HS_ExtRuntime.SetHooks(function()
         HS_SHARE.ExportJsonPresetLibrary()
         if type(HS_PanelNotifySync) == "function" then HS_PanelNotifySync() end
-    end, ResolveUiIsZh)
+    end, ResolveUiLang)
 end
 
 function HS_SHARE.ReloadJsonPresetLibrary(cb)
@@ -6487,7 +6636,6 @@ rawset(GLOBAL, "c_hslook", HS_SHARE.Look.ConsoleCmd)
 rawset(GLOBAL, "c_hsmatch", HS_SHARE.Look.ConsoleCmd)
 
 rawset(GLOBAL, "c_hsclip", function(on)
-    local ui_zh = ResolveUiIsZh()
     if type(on) == "boolean" then
         HS_CFG.clip_cursor = on
     elseif type(on) == "number" then
@@ -6496,13 +6644,17 @@ rawset(GLOBAL, "c_hsclip", function(on)
         HS_CFG.clip_cursor = not (HS_CFG.clip_cursor == true)
     end
     SyncToNativePlugin(true)
-    GLOBAL.print(ui_zh
-        and ("[HyperSmooth] 双屏防甩出鼠标锁: " .. (HS_CFG.clip_cursor and "开 (ESC/控制台/切屏自动解锁)" or "关"))
-        or ("[HyperSmooth] Dual-Monitor Cursor Lock: " .. (HS_CFG.clip_cursor and "ON (auto-unlocks on Pause/Console/Alt+Tab)" or "OFF")))
+    GLOBAL.print(L(
+        "[HyperSmooth] 双屏防甩出鼠标锁: ",
+        "[HyperSmooth] Dual-Monitor Cursor Lock: ",
+        "[HyperSmooth] マルチモニタカーソルロック: ",
+        "[HyperSmooth] 듀얼모니터 커서 잠금: "
+    ) .. (HS_CFG.clip_cursor
+        and L("开 (ESC/控制台/切屏自动解锁)", "ON (auto-unlocks on Pause/Console/Alt+Tab)", "オン (ポーズ/コンソール/Alt+Tabで自動解除)", "켜짐 (일시정지/콘솔/Alt+Tab 자동해제)")
+        or L("关", "OFF", "オフ", "꺼짐")))
 end)
 
 rawset(GLOBAL, "c_hscrashreport", function()
-    local ui_zh = ResolveUiIsZh()
     local fnPath = rawget(GLOBAL, "HyperSmooth_GetCrashReportPath")
     local p = ""
     if type(fnPath) == "function" then
@@ -6510,13 +6662,19 @@ rawset(GLOBAL, "c_hscrashreport", function()
         if ok_p and type(res_p) == "string" then p = res_p end
     end
     if #p > 0 then
-        GLOBAL.print(ui_zh
-            and ("[HyperSmooth 崩溃侦探] 已就绪! 崩溃后将自动生成中英双语归因报告 -> " .. p)
-            or ("[HyperSmooth Crash Detective] Armed! Auto-writes bilingual blame report on crash -> " .. p))
+        GLOBAL.print(L(
+            "[HyperSmooth 崩溃侦探] 已就绪! 崩溃后将自动生成归因报告 -> ",
+            "[HyperSmooth Crash Detective] Armed! Auto-writes blame report on crash -> ",
+            "[HyperSmooth クラッシュ探偵] 待機中! クラッシュ時にレポートを自動生成 -> ",
+            "[HyperSmooth 크래시 분석] 대기 중! 크래시 발생 시 자동 리포트 생성 -> "
+        ) .. p)
     else
-        GLOBAL.print(ui_zh
-            and "[HyperSmooth 崩溃侦探] 需要原生 bin64/dinput8.dll v2.9.5 支持"
-            or "[HyperSmooth Crash Detective] Requires native bin64/dinput8.dll v2.9.5")
+        GLOBAL.print(L(
+            "[HyperSmooth 崩溃侦探] 需要原生 bin64/dinput8.dll v2.9.5+ 支持",
+            "[HyperSmooth Crash Detective] Requires native bin64/dinput8.dll v2.9.5+",
+            "[HyperSmooth クラッシュ探偵] ネイティブ bin64/dinput8.dll v2.9.5+ が必要です",
+            "[HyperSmooth 크래시 분석] 네이티브 bin64/dinput8.dll v2.9.5+ 이 필요합니다"
+        ))
     end
 end)
 
@@ -6527,10 +6685,14 @@ rawset(GLOBAL, "c_hsbench", function(on)
         visual_bench_pinned = on and true or false
     end
     hud_dirty_now = true
-    local ui_zh = ResolveUiIsZh()
-    GLOBAL.print(ui_zh
-        and ("[HyperSmooth] HUD 显卡/显存测试条 -> " .. (visual_bench_pinned and "常驻开启" or "仅切画质时显示"))
-        or ("[HyperSmooth] HUD GPU/VRAM benchmark strip -> " .. (visual_bench_pinned and "PINNED ON" or "AUTO")))
+    GLOBAL.print(L(
+        "[HyperSmooth] HUD 显卡/显存测试条 -> ",
+        "[HyperSmooth] HUD GPU/VRAM benchmark strip -> ",
+        "[HyperSmooth] HUD GPU/VRAM ベンチマーク表示 -> ",
+        "[HyperSmooth] HUD GPU/VRAM 벤치마크 바 -> "
+    ) .. (visual_bench_pinned
+        and L("常驻开启", "PINNED ON", "常時表示", "항상 켜짐")
+        or L("仅切画质时显示", "AUTO", "自動表示", "자동 표시")))
 end)
 
 --------------------------------------------------------------------------------
@@ -9403,8 +9565,7 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
     local opt_str = GLOBAL.STRINGS and GLOBAL.STRINGS.UI and GLOBAL.STRINGS.UI.OPTIONS
     local enabled_str = (opt_str and opt_str.ENABLED) or "Enabled"
     local disabled_str = (opt_str and opt_str.DISABLED) or "Disabled"
-    local is_zh = ResolveUiIsZh()
-    local unlimited_label = is_zh and "无限制" or "Unlimited"
+    local unlimited_label = L("无限制", "Unlimited", "無制限", "무제한")
     local has_dll = HasNativePlugin()
 
     -- Helper: read real hardware monitor refresh rates for current display/resolution
@@ -9624,31 +9785,38 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
         }
         local tip_txt, tip_div = FindGraphicsTooltipWidgets(self)
 
-        local skel_label = is_zh and "240帧骨骼/粒子补帧" or "240fps Anim & VFX"
-        local skel_tip = is_zh
-            and (has_dll and "开启全实体骨骼、位移以及雨雪/火星/法术粒子的真 240 帧连续插值（dinput8.dll 已直连，实时生效）"
-                         or "需安装 bin64/dinput8.dll 原生插件方可生效")
-            or (has_dll and "True 240fps interpolation across Skeletal Anims, World Positions & VFX Particles (dinput8.dll active)."
-                        or "Requires bin64/dinput8.dll native companion plugin.")
+        local skel_label = L("240帧骨骼/粒子补帧", "240fps Anim & VFX", "240fps 骨格/粒子補間", "240fps 애니메이션/VFX")
+        local skel_tip = has_dll
+            and L(
+                "开启全实体骨骼、位移以及雨雪/火星/法术粒子的真 240 帧连续插值（dinput8.dll 已直连，实时生效）",
+                "True 240fps interpolation across Skeletal Anims, World Positions & VFX Particles (dinput8.dll active).",
+                "全エンティティ骨格・移動・雨雪/火花/魔法パーティクルの真240fps補間を有効化（dinput8.dll接続済）",
+                "모든 엔티티 골격, 이동 및 비/눈/불꽃/마법 파티클의 진정한 240fps 보간 활성화 (dinput8.dll 연결됨)"
+            )
+            or L(
+                "需安装 bin64/dinput8.dll 原生插件方可生效",
+                "Requires bin64/dinput8.dll native companion plugin.",
+                "bin64/dinput8.dll ネイティブプラグインの導入が必要です。",
+                "bin64/dinput8.dll 네이티브 플러그인 설치가 필요합니다."
+            )
         self.hcSkeletalSpinner = CreateNativeGraphicsSpinner(skel_label, toggle_opts, skel_tip)
         self.hcSkeletalSpinner.OnChanged = function(_, data)
             self.working.hc_skeletal = data
             self:UpdateMenu()
         end
 
-        local hud_opts = is_zh and {
+        local hud_opts = {
             { text = disabled_str, data = 0 },
-            { text = "简洁模式", data = 1 },
-            { text = "详细模式", data = 2 },
-        } or {
-            { text = disabled_str, data = 0 },
-            { text = "Compact", data = 1 },
-            { text = "Detailed", data = 2 },
+            { text = L("简洁模式", "Compact", "シンプル", "간단 모드"), data = 1 },
+            { text = L("详细模式", "Detailed", "詳細", "상세 모드"), data = 2 },
         }
-        local hud_label = is_zh and "右上角 HUD 模式" or "FPS Overlay HUD"
-        local hud_tip = is_zh
-            and "在画面右上角显示简洁（帧率+延迟/丢包）或详细（含 1% Low/帧时/GL）实时状态"
-            or "Show compact (FPS + Ping/Loss) or detailed (1% Low / Frame ms / GL) top-right telemetry."
+        local hud_label = L("右上角 HUD 模式", "FPS Overlay HUD", "FPS HUD 表示", "FPS 오버레이 HUD")
+        local hud_tip = L(
+            "在画面右上角显示简洁（帧率+延迟/丢包）或详细（含 1% Low/帧时/GL）实时状态",
+            "Show compact (FPS + Ping/Loss) or detailed (1% Low / Frame ms / GL) top-right telemetry.",
+            "右上にシンプル（FPS+Ping/ロス）または詳細（1% Low/フレーム時間/GL）を表示します。",
+            "우측 상단에 간단(FPS+핑/손실) 또는 상세(1% Low/프레임시간/GL) 상태를 표시합니다."
+        )
         self.hcHudSpinner = CreateNativeGraphicsSpinner(hud_label, hud_opts, hud_tip)
         self.hcHudSpinner.OnChanged = function(_, data)
             self.working.hc_show_hud = data
@@ -9920,7 +10088,12 @@ local function TryActivate60HzSim(source_label)
         active_sim_tick_hz = 60
         InstallMonotonicClockAfterRateSwitch()
         ResetPlayerCameraTimers()
-        toast_msg = ResolveUiIsZh() and "HyperCore 60Hz 逻辑刻已开启" or "HyperCore 60Hz SimTick ACTIVE"
+        toast_msg = L(
+            "HyperCore 60Hz 逻辑刻已开启",
+            "HyperCore 60Hz SimTick ACTIVE",
+            "HyperCore 60Hz ロジック刻 有効",
+            "HyperCore 60Hz 틱레이트 활성화"
+        )
         toast_timer = 4.0
         hud_dirty_now = true
         if GLOBAL.print then
@@ -9943,7 +10116,12 @@ local function TryRestore30HzSim(source_label)
             SyncMonotonicClock(TheSim:GetTickTime())
         end
         ResetPlayerCameraTimers()
-        toast_msg = ResolveUiIsZh() and "已恢复 30Hz 原版逻辑刻" or "HyperCore 30Hz Vanilla SimTick RESTORED"
+        toast_msg = L(
+            "已恢复 30Hz 原版逻辑刻",
+            "HyperCore 30Hz Vanilla SimTick RESTORED",
+            "30Hz バニラロジック刻に復元",
+            "30Hz 바닐라 틱레이트 복원됨"
+        )
         toast_timer = 3.0
         hud_dirty_now = true
         if GLOBAL.print then
@@ -10690,20 +10868,25 @@ do
 
     rawset(GLOBAL, "c_hsprof", function(seconds)
         local dbg = rawget(GLOBAL, "debug")
-        local ui_zh = ResolveUiIsZh()
         if type(dbg) ~= "table" or type(dbg.sethook) ~= "function" or type(dbg.getinfo) ~= "function" then
             if GLOBAL.print then
-                GLOBAL.print(ui_zh
-                    and "[HyperSmooth 采样] 当前环境不支持 debug.sethook。"
-                    or "[HyperSmooth Prof] debug.sethook unavailable in this environment.")
+                GLOBAL.print(L(
+                    "[HyperSmooth 采样] 当前环境不支持 debug.sethook。",
+                    "[HyperSmooth Prof] debug.sethook unavailable in this environment.",
+                    "[HyperSmooth 計測] この環境では debug.sethook を利用できません。",
+                    "[HyperSmooth 프로파일] 이 환경에서는 debug.sethook을 사용할 수 없습니다."
+                ))
             end
             return false
         end
         if prof_active then
             if GLOBAL.print then
-                GLOBAL.print(ui_zh
-                    and "[HyperSmooth 采样] 正在采样中，请稍候。"
-                    or "[HyperSmooth Prof] Profiling already in progress.")
+                GLOBAL.print(L(
+                    "[HyperSmooth 采样] 正在采样中，请稍候。",
+                    "[HyperSmooth Prof] Profiling already in progress.",
+                    "[HyperSmooth 計測] 計測中です。しばらくお待ちください。",
+                    "[HyperSmooth 프로파일] 이미 샘플링이 진행 중입니다."
+                ))
             end
             return false
         end
@@ -10763,10 +10946,12 @@ do
             if type(HS_PanelNotifySync) == "function" then HS_PanelNotifySync() end
 
             if GLOBAL.print then
-                local fin_zh = ResolveUiIsZh()
-                GLOBAL.print(fin_zh
-                    and string.format("=== HyperSmooth Lua 热点采样 (耗时%.1fs, 样本=%d) ===", elapsed_s, total)
-                    or string.format("=== HyperSmooth Lua Hotspot Profile (%.1fs, samples=%d) ===", elapsed_s, total))
+                GLOBAL.print(string.format(L(
+                    "=== HyperSmooth Lua 热点采样 (耗时%.1fs, 样本=%d) ===",
+                    "=== HyperSmooth Lua Hotspot Profile (%.1fs, samples=%d) ===",
+                    "=== HyperSmooth Lua ホットスポット計測 (%.1fs, サンプル=%d) ===",
+                    "=== HyperSmooth Lua 핫스팟 프로파일 (%.1fs, 샘플=%d) ==="
+                ), elapsed_s, total))
                 local mlimit = math.min(5, #mrows)
                 for i = 1, mlimit do
                     GLOBAL.print(string.format("  [Mod #%d] %5.1f%% (%5d) %s", i, mrows[i].pct, mrows[i].count, mrows[i].name))
@@ -10804,9 +10989,12 @@ do
             GLOBAL.scheduler:ExecuteInTime(dur, FinishProf)
         end
         if GLOBAL.print then
-            GLOBAL.print(ui_zh
-                and string.format("[HyperSmooth 采样] 正在采样 Lua 调用热点（%.0f秒，每 2000 条指令一次）...", dur)
-                or string.format("[HyperSmooth Prof] Sampling Lua callsites for %.0fs (every 2000 instructions)...", dur))
+            GLOBAL.print(string.format(L(
+                "[HyperSmooth 采样] 正在采样 Lua 调用热点（%.0f秒，每 2000 条指令一次）...",
+                "[HyperSmooth Prof] Sampling Lua callsites for %.0fs (every 2000 instructions)...",
+                "[HyperSmooth 計測] Lua ホットスポットを %.0f秒間サンプリング中 (2000命令毎)...",
+                "[HyperSmooth 프로파일] %.0f초 동안 Lua 호출 핫스팟 샘플링 중 (2000명령마다)..."
+            ), dur))
         end
         return true
     end)
@@ -10979,9 +11167,9 @@ end
 --------------------------------------------------------------------------------
 -- 10. Lightweight Zero-Churn FPS + 1% Low + P99 HUD & Optional Custom Hotkeys
 --------------------------------------------------------------------------------
-local function FormatTargetLabel(fps, ui_zh)
+local function FormatTargetLabel(fps, _ui_zh)
     if fps == 0 then
-        return ui_zh and "无限制" or "Unlimited"
+        return L("无限制", "Unlimited", "無制限", "무제한")
     end
     return tostring(fps) .. " FPS"
 end
@@ -11045,20 +11233,59 @@ AddClassPostConstruct("screens/playerhud", function(self)
     -- Re-sync on entering world so any session reload matches active config immediately
     SyncToNativePlugin(false)
 
-    -- One-time per-session update prompt when Workshop mod updated ahead of manual bin64/dinput8.dll
+    -- One-time per-session dual-mod conflict warning (Pure + Pro enabled simultaneously)
+    local conflict_toast_active = false
+    if dual_mod_conflict_detected and not dual_mod_conflict_toast_shown then
+        dual_mod_conflict_toast_shown = true
+        conflict_toast_active = true
+        toast_msg = GetDualModConflictMsg()
+        toast_timer = 12.0
+        toast_is_warning = true
+        hud_dirty_now = true
+        if type(GLOBAL.print) == "function" then
+            GLOBAL.print("[HyperSmooth] WARNING: " .. toast_msg)
+        end
+    end
+
+    -- One-time per-session update/edition prompt when bin64/dinput8.dll is Pure flavor or outdated
     if not dll_outdated_toast_shown then
         local d_st, d_ver, d_exp = GetDllVersionStatus()
-        if d_st == "outdated" then
+        if d_st == "wrong_flavor" then
             dll_outdated_toast_shown = true
-            local is_zh = ResolveUiIsZh()
+            local wf_msg = L(
+                "[版本不匹配] 当前是纯净版 dinput8.dll，光影专业版请替换为专业版配套 DLL（GitHub 压缩包 / 群 978808336）",
+                "[Wrong DLL] Pure Edition dinput8.dll detected. Please install Pro Edition dinput8.dll (GitHub Release zip / QQ 978808336)",
+                "[DLL不一致] 純粋版 dinput8.dll を検出。Pro版用 dinput8.dll に入れ替えてください (GitHub Release)",
+                "[DLL 불일치] 순수 버전 dinput8.dll 감지됨. Pro 전용 dinput8.dll로 교체하세요 (GitHub Release)"
+            )
+            if not conflict_toast_active then
+                toast_msg = wf_msg
+                toast_timer = 12.0
+                toast_is_warning = true
+                hud_dirty_now = true
+            end
+            if type(GLOBAL.print) == "function" then
+                GLOBAL.print(string.format("[HyperSmooth] WARNING: Pure Edition bin64/dinput8.dll (%s) detected under Pro Edition Mod v%s! %s",
+                    tostring(d_ver or "pure"), tostring(d_exp), wf_msg))
+            end
+        elseif d_st == "outdated" then
+            dll_outdated_toast_shown = true
             local ver_tag = tostring(d_ver or "old")
-            toast_msg = is_zh
-                and string.format("[请更新] 检测到旧版 dinput8.dll (%s)，请手动替换为 v%s", ver_tag, tostring(d_exp))
-                or string.format("[Update] Outdated bin64/dinput8.dll (%s) -> please update to v%s", ver_tag, tostring(d_exp))
-            toast_timer = 10.0
-            toast_is_warning = true
-            hud_dirty_now = true
-            GLOBAL.print(string.format("[HyperSmooth] WARNING: Outdated bin64/dinput8.dll (%s) vs Workshop Mod v%s — please manually update bin64/dinput8.dll!", ver_tag, tostring(d_exp)))
+            local upd_msg = string.format(L(
+                "[请更新] 检测到旧版 dinput8.dll (%s)，请手动替换为 v%s",
+                "[Update] Outdated bin64/dinput8.dll (%s) -> please update to v%s",
+                "[更新通知] 古い dinput8.dll (%s) を検出しました。v%s へ更新してください",
+                "[업데이트] 구버전 dinput8.dll (%s) 감지됨 -> v%s(으)로 교체해 주세요"
+            ), ver_tag, tostring(d_exp))
+            if not conflict_toast_active then
+                toast_msg = upd_msg
+                toast_timer = 10.0
+                toast_is_warning = true
+                hud_dirty_now = true
+            end
+            if type(GLOBAL.print) == "function" then
+                GLOBAL.print(string.format("[HyperSmooth] WARNING: Outdated bin64/dinput8.dll (%s) vs Workshop Mod v%s — please manually update bin64/dinput8.dll!", ver_tag, tostring(d_exp)))
+            end
         end
     end
 
@@ -11077,10 +11304,10 @@ AddClassPostConstruct("screens/playerhud", function(self)
 
     -- 1B Zero-Hotkey Conflict Studio Pill: sleek clickable micro-button right below FPS HUD
     local studio_pill = nil
-    local studio_pill_last_zh = nil
+    local studio_pill_last_lang = nil
     if type(ImageButton) == "function" then
-        local ui_zh_init = ResolveUiIsZh()
-        studio_pill_last_zh = ui_zh_init
+        local ui_lang_init = ResolveUiLang()
+        studio_pill_last_lang = ui_lang_init
         studio_pill = self:AddChild(ImageButton("images/global_redux.xml", "blank.tex", "spinner_focus.tex"))
         studio_pill.scale_on_focus = false
         studio_pill.move_on_click = false
@@ -11090,7 +11317,7 @@ AddClassPostConstruct("screens/playerhud", function(self)
         studio_pill:SetPosition(-203, -43, 0)
         studio_pill:SetFont(GLOBAL.BODYTEXTFONT or GLOBAL.NEWFONT_OUTLINE or GLOBAL.NUMBERFONT)
         studio_pill:SetTextSize(16)
-        studio_pill:SetText(ui_zh_init and "[画质工坊]" or "[Studio]")
+        studio_pill:SetText(L("[画质工坊]", "[Studio]", "[画質工房]", "[화질공방]"))
         studio_pill:SetTextColour(0.76, 0.93, 1.0, 0.88)
         studio_pill:SetTextFocusColour(1.0, 0.95, 0.68, 1.0)
         studio_pill:SetOnClick(function()
@@ -11124,10 +11351,10 @@ AddClassPostConstruct("screens/playerhud", function(self)
         end
         if studio_pill and studio_pill.inst and studio_pill.inst:IsValid() then
             if current_show_fps_hud then
-                local cur_zh = ResolveUiIsZh()
-                if cur_zh ~= studio_pill_last_zh then
-                    studio_pill_last_zh = cur_zh
-                    studio_pill:SetText(cur_zh and "[画质工坊]" or "[Studio]")
+                local cur_lang = ResolveUiLang()
+                if cur_lang ~= studio_pill_last_lang then
+                    studio_pill_last_lang = cur_lang
+                    studio_pill:SetText(L("[画质工坊]", "[Studio]", "[画質工房]", "[화질공방]"))
                 end
                 studio_pill:Show()
             else
@@ -11191,7 +11418,6 @@ AddClassPostConstruct("screens/playerhud", function(self)
                 HS_PanelTickTelemetry()
             end
 
-            local ui_zh = ResolveUiIsZh()
             local is_detail = (current_hud_mode == "detail")
             local sim_badge = (eff_simhz == 60) and " [60Hz]" or ""
             local isGl = false
@@ -11207,18 +11433,27 @@ AddClassPostConstruct("screens/playerhud", function(self)
             local metric_str
             if is_detail then
                 if HS_CFG.SHOW_1PCT_LOW and has_native_stats then
-                    metric_str = ui_zh
-                        and string.format("帧率 %.0f · 最低帧 %.0f · 帧时 %.1fms%s%s", avg_val, low1_val, p99_val, sim_badge, gl_badge)
-                        or string.format("FPS %.0f · 1%%L %.0f · Frame %.1fms%s%s", avg_val, low1_val, p99_val, sim_badge, gl_badge)
+                    metric_str = string.format(L(
+                        "帧率 %.0f · 最低帧 %.0f · 帧时 %.1fms%s%s",
+                        "FPS %.0f · 1%%L %.0f · Frame %.1fms%s%s",
+                        "FPS %.0f · 1%%L %.0f · フレーム %.1fms%s%s",
+                        "FPS %.0f · 1%%L %.0f · 프레임 %.1fms%s%s"
+                    ), avg_val, low1_val, p99_val, sim_badge, gl_badge)
                 else
-                    metric_str = ui_zh
-                        and string.format("帧率 %.0f · 帧时 %.1fms%s%s", disp_fps, last_ms, sim_badge, gl_badge)
-                        or string.format("FPS %.0f · Frame %.1fms%s%s", disp_fps, last_ms, sim_badge, gl_badge)
+                    metric_str = string.format(L(
+                        "帧率 %.0f · 帧时 %.1fms%s%s",
+                        "FPS %.0f · Frame %.1fms%s%s",
+                        "FPS %.0f · フレーム %.1fms%s%s",
+                        "FPS %.0f · 프레임 %.1fms%s%s"
+                    ), disp_fps, last_ms, sim_badge, gl_badge)
                 end
             else
-                metric_str = ui_zh
-                    and string.format("帧率 %.0f%s", disp_fps, sim_badge)
-                    or string.format("FPS %.0f%s", disp_fps, sim_badge)
+                metric_str = string.format(L(
+                    "帧率 %.0f%s",
+                    "FPS %.0f%s",
+                    "FPS %.0f%s",
+                    "FPS %.0f%s"
+                ), disp_fps, sim_badge)
             end
 
             local fnNet = rawget(GLOBAL, "HyperSmooth_GetNetStats")
@@ -11226,13 +11461,19 @@ AddClassPostConstruct("screens/playerhud", function(self)
                 local okN, nConn, pAvg, _, lCur = pcall(fnNet)
                 if okN and nConn == true and type(pAvg) == "number" and pAvg >= 0 then
                     if type(lCur) == "number" and lCur >= 0.5 then
-                        metric_str = metric_str .. (ui_zh
-                            and string.format(" | 延迟 %dms · 丢包 %.0f%%", pAvg, lCur)
-                            or string.format(" | Ping %dms · Loss %.0f%%", pAvg, lCur))
+                        metric_str = metric_str .. string.format(L(
+                            " | 延迟 %dms · 丢包 %.0f%%",
+                            " | Ping %dms · Loss %.0f%%",
+                            " | 遅延 %dms · ロス %.0f%%",
+                            " | 핑 %dms · 손실 %.0f%%"
+                        ), pAvg, lCur)
                     else
-                        metric_str = metric_str .. (ui_zh
-                            and string.format(" | 延迟 %dms", pAvg)
-                            or string.format(" | Ping %dms", pAvg))
+                        metric_str = metric_str .. string.format(L(
+                            " | 延迟 %dms",
+                            " | Ping %dms",
+                            " | 遅延 %dms",
+                            " | 핑 %dms"
+                        ), pAvg)
                     end
                 end
             end
@@ -11243,15 +11484,21 @@ AddClassPostConstruct("screens/playerhud", function(self)
                 if type(fnPerf) == "function" then
                     local okP, _, _, _, wMs, _, bMs, _, vCur = pcall(fnPerf)
                     if okP then
-                        local mode_tags = ui_zh
-                            and { [0] = "原版", [1] = "护眼高清", [2] = "手绘重制", [3] = "自定义" }
-                            or { [0] = "Vanilla", [1] = "EyeHD", [2] = "Storybook", [3] = "Custom" }
+                        local mode_tags = {
+                            [0] = L("原版", "Vanilla", "バニラ", "바닐라"),
+                            [1] = L("护眼高清", "EyeHD", "アイケアHD", "아이케어HD"),
+                            [2] = L("手绘重制", "Storybook", "手描きリマスター", "수채화 리마스터"),
+                            [3] = L("自定义", "Custom", "カスタム", "사용자 지정"),
+                        }
                         local tag = mode_tags[current_visual_preset] or mode_tags[0]
                         local vram_part = (type(vCur) == "number" and vCur > 0.5)
                             and string.format(" %.0fMB", vCur) or ""
-                        metric_str = metric_str .. (ui_zh
-                            and string.format(" | %s 耗时%.1fms(世界%.1f)%s", tag, bMs or 0, wMs or 0, vram_part)
-                            or string.format(" | %s %.1fms(W%.1f)%s", tag, bMs or 0, wMs or 0, vram_part))
+                        metric_str = metric_str .. string.format(L(
+                            " | %s 耗时%.1fms(世界%.1f)%s",
+                            " | %s %.1fms(W%.1f)%s",
+                            " | %s %.1fms(世界%.1f)%s",
+                            " | %s %.1fms(월드%.1f)%s"
+                        ), tag, bMs or 0, wMs or 0, vram_part)
                     end
                 end
             end
@@ -11283,17 +11530,16 @@ end)
 
 -- Live Any-Key & Mouse-Button Rebind Engine (wired by keybind.lua in Mod Config & ESC->Settings->Controls)
 local function CycleHudStateWithToast()
-    local ui_zh = ResolveUiIsZh()
     if not current_show_fps_hud then
         current_show_fps_hud = true
         current_hud_mode = "simple"
-        toast_msg = ui_zh and "HUD -> 简洁模式" or "HUD -> Compact"
+        toast_msg = L("HUD -> 简洁模式", "HUD -> Compact", "HUD -> シンプル", "HUD -> 간단 모드")
     elseif current_hud_mode ~= "detail" then
         current_hud_mode = "detail"
-        toast_msg = ui_zh and "HUD -> 详细模式" or "HUD -> Detailed"
+        toast_msg = L("HUD -> 详细模式", "HUD -> Detailed", "HUD -> 詳細", "HUD -> 상세 모드")
     else
         current_show_fps_hud = false
-        toast_msg = ui_zh and "HUD -> 已隐藏" or "HUD -> Hidden"
+        toast_msg = L("HUD -> 已隐藏", "HUD -> Hidden", "HUD -> 非表示", "HUD -> 숨김")
     end
     SyncToNativePlugin(true)
     toast_timer = 2.2
@@ -11302,7 +11548,6 @@ end
 
 local HOTKEY_ACTIONS = {
     hotkey_cycle = function()
-        local ui_zh = ResolveUiIsZh()
         local next_idx = 1
         for i, v in ipairs(FPS_PRESETS) do
             if v == current_target_fps then
@@ -11312,48 +11557,45 @@ local HOTKEY_ACTIONS = {
         end
         current_target_fps = FPS_PRESETS[next_idx]
         SyncToNativePlugin(true)
-        local lbl = FormatTargetLabel(current_target_fps, ui_zh)
+        local lbl = FormatTargetLabel(current_target_fps)
+        local prefix = L("目标帧率 -> ", "Target FPS -> ", "目標FPS -> ", "목표 FPS -> ")
         if HasNativePlugin() then
-            toast_msg = (ui_zh and "目标帧率 -> " or "Target FPS -> ") .. lbl
+            toast_msg = prefix .. lbl
         else
-            toast_msg = (ui_zh and "目标帧率 -> " or "Target FPS -> ") .. lbl .. (ui_zh and " (需装 bin64/dinput8.dll)" or " (Need bin64/dinput8.dll)")
+            toast_msg = prefix .. lbl .. L(" (需装 bin64/dinput8.dll)", " (Need bin64/dinput8.dll)", " (bin64/dinput8.dll が必要)", " (bin64/dinput8.dll 필요)")
         end
         toast_timer = 3.0
         hud_dirty_now = true
     end,
     hotkey_skeletal = function()
-        local ui_zh = ResolveUiIsZh()
         current_skeletal_tween = not current_skeletal_tween
         SyncToNativePlugin(true)
-        local st_lbl = ui_zh and (current_skeletal_tween and "开" or "关") or (current_skeletal_tween and "ON" or "OFF")
+        local st_lbl = current_skeletal_tween
+            and L("开", "ON", "オン", "켜짐")
+            or L("关", "OFF", "オフ", "꺼짐")
+        local prefix = L("240帧补帧 -> ", "240Hz Smooth -> ", "240Hz補間 -> ", "240Hz 보간 -> ")
         if HasNativePlugin() then
-            toast_msg = (ui_zh and "240帧补帧 -> " or "240Hz Smooth -> ") .. st_lbl
+            toast_msg = prefix .. st_lbl
         else
-            toast_msg = (ui_zh and "240帧补帧 -> " or "240Hz Smooth -> ") .. st_lbl .. (ui_zh and " (需装 bin64/dinput8.dll)" or " (Need bin64/dinput8.dll)")
+            toast_msg = prefix .. st_lbl .. L(" (需装 bin64/dinput8.dll)", " (Need bin64/dinput8.dll)", " (bin64/dinput8.dll が必要)", " (bin64/dinput8.dll 필요)")
         end
         toast_timer = 3.0
         hud_dirty_now = true
     end,
     hotkey_hud = CycleHudStateWithToast,
     hotkey_visual = function()
-        local ui_zh = ResolveUiIsZh()
         local has_custom = HasAnyCustomActive()
         local cycle_n = has_custom and 4 or 3
         current_visual_preset = (current_visual_preset + 1) % cycle_n
         visual_bench_timer = 12.0
         SyncToNativePlugin(true)
-        local labels = ui_zh and {
-            [0] = "画质 -> 原版纯净",
-            [1] = "画质 -> 护眼高清",
-            [2] = "画质 -> 官方手绘重制",
-            [3] = "画质 -> 自定义",
-        } or {
-            [0] = "Visual -> Vanilla",
-            [1] = "Visual -> Eye-Care HD",
-            [2] = "Visual -> Hand-Painted Remaster",
-            [3] = "Visual -> Custom",
+        local labels = {
+            [0] = L("画质 -> 原版纯净", "Visual -> Vanilla", "画質 -> バニラ", "화질 -> 바닐라"),
+            [1] = L("画质 -> 护眼高清", "Visual -> Eye-Care HD", "画質 -> アイケアHD", "화질 -> 아이케어 HD"),
+            [2] = L("画质 -> 官方手绘重制", "Visual -> Hand-Painted Remaster", "画質 -> 手描きリマスター", "화질 -> 수채화 리마스터"),
+            [3] = L("画质 -> 自定义", "Visual -> Custom", "画質 -> カスタム", "화질 -> 사용자 지정"),
         }
-        toast_msg = labels[current_visual_preset] or ((ui_zh and "画质 -> " or "Visual -> ") .. tostring(current_visual_preset))
+        toast_msg = labels[current_visual_preset] or (L("画质 -> ", "Visual -> ", "画質 -> ", "화질 -> ") .. tostring(current_visual_preset))
         toast_timer = 2.5
         hud_dirty_now = true
     end,
@@ -11487,12 +11729,12 @@ HS_PanelApi = {
             ApplyTuneValue("gi_strength", 0.75)
         end
         ApplyTuneValue("gi_mode", m)
-        local ui_zh = ResolveUiIsZh()
-        local names_zh = { [0] = "关闭", [1] = "L1 暖光反弹", [2] = "L2 实时全局光 (Radiance Cascades)" }
-        local names_en = { [0] = "Off", [1] = "L1 Warm Bounce", [2] = "L2 Radiance Cascades" }
-        toast_msg = ui_zh
-            and ("全局光照 GI -> " .. (names_zh[m] or tostring(m)))
-            or ("Global Illumination -> " .. (names_en[m] or tostring(m)))
+        local gi_names = {
+            [0] = L("关闭", "Off", "オフ", "꺼짐"),
+            [1] = L("L1 暖光反弹", "L1 Warm Bounce", "L1 暖色バウンス", "L1 웜 바운스"),
+            [2] = L("L2 实时全局光 (Radiance Cascades)", "L2 Radiance Cascades", "L2 リアルタイムGI (Radiance Cascades)", "L2 실시간 GI (Radiance Cascades)"),
+        }
+        toast_msg = L("全局光照 GI -> ", "Global Illumination -> ", "グローバル照明 GI -> ", "글로벌 일루미네이션 GI -> ") .. (gi_names[m] or tostring(m))
         toast_timer = 2.8
         hud_dirty_now = true
         return true
@@ -11500,19 +11742,20 @@ HS_PanelApi = {
     SetClarityGrade = function(grade)
         if not ApplyClarityGrade(grade, true) then return false end
         local g = HS_CFG.clarity_grade or 0
-        local ui_zh = ResolveUiIsZh()
-        local labels_zh = { [0] = "原版", [1] = "清晰 (1080p精修)", [2] = "超清 (2K GPU重构)", [3] = "蓝光 (4K母带超采)" }
-        local labels_en = { [0] = "Vanilla", [1] = "HD Clarity", [2] = "UltraHD Compute", [3] = "BluRay 4K" }
+        local labels = {
+            [0] = L("原版", "Vanilla", "バニラ", "바닐라"),
+            [1] = L("清晰 (1080p精修)", "HD Clarity", "クリア (1080p精細)", "선명 (1080p 보정)"),
+            [2] = L("超清 (2K GPU重构)", "UltraHD Compute", "ウルトラHD (2K GPU再構成)", "초고화질 (2K GPU 재구성)"),
+            [3] = L("蓝光 (4K母带超采)", "BluRay 4K", "ブルーレイ (4Kスーパーサンプリング)", "블루레이 (4K 초고해상도)"),
+        }
         local ht_tag = ""
         if type(HS_ExtRuntime) == "table" and type(HS_ExtRuntime.GetPlugin) == "function" then
             local ok_p, p = pcall(HS_ExtRuntime.GetPlugin, "hypertex.ink_subtle")
             if ok_p and p then
-                ht_tag = (g > 0) and (ui_zh and (" + 材质手绘T" .. tostring(g)) or (" + HyperTex T" .. tostring(g))) or ""
+                ht_tag = (g > 0) and (L(" + 材质手绘T", " + HyperTex T", " + HyperTex T", " + HyperTex T") .. tostring(g)) or ""
             end
         end
-        toast_msg = (ui_zh
-            and ("画质清晰度 -> " .. (labels_zh[g] or tostring(g)))
-            or ("Clarity Grade -> " .. (labels_en[g] or tostring(g)))) .. ht_tag
+        toast_msg = L("画质清晰度 -> ", "Clarity Grade -> ", "解像感 -> ", "선명도 등급 -> ") .. (labels[g] or tostring(g)) .. ht_tag
         toast_timer = 2.8
         return true
     end,
@@ -11532,8 +11775,8 @@ HS_PanelApi = {
     ApplyBuiltinPreset = function(id_or_idx)
         local ok, err, entry = HS_SHARE.ApplyBuiltinPreset(id_or_idx)
         if ok and entry then
-            local ui_zh = ResolveUiIsZh()
-            toast_msg = ui_zh and ("画质预设 -> " .. entry.zh) or ("Visual Preset -> " .. entry.en)
+            local pname = L(entry.zh, entry.en, entry.ja, entry.ko)
+            toast_msg = L("画质预设 -> ", "Visual Preset -> ", "画質プリセット -> ", "화질 프리셋 -> ") .. tostring(pname)
             toast_timer = 2.8
             hud_dirty_now = true
         end
@@ -11690,8 +11933,7 @@ HS_PanelApi = {
         local ok = SaveUserCustomSlot(slot_idx)
         if ok then
             HS_SHARE.ExportJsonPresetLibrary()
-            local ui_zh = ResolveUiIsZh()
-            toast_msg = ui_zh and ("已保存方案至自存槽 " .. tostring(slot_idx)) or ("Saved Look to Slot " .. tostring(slot_idx))
+            toast_msg = L("已保存方案至自存槽 ", "Saved Look to Slot ", "カスタムスロットに保存: ", "사용자 슬롯에 저장됨: ") .. tostring(slot_idx)
             toast_timer = 2.5
             hud_dirty_now = true
             if type(HS_PanelNotifySync) == "function" then HS_PanelNotifySync() end
@@ -11701,8 +11943,7 @@ HS_PanelApi = {
     LoadCustomSlot = function(slot_idx)
         local ok = LoadUserCustomSlot(slot_idx)
         if ok then
-            local ui_zh = ResolveUiIsZh()
-            toast_msg = ui_zh and ("已载入自存槽 " .. tostring(slot_idx)) or ("Loaded Custom Slot " .. tostring(slot_idx))
+            toast_msg = L("已载入自存槽 ", "Loaded Custom Slot ", "カスタムスロットを読込: ", "사용자 슬롯 불러옴: ") .. tostring(slot_idx)
             toast_timer = 2.5
             hud_dirty_now = true
         end
@@ -11723,9 +11964,8 @@ HS_PanelApi = {
     ImportShareCode = function(raw_str)
         local ok, err, staged = HS_SHARE.ImportSharePayloadTransactional(raw_str)
         if ok then
-            local ui_zh = ResolveUiIsZh()
-            local lbl = (staged and #staged.name > 0) and ("：" .. staged.name) or ""
-            toast_msg = ui_zh and ("已校验并导入方案" .. lbl) or ("Imported visual preset" .. lbl)
+            local lbl = (staged and #staged.name > 0) and (": " .. staged.name) or ""
+            toast_msg = L("已校验并导入方案", "Imported visual preset", "プリセットを検証・インポートしました", "프리셋 검증 및 가져오기 완료") .. lbl
             toast_timer = 3.0
         end
         return ok, err, staged
@@ -11733,16 +11973,19 @@ HS_PanelApi = {
     UndoLastImport = function()
         local ok = HS_SHARE.UndoLastShareImport()
         if ok then
-            local ui_zh = ResolveUiIsZh()
-            toast_msg = ui_zh and "已撤销导入，恢复原配置" or "Reverted to previous config"
+            toast_msg = L("已撤销导入，恢复原配置", "Reverted to previous config", "インポートを取り消し元の設定に復元しました", "가져오기를 취소하고 이전 설정으로 복원했습니다")
             toast_timer = 2.5
         end
         return ok
     end,
     ExportJsonLibrary = function()
         local payload, cnt = HS_SHARE.ExportJsonPresetLibrary()
-        local ui_zh = ResolveUiIsZh()
-        toast_msg = ui_zh and ("已导出 JSON 方案库 (" .. tostring(cnt) .. "套)") or ("Exported JSON library (" .. tostring(cnt) .. ")")
+        toast_msg = string.format(L(
+            "已导出 JSON 方案库 (%s套)",
+            "Exported JSON library (%s)",
+            "JSON プリセットを書き出しました (%s件)",
+            "JSON 프리셋 라이브러리 내보냄 (%s개)"
+        ), tostring(cnt))
         toast_timer = 2.5
         hud_dirty_now = true
         return payload, cnt
@@ -11812,36 +12055,44 @@ HS_PanelApi = {
         return false
     end,
     ToggleSkeletal = function()
-        local ui_zh = ResolveUiIsZh()
         current_skeletal_tween = not current_skeletal_tween
         SyncToNativePlugin(true)
-        toast_msg = ui_zh
-            and ("240帧补帧 -> " .. (current_skeletal_tween and "开" or "关"))
-            or ("240Hz Smooth -> " .. (current_skeletal_tween and "ON" or "OFF"))
+        toast_msg = L("240帧补帧 -> ", "240Hz Smooth -> ", "240Hz補間 -> ", "240Hz 보간 -> ")
+            .. (current_skeletal_tween and L("开", "ON", "オン", "켜짐") or L("关", "OFF", "オフ", "꺼짐"))
         toast_timer = 2.5
         hud_dirty_now = true
     end,
     ToggleLowLatency = function()
-        local ui_zh = ResolveUiIsZh()
         current_low_latency = not current_low_latency
         SyncToNativePlugin(true)
-        toast_msg = ui_zh
-            and ("低延迟模式 -> " .. (current_low_latency and "开" or "关"))
-            or ("Low Latency -> " .. (current_low_latency and "ON" or "OFF"))
+        toast_msg = L("低延迟模式 -> ", "Low Latency -> ", "低遅延モード -> ", "저지연 모드 -> ")
+            .. (current_low_latency and L("开", "ON", "オン", "켜짐") or L("关", "OFF", "オフ", "꺼짐"))
         toast_timer = 2.5
         hud_dirty_now = true
     end,
     ToggleClipCursor = function()
-        local ui_zh = ResolveUiIsZh()
         HS_CFG.clip_cursor = not (HS_CFG.clip_cursor == true)
         SyncToNativePlugin(true)
-        toast_msg = ui_zh
-            and ("双屏防甩出鼠标锁 -> " .. (HS_CFG.clip_cursor and "开 (ESC/切屏自动解锁)" or "关"))
-            or ("Dual-Monitor Cursor Lock -> " .. (HS_CFG.clip_cursor and "ON (Auto-unlocks on Pause/Alt+Tab)" or "OFF"))
+        toast_msg = L("双屏防甩出鼠标锁 -> ", "Dual-Monitor Cursor Lock -> ", "マルチモニタカーソルロック -> ", "듀얼모니터 커서 잠금 -> ")
+            .. (HS_CFG.clip_cursor
+                and L("开 (ESC/切屏自动解锁)", "ON (Auto-unlocks on Pause/Alt+Tab)", "オン (ポーズ/Alt+Tabで自動解除)", "켜짐 (일시정지/Alt+Tab 자동해제)")
+                or L("关", "OFF", "オフ", "꺼짐"))
         toast_timer = 2.8
         hud_dirty_now = true
     end,
     CycleHudMode = CycleHudStateWithToast,
+    SetModLang = function(code)
+        local norm = NormalizeLangCode(code)
+        if norm ~= nil then
+            current_mod_lang = norm
+            hud_dirty_now = true
+            SyncToNativePlugin(true)
+            if type(HS_PanelNotifySync) == "function" then
+                HS_PanelNotifySync()
+            end
+        end
+        return current_mod_lang, ResolveUiLang()
+    end,
     SetHardwareTier = function(tier)
         local t = tonumber(tier)
         if type(tier) == "string" then
@@ -11855,12 +12106,12 @@ HS_PanelApi = {
         if t < 0 then t = 0 elseif t > 2 then t = 2 end
         HS_CFG.hardware_tier = t
         SyncToNativePlugin(true)
-        local ui_zh = ResolveUiIsZh()
-        local labels_zh = { [0] = "省电低配", [1] = "均衡标准", [2] = "高端全解放" }
-        local labels_en = { [0] = "Low Spec", [1] = "Balanced", [2] = "Unleashed" }
-        toast_msg = ui_zh
-            and ("硬件性能档位 -> " .. (labels_zh[t] or tostring(t)))
-            or ("Hardware Tier -> " .. (labels_en[t] or tostring(t)))
+        local hw_labels = {
+            [0] = L("省电低配", "Low Spec", "省電力・低スペック", "저사양 절전"),
+            [1] = L("均衡标准", "Balanced", "バランス標準", "균형 표준"),
+            [2] = L("高端全解放", "Unleashed", "ハイエンド解放", "하이엔드 최대"),
+        }
+        toast_msg = L("硬件性能档位 -> ", "Hardware Tier -> ", "ハードウェア帯 -> ", "하드웨어 등급 -> ") .. (hw_labels[t] or tostring(t))
         toast_timer = 2.8
         hud_dirty_now = true
         return true
@@ -12061,6 +12312,7 @@ HS_PanelApi = {
             hud_show          = current_show_fps_hud,
             hud_mode          = current_hud_mode,
             mod_lang          = current_mod_lang,
+            ui_lang           = ResolveUiLang(),
             ui_zh             = ResolveUiIsZh(),
             has_dll           = has_dll,
             dll_status        = dll_status,
@@ -12104,20 +12356,24 @@ HS_PanelApi = {
 }
 
 rawset(GLOBAL, "c_hsgi", function(mode, strength)
-    local ui_zh = ResolveUiIsZh()
     if mode == nil and strength == nil then
         local snap = HS_PanelApi.GetSnapshot()
         local gs = snap.gi_stats or {}
         local tn = snap.tune or {}
         local m = ClampTuneValue("gi_mode", tn.gi_mode)
         local s = ClampTuneValue("gi_strength", tn.gi_strength)
-        local names_zh = { [0] = "关闭 (0)", [1] = "L1 暖光反弹 (1)", [2] = "L2 实时全局光 (2)" }
-        local names_en = { [0] = "Off (0)", [1] = "L1 Warm Bounce (1)", [2] = "L2 Radiance Cascades (2)" }
-        GLOBAL.print(string.format(
-            ui_zh
-                and "[HyperShade GI] 模式=%s | 强度=%.0f%% | 运行=%s | L2就绪=%s | 耗时=%.2fms | 光源=%d | 墙体=%d | 用法: c_hsgi(0|1|2, [0.0..1.5])"
-                or "[HyperShade GI] mode=%s | Str=%.0f%% | active=%s | L2Ready=%s | GPU=%.2fms | Lights=%d | Walls=%d | usage: c_hsgi(0|1|2, [0.0..1.5])",
-            ui_zh and (names_zh[m] or tostring(m)) or (names_en[m] or tostring(m)),
+        local gi_names = {
+            [0] = L("关闭 (0)", "Off (0)", "オフ (0)", "꺼짐 (0)"),
+            [1] = L("L1 暖光反弹 (1)", "L1 Warm Bounce (1)", "L1 暖色バウンス (1)", "L1 웜 바운스 (1)"),
+            [2] = L("L2 实时全局光 (2)", "L2 Radiance Cascades (2)", "L2 リアルタイムGI (2)", "L2 실시간 GI (2)"),
+        }
+        GLOBAL.print(string.format(L(
+            "[HyperShade GI] 模式=%s | 强度=%.0f%% | 运行=%s | L2就绪=%s | 耗时=%.2fms | 光源=%d | 墙体=%d | 用法: c_hsgi(0|1|2, [0.0..1.5])",
+            "[HyperShade GI] mode=%s | Str=%.0f%% | active=%s | L2Ready=%s | GPU=%.2fms | Lights=%d | Walls=%d | usage: c_hsgi(0|1|2, [0.0..1.5])",
+            "[HyperShade GI] モード=%s | 強度=%.0f%% | 稼働=%s | L2準備=%s | GPU=%.2fms | 光源=%d | 壁=%d | 用法: c_hsgi(0|1|2, [0.0..1.5])",
+            "[HyperShade GI] 모드=%s | 강도=%.0f%% | 활성=%s | L2준비=%s | GPU=%.2fms | 광원=%d | 벽=%d | 사용법: c_hsgi(0|1|2, [0.0..1.5])"
+        ),
+            gi_names[m] or tostring(m),
             s * 100.0,
             (gs.active == true) and "ON" or "OFF",
             (gs.l2_ready == true) and "YES" or "NO",
@@ -12136,18 +12392,23 @@ rawset(GLOBAL, "c_hsgi", function(mode, strength)
 end)
 
 rawset(GLOBAL, "c_hsclarity", function(grade, strength)
-    local ui_zh = ResolveUiIsZh()
     if grade == nil and strength == nil then
         local snap = HS_PanelApi.GetSnapshot()
         local cs = snap.clarity_stats or {}
         local g = snap.clarity_grade or 0
-        local names_zh = { [0] = "原版 (0)", [1] = "清晰 (1)", [2] = "超清 (2)", [3] = "蓝光 (3)" }
-        local names_en = { [0] = "Vanilla (0)", [1] = "HD Clarity (1)", [2] = "UltraHD (2)", [3] = "BluRay 4K (3)" }
-        GLOBAL.print(string.format(
-            ui_zh
-                and "[HyperSmooth 清晰度] 当前=%s | 强度=%.0f%% | GPU计算=%s(就绪=%s) %.2fms | 16F HDR光照=%s | 阴影=%d | 额外显存=%.1fMB | 用法: c_hsclarity(0|1|2|3, [0.20..1.50])"
-                or "[HyperSmooth Clarity] current=%s | Str=%.0f%% | GPU Compute=%s(ready=%s) %.2fms | 16F HDR LM=%s | Shadow=%d | ExtraVRAM=%.1fMB | usage: c_hsclarity(0|1|2|3, [0.20..1.50])",
-            ui_zh and (names_zh[g] or tostring(g)) or (names_en[g] or tostring(g)),
+        local cl_names = {
+            [0] = L("原版 (0)", "Vanilla (0)", "バニラ (0)", "바닐라 (0)"),
+            [1] = L("清晰 (1)", "HD Clarity (1)", "クリア (1)", "선명 (1)"),
+            [2] = L("超清 (2)", "UltraHD (2)", "ウルトラHD (2)", "초고화질 (2)"),
+            [3] = L("蓝光 (3)", "BluRay 4K (3)", "ブルーレイ4K (3)", "블루레이 4K (3)"),
+        }
+        GLOBAL.print(string.format(L(
+            "[HyperSmooth 清晰度] 当前=%s | 强度=%.0f%% | GPU计算=%s(就绪=%s) %.2fms | 16F HDR光照=%s | 阴影=%d | 额外显存=%.1fMB | 用法: c_hsclarity(0|1|2|3, [0.20..1.50])",
+            "[HyperSmooth Clarity] current=%s | Str=%.0f%% | GPU Compute=%s(ready=%s) %.2fms | 16F HDR LM=%s | Shadow=%d | ExtraVRAM=%.1fMB | usage: c_hsclarity(0|1|2|3, [0.20..1.50])",
+            "[HyperSmooth 解像感] 現在=%s | 強度=%.0f%% | GPU計算=%s(準備=%s) %.2fms | 16F HDR照明=%s | 影=%d | 追加VRAM=%.1fMB | 用法: c_hsclarity(0|1|2|3, [0.20..1.50])",
+            "[HyperSmooth 선명도] 현재=%s | 강도=%.0f%% | GPU연산=%s(준비=%s) %.2fms | 16F HDR조명=%s | 그림자=%d | 추가VRAM=%.1fMB | 사용법: c_hsclarity(0|1|2|3, [0.20..1.50])"
+        ),
+            cl_names[g] or tostring(g),
             (snap.clarity_strength or 1.00) * 100.0,
             (cs.active == true) and "ON" or "OFF",
             (cs.supported == true) and "YES" or "NO",
@@ -12166,35 +12427,48 @@ rawset(GLOBAL, "c_hsclarity", function(grade, strength)
     local ok = HS_PanelApi.SetClarityGrade(grade)
     if ok then
         local g = HS_CFG.clarity_grade or 0
-        local names_zh = { [0] = "原版 (0)", [1] = "清晰 (1·1080p精修)", [2] = "超清 (2·2K GPU重构)", [3] = "蓝光 (3·4K母带超采)" }
-        local names_en = { [0] = "Vanilla (0)", [1] = "HD Clarity (1)", [2] = "UltraHD Compute (2)", [3] = "BluRay 4K (3)" }
-        GLOBAL.print(string.format(
-            ui_zh
-                and "[HyperSmooth 清晰度] 已切换为 -> %s (重构强度 %.0f%%)"
-                or "[HyperSmooth Clarity] Switched to -> %s (Strength %.0f%%)",
-            ui_zh and (names_zh[g] or tostring(g)) or (names_en[g] or tostring(g)),
+        local cl_names = {
+            [0] = L("原版 (0)", "Vanilla (0)", "バニラ (0)", "바닐라 (0)"),
+            [1] = L("清晰 (1·1080p精修)", "HD Clarity (1)", "クリア (1·1080p)", "선명 (1·1080p)"),
+            [2] = L("超清 (2·2K GPU重构)", "UltraHD Compute (2)", "ウルトラHD (2·2K GPU)", "초고화질 (2·2K GPU)"),
+            [3] = L("蓝光 (3·4K母带超采)", "BluRay 4K (3)", "ブルーレイ4K (3)", "블루레이 4K (3)"),
+        }
+        GLOBAL.print(string.format(L(
+            "[HyperSmooth 清晰度] 已切换为 -> %s (重构强度 %.0f%%)",
+            "[HyperSmooth Clarity] Switched to -> %s (Strength %.0f%%)",
+            "[HyperSmooth 解像感] 切替完了 -> %s (強度 %.0f%%)",
+            "[HyperSmooth 선명도] 전환 완료 -> %s (강도 %.0f%%)"
+        ),
+            cl_names[g] or tostring(g),
             (HS_CFG.clarity_strength or 1.00) * 100.0))
     else
-        GLOBAL.print(ui_zh
-            and "[HyperSmooth 清晰度] 无效参数，请传 0(原版) / 1(清晰) / 2(超清) / 3(蓝光)"
-            or "[HyperSmooth Clarity] Invalid argument; use 0 (vanilla), 1 (hd), 2 (ultrahd), or 3 (bluray)")
+        GLOBAL.print(L(
+            "[HyperSmooth 清晰度] 无效参数，请传 0(原版) / 1(清晰) / 2(超清) / 3(蓝光)",
+            "[HyperSmooth Clarity] Invalid argument; use 0 (vanilla), 1 (hd), 2 (ultrahd), or 3 (bluray)",
+            "[HyperSmooth 解像感] 無効な引数です。0(バニラ) / 1(クリア) / 2(ウルトラHD) / 3(ブルーレイ) を指定してください",
+            "[HyperSmooth 선명도] 잘못된 인수입니다. 0(바닐라) / 1(선명) / 2(초고화질) / 3(블루레이) 중 하나를 입력하세요"
+        ))
     end
     return ok
 end)
 
 rawset(GLOBAL, "c_hstier", function(tier)
-    local ui_zh = ResolveUiIsZh()
+    local tier_names = {
+        [0] = L("省电低配 (0)", "Low (0)", "低スペック (0)", "저사양 (0)"),
+        [1] = L("均衡标准 (1)", "Balanced (1)", "バランス (1)", "균형 (1)"),
+        [2] = L("高端全解放 (2)", "Unleashed (2)", "ハイエンド解放 (2)", "최대 성능 (2)"),
+    }
     if tier == nil then
         local snap = HS_PanelApi.GetSnapshot()
         local hw = snap.hw_info or {}
         local t = snap.hardware_tier or 1
-        local names_zh = { [0] = "省电低配 (0)", [1] = "均衡标准 (1)", [2] = "高端全解放 (2)" }
-        local names_en = { [0] = "Low (0)", [1] = "Balanced (1)", [2] = "Unleashed (2)" }
-        GLOBAL.print(string.format(
-            ui_zh
-                and "[HyperSmooth 硬件档位] 当前=%s | CPU=%d核 | 内存=%.1fGB | OpenGL=%d.%d | AZDO持久环形缓冲=%s | VBPool=%dMB ShadowCache=%dMB | 用法: c_hstier(0|1|2)"
-                or "[HyperSmooth HW Tier] current=%s | CPU=%d cores | RAM=%.1fGB | GL=%d.%d | AZDO=%s | VBPool=%dMB ShadowCache=%dMB | usage: c_hstier(0|1|2)",
-            ui_zh and (names_zh[t] or tostring(t)) or (names_en[t] or tostring(t)),
+        GLOBAL.print(string.format(L(
+            "[HyperSmooth 硬件档位] 当前=%s | CPU=%d核 | 内存=%.1fGB | OpenGL=%d.%d | AZDO持久环形缓冲=%s | VBPool=%dMB ShadowCache=%dMB | 用法: c_hstier(0|1|2)",
+            "[HyperSmooth HW Tier] current=%s | CPU=%d cores | RAM=%.1fGB | GL=%d.%d | AZDO=%s | VBPool=%dMB ShadowCache=%dMB | usage: c_hstier(0|1|2)",
+            "[HyperSmooth HW帯] 現在=%s | CPU=%dコア | RAM=%.1fGB | GL=%d.%d | AZDO=%s | VBPool=%dMB ShadowCache=%dMB | 用法: c_hstier(0|1|2)",
+            "[HyperSmooth HW 등급] 현재=%s | CPU=%d코어 | RAM=%.1fGB | GL=%d.%d | AZDO=%s | VBPool=%dMB ShadowCache=%dMB | 사용법: c_hstier(0|1|2)"
+        ),
+            tier_names[t] or tostring(t),
             hw.cores or 0, (hw.ram_mb or 0) / 1024.0, hw.gl_major or 0, hw.gl_minor or 0,
             (hw.persistent_ring == true) and "ON" or "OFF",
             hw.vb_max_mb or 0, hw.sc_max_mb or 0))
@@ -12202,16 +12476,20 @@ rawset(GLOBAL, "c_hstier", function(tier)
     end
     local ok = HS_PanelApi.SetHardwareTier(tier)
     if ok then
-        local names_zh = { [0] = "省电低配 (0)", [1] = "均衡标准 (1)", [2] = "高端全解放 (2)" }
-        local names_en = { [0] = "Low (0)", [1] = "Balanced (1)", [2] = "Unleashed (2)" }
         local t = HS_CFG.hardware_tier
-        GLOBAL.print(ui_zh
-            and ("[HyperSmooth 硬件档位] 已切换为 -> " .. (names_zh[t] or tostring(t)))
-            or ("[HyperSmooth HW Tier] Switched to -> " .. (names_en[t] or tostring(t))))
+        GLOBAL.print(L(
+            "[HyperSmooth 硬件档位] 已切换为 -> ",
+            "[HyperSmooth HW Tier] Switched to -> ",
+            "[HyperSmooth HW帯] 切替完了 -> ",
+            "[HyperSmooth HW 등급] 전환 완료 -> "
+        ) .. (tier_names[t] or tostring(t)))
     else
-        GLOBAL.print(ui_zh
-            and "[HyperSmooth 硬件档位] 无效参数，请传 0(低配) / 1(均衡) / 2(高端解放)"
-            or "[HyperSmooth HW Tier] Invalid argument; use 0 (low), 1 (balanced), or 2 (unleashed)")
+        GLOBAL.print(L(
+            "[HyperSmooth 硬件档位] 无效参数，请传 0(低配) / 1(均衡) / 2(高端解放)",
+            "[HyperSmooth HW Tier] Invalid argument; use 0 (low), 1 (balanced), or 2 (unleashed)",
+            "[HyperSmooth HW帯] 無効な引数です。0(低) / 1(標準) / 2(最大) を指定してください",
+            "[HyperSmooth HW 등급] 잘못된 인수입니다. 0(저사양) / 1(균형) / 2(최대) 중 하나를 입력하세요"
+        ))
     end
     return ok
 end)
@@ -12334,12 +12612,9 @@ rawset(GLOBAL, "c_hshud", function(arg1, arg2)
     for _, a in ipairs({ arg1, arg2 }) do
         if type(a) == "string" then
             local s = a:lower()
-            if s == "zh" or s == "cn" then
-                current_mod_lang = "zh"
-            elseif s == "en" or s == "eng" then
-                current_mod_lang = "en"
-            elseif s == "auto" then
-                current_mod_lang = "auto"
+            local norm = NormalizeLangCode(s)
+            if norm ~= nil then
+                current_mod_lang = norm
             elseif s == "simple" or s == "compact" or s == "min" then
                 current_hud_mode = "simple"
                 current_show_fps_hud = true
@@ -12361,16 +12636,34 @@ rawset(GLOBAL, "c_hshud", function(arg1, arg2)
     end
     SyncToNativePlugin(true)
     hud_dirty_now = true
-    local ui_zh = ResolveUiIsZh()
+    local ui_lang = ResolveUiLang()
     local mode_lbl = not current_show_fps_hud
-        and (ui_zh and "已隐藏" or "Hidden")
-        or (current_hud_mode == "detail" and (ui_zh and "详细模式" or "Detailed") or (ui_zh and "简洁模式" or "Compact"))
-    local lang_lbl = current_mod_lang == "zh" and "简体中文"
-        or (current_mod_lang == "en" and "English" or (ui_zh and "跟随游戏(中文)" or "Auto(EN)"))
+        and L("已隐藏", "Hidden", "非表示", "숨김")
+        or (current_hud_mode == "detail"
+            and L("详细模式", "Detailed", "詳細", "상세 모드")
+            or L("简洁模式", "Compact", "シンプル", "간단 모드"))
+    local lang_lbl
+    if type(HS_Locale) == "table" and type(HS_Locale.LangDisplayName) == "function" then
+        lang_lbl = HS_Locale.LangDisplayName(current_mod_lang, ui_lang)
+    elseif current_mod_lang == "zh" then
+        lang_lbl = "简体中文"
+    elseif current_mod_lang == "en" then
+        lang_lbl = "English"
+    elseif current_mod_lang == "ja" then
+        lang_lbl = "日本語"
+    elseif current_mod_lang == "ko" then
+        lang_lbl = "한국어"
+    else
+        local auto_map = { zh = "跟随游戏(中文)", en = "Auto(EN)", ja = "自動(日本語)", ko = "자동(한국어)" }
+        lang_lbl = auto_map[ui_lang] or "Auto(EN)"
+    end
     if GLOBAL.print then
-        GLOBAL.print(ui_zh
-            and string.format("[HyperSmooth] HUD=%s | 语言=%s", mode_lbl, lang_lbl)
-            or string.format("[HyperSmooth] HUD=%s | Lang=%s", mode_lbl, lang_lbl))
+        GLOBAL.print(string.format(L(
+            "[HyperSmooth] HUD=%s | 语言=%s",
+            "[HyperSmooth] HUD=%s | Lang=%s",
+            "[HyperSmooth] HUD=%s | 言語=%s",
+            "[HyperSmooth] HUD=%s | 언어=%s"
+        ), mode_lbl, lang_lbl))
     end
 end)
 

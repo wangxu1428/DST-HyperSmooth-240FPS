@@ -57,25 +57,85 @@ local function StringifyKeyCode(keycode)
     return code_to_str[keycode]
 end
 
-local function IsUiZh()
-    if type(HS_IsUiZh) == "function" then
-        return HS_IsUiZh() == true
+local function NormalizeLang(v)
+    if type(v) ~= "string" then return nil end
+    local s = v:lower()
+    if s == "zh" or s == "zhr" or s == "zht" then return "zh" end
+    if s == "ja" or s == "jp" then return "ja" end
+    if s == "ko" or s == "kr" then return "ko" end
+    if s == "en" then return "en" end
+    return nil
+end
+
+local function GetUiLang()
+    local ok_fn, fn_lang = pcall(function() return HS_GetUiLang end)
+    if not ok_fn then fn_lang = G.rawget(G, "HS_GetUiLang") end
+    if type(fn_lang) == "function" then
+        local ok, lang = pcall(fn_lang)
+        local norm = ok and NormalizeLang(lang) or nil
+        if norm then return norm end
     end
-    local lt = G.LanguageTranslator
+    local ok_loc, loc_tbl = pcall(function() return HS_Locale end)
+    if not ok_loc then loc_tbl = G.rawget(G, "HS_Locale") end
+    if type(loc_tbl) == "table" and type(loc_tbl.DetectGameLang) == "function" then
+        local ok, lang = pcall(loc_tbl.DetectGameLang)
+        local norm = ok and NormalizeLang(lang) or nil
+        if norm then return norm end
+    end
+    local lt = G.rawget(G, "LanguageTranslator")
     if type(lt) == "table" and type(lt.defaultlang) == "string" and #lt.defaultlang > 0 then
-        local dl = lt.defaultlang
+        local dl = lt.defaultlang:lower()
         if dl == "zh" or dl == "zhr" or dl == "zht" then
-            return true
-        end
-        if dl ~= "en" then
-            return false
+            return "zh"
+        elseif dl == "ja" or dl == "jp" then
+            return "ja"
+        elseif dl == "ko" or dl == "kr" then
+            return "ko"
         end
     end
-    local opt_str = G.STRINGS and G.STRINGS.UI and G.STRINGS.UI.OPTIONS
+    local prof = G.rawget(G, "Profile")
+    if (type(prof) == "table" or type(prof) == "userdata") and type(prof.GetLanguageID) == "function" then
+        local ok, lid = pcall(prof.GetLanguageID, prof)
+        if ok then
+            if lid == 21 or lid == 22 or lid == 23 then
+                return "zh"
+            elseif lid == 20 then
+                return "ja"
+            elseif lid == 19 then
+                return "ko"
+            end
+        end
+    end
+    local strings = G.rawget(G, "STRINGS")
+    local opt_str = type(strings) == "table" and type(strings.UI) == "table" and strings.UI.OPTIONS or nil
     if type(opt_str) == "table" and type(opt_str.ENABLED) == "string" then
-        return opt_str.ENABLED == "启用" or opt_str.ENABLED == "啟用"
+        local enb = opt_str.ENABLED
+        if enb == "启用" or enb == "啟用" then
+            return "zh"
+        elseif enb == "オン" or enb == "有効" then
+            return "ja"
+        elseif enb == "켜짐" or enb == "사용" then
+            return "ko"
+        end
     end
-    return S.CANCEL ~= nil and S.CANCEL ~= "Cancel" and (S.CANCEL == "取消")
+    if type(S.CANCEL) == "string" then
+        if S.CANCEL == "取消" then
+            return "zh"
+        elseif S.CANCEL == "キャンセル" then
+            return "ja"
+        elseif S.CANCEL == "취소" then
+            return "ko"
+        end
+    end
+    return "en"
+end
+
+local function L4(zh, en, ja, ko)
+    local lang = GetUiLang()
+    if lang == "zh" then return zh end
+    if lang == "ja" then return ja or en end
+    if lang == "ko" then return ko or en end
+    return en
 end
 
 local KB_ZH = {
@@ -93,7 +153,7 @@ local KB_ZH = {
     },
     hotkey_visual = {
         label = "循环切换画质热键",
-        hover = "点击绑定按键或鼠标侧键，局内一键在原版纯净 / 护眼高清 / 柔和绘本间对比（默认禁用）",
+        hover = "点击绑定按键或鼠标侧键，局内一键在原版纯净 / 护眼高清 / 官方手绘重制间对比（默认禁用）",
     },
     hotkey_panel = {
         label = "开关微调侧栏热键",
@@ -124,14 +184,67 @@ local KB_EN = {
     },
 }
 
+local KB_JA = {
+    hotkey_cycle = {
+        label = "目標FPS切替ホットキー",
+        hover = "クリック後、任意のキーまたはマウス中/サイドボタンで割り当て（「設定 -> 操作」からも変更可・初期設定は無効）",
+    },
+    hotkey_skeletal = {
+        label = "240Hz補間オン/オフ ホットキー",
+        hover = "クリックでキーまたはマウスボタンを割り当て、ゲーム内で 240Hz 全シーン補間を即座に切替（初期設定は無効）",
+    },
+    hotkey_hud = {
+        label = "FPS HUD切替ホットキー",
+        hover = "クリックでキーまたはマウスボタンを割り当て、右上 HUD を簡易 -> 詳細 -> 非表示で循環切替（初期設定は無効）",
+    },
+    hotkey_visual = {
+        label = "画質プリセット切替ホットキー",
+        hover = "クリックでキーまたはマウスボタンを割り当て、ゲーム内で画質プリセットを 0ms で瞬時比較切替（初期設定は無効）",
+    },
+    hotkey_panel = {
+        label = "画質工房サイドバー開閉ホットキー",
+        hover = "クリックでキーまたはマウスボタンを割り当て、一時停止なしで調整パネルを開閉（c_hsmenu() でも実行可・初期設定は無効）",
+    },
+}
+
+local KB_KO = {
+    hotkey_cycle = {
+        label = "목표 FPS 순환 단축키",
+        hover = "클릭 후 원하는 키보드 키 또는 마우스 휠/측면 버튼으로 바인딩(「설정 -> 조작」에서도 실시간 변경 가능 · 기본 비활성화)",
+    },
+    hotkey_skeletal = {
+        label = "240Hz 보간 켜기/끄기 단축키",
+        hover = "클릭해 키 또는 마우스 버튼을 바인딩하여 인게임에서 240Hz 전 구간 보간을 즉시 전환(기본 비활성화)",
+    },
+    hotkey_hud = {
+        label = "FPS HUD 모드 전환 단축키",
+        hover = "클릭해 키 또는 마우스 버튼을 바인딩하여 우측 상단 HUD를 간편 -> 상세 -> 숨김 순으로 전환(기본 비활성화)",
+    },
+    hotkey_visual = {
+        label = "화질 프리셋 순환 단축키",
+        hover = "클릭해 키 또는 마우스 버튼을 바인딩하여 인게임에서 화질 프리셋을 0ms로 즉시 비교 전환(기본 비활성화)",
+    },
+    hotkey_panel = {
+        label = "화질공방 사이드바 열기/닫기 단축키",
+        hover = "클릭해 키 또는 마우스 버튼을 바인딩하여 일시정지 없이 실시간 조정 패널을 호출(c_hsmenu()로도 가능 · 기본 비활성화)",
+    },
+}
+
+local KB_BY_LANG = {
+    zh = KB_ZH,
+    en = KB_EN,
+    ja = KB_JA,
+    ko = KB_KO,
+}
+
 local function GetKeyLabel(cfg)
-    local dict = IsUiZh() and KB_ZH or KB_EN
+    local dict = KB_BY_LANG[GetUiLang()] or KB_EN
     local entry = cfg and dict[cfg.name]
     return (entry and entry.label) or (cfg and cfg.label) or ""
 end
 
 local function GetKeyHover(cfg)
-    local dict = IsUiZh() and KB_ZH or KB_EN
+    local dict = KB_BY_LANG[GetUiLang()] or KB_EN
     local entry = cfg and dict[cfg.name]
     return (entry and entry.hover) or (cfg and cfg.hover) or ""
 end
@@ -144,7 +257,7 @@ local function LocalizeKey(key)
     if S.INPUTS[9] and S.INPUTS[9][2] then
         return S.INPUTS[9][2]
     end
-    return IsUiZh() and "- 无 -" or "- None -"
+    return L4("- 无 -", "- None -", "- なし -", "- 없음 -")
 end
 
 -- Identify our keybind config entries and hydrate placeholder options
@@ -204,7 +317,7 @@ local BindButton = Class(Widget, function(self, param)
     self.unbinding_btn = self:AddChild(ImageButton("images/global_redux.xml", "close.tex", "close.tex"))
     self.unbinding_btn:SetPosition(param.width / 2 + (param.offset or 10), 0)
     self.unbinding_btn:SetOnClick(function() self:Set("KEY_DISABLED") end)
-    self.unbinding_btn:SetHoverText(S.UNBIND or (IsUiZh() and "解绑" or "Unbind"))
+    self.unbinding_btn:SetHoverText(S.UNBIND or L4("解绑", "Unbind", "解除", "해제"))
     self.unbinding_btn:SetScale(0.4, 0.4)
 
     self.focus_forward = self.binding_btn
@@ -233,15 +346,14 @@ function BindButton:PopupKeyBindDialog()
         if snd then snd:PlaySound("dontstarve/HUD/click_move") end
     end
 
-    local ui_zh = IsUiZh()
     local buttons = {}
     for _, key in ipairs({ "\238\132\130", "\238\132\131", "\238\132\132" }) do
         buttons[#buttons + 1] = { text = key, cb = function() Setup(key) end }
     end
-    buttons[#buttons + 1] = { text = S.CANCEL or (ui_zh and "取消" or "Cancel"), cb = function() fe:PopScreen() end }
+    buttons[#buttons + 1] = { text = S.CANCEL or L4("取消", "Cancel", "キャンセル", "취소"), cb = function() fe:PopScreen() end }
 
-    local prompt = (S.CONTROL_SELECT or (ui_zh and "请按任意键绑定" or "Press any key to bind"))
-        .. "\n\n" .. string.format(S.DEFAULT_CONTROL_TEXT or (ui_zh and "默认：%s" or "Default: %s"), LocalizeKey(self.default))
+    local prompt = (S.CONTROL_SELECT or L4("请按任意键绑定", "Press any key to bind", "任意のキーを押して割り当て", "바인딩할 키를 누르세요"))
+        .. "\n\n" .. string.format(S.DEFAULT_CONTROL_TEXT or L4("默认：%s", "Default: %s", "デフォルト：%s", "기본값: %s"), LocalizeKey(self.default))
     local dialog = PopupDialogScreen(self.title, prompt, buttons)
 
     dialog.OnRawKey = function(_, keycode, down)
@@ -374,7 +486,12 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
     if not (list and list.items and #kb_configs > 0) then return end
 
     local items = list.items
-    local header_title = IsUiZh() and "HyperSmooth 高刷稳帧" or "HyperSmooth 240FPS"
+    local header_title = L4(
+        "HyperSmooth Pro 高刷与光影",
+        "HyperSmooth Pro 240FPS",
+        "HyperSmooth Pro 240FPS・光影",
+        "HyperSmooth Pro 240FPS · 라이팅"
+    )
     items[#items + 1] = list:AddChild(SectionHeader(header_title))
     for i = 1, #kb_configs do
         local cfg = kb_configs[i]

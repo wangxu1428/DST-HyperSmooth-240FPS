@@ -66,15 +66,36 @@ local function SanitizeUniformToken(id)
     return "HSEXT_" .. s .. "_"
 end
 
+local function NonEmptyStr(v)
+    return (type(v) == "string" and #v > 0) and v or nil
+end
+
 local function ExtractLocalized(val, fallback)
     if type(val) == "table" then
-        local zh = (type(val.zh) == "string" and #val.zh > 0) and val.zh or nil
-        local en = (type(val.en) == "string" and #val.en > 0) and val.en or nil
-        return zh or en or fallback, en or zh or fallback
+        local zh = NonEmptyStr(val.zh)
+        local en = NonEmptyStr(val.en)
+        local ja = NonEmptyStr(val.ja) or NonEmptyStr(val.jp)
+        local ko = NonEmptyStr(val.ko) or NonEmptyStr(val.kr)
+        local base_en = en or zh or ja or ko or fallback
+        local base_zh = zh or base_en
+        return base_zh, base_en, ja or base_en, ko or base_en
     elseif type(val) == "string" and #val > 0 then
-        return val, val
+        return val, val, val, val
     end
-    return fallback, fallback
+    return fallback, fallback, fallback, fallback
+end
+
+local function NormalizeLangResult(v)
+    if type(v) == "string" then
+        local s = v:lower()
+        if s == "zh" or s == "zhr" or s == "zht" then return "zh" end
+        if s == "ja" or s == "jp" then return "ja" end
+        if s == "ko" or s == "kr" then return "ko" end
+        if s == "en" then return "en" end
+    elseif type(v) == "boolean" then
+        return v and "zh" or "en"
+    end
+    return nil
 end
 
 local function ParseSlotSpec(slot_str)
@@ -101,7 +122,39 @@ local shaders_sorted = false
 local ctx_uniform_ids = {}    -- "TIME" -> PostProcessor uniform id
 local active_ctx_subs = { TIME = 0, SUN = 0, ENV = 0, CAM = 0 }
 local on_state_changed_cb = nil
-local resolve_zh_fn = function() return true end
+local resolve_lang_fn = function()
+    local ok_fn, fn_lang = pcall(function() return HS_GetUiLang end)
+    if not ok_fn then fn_lang = rawget(G, "HS_GetUiLang") end
+    if type(fn_lang) == "function" then
+        local ok, res = pcall(fn_lang)
+        local norm = ok and NormalizeLangResult(res) or nil
+        if norm then return norm end
+    end
+    return "zh"
+end
+
+local function ResolveUiLang()
+    if type(resolve_lang_fn) == "function" then
+        local ok, res = pcall(resolve_lang_fn)
+        local norm = ok and NormalizeLangResult(res) or nil
+        if norm then return norm end
+    end
+    return "en"
+end
+
+local function ExtL(zh, en, ja, ko)
+    local lang = ResolveUiLang()
+    if lang == "zh" then return zh end
+    if lang == "ja" then return ja or en end
+    if lang == "ko" then return ko or en end
+    return en
+end
+
+local function PickPluginText(p, prefix, lang)
+    local v = p[prefix .. "_" .. lang]
+    if type(v) == "string" and #v > 0 then return v end
+    return p[prefix .. "_en"] or p[prefix .. "_zh"] or ""
+end
 local ext_elapsed_time = 0.0
 local ext_frame_counter = 0
 
@@ -151,8 +204,8 @@ local function ValidateAndNormalizeSpec(spec)
         return nil, "shader must be a .ksh path string"
     end
 
-    local name_zh, name_en = ExtractLocalized(spec.name, id)
-    local desc_zh, desc_en = ExtractLocalized(spec.description, "")
+    local name_zh, name_en, name_ja, name_ko = ExtractLocalized(spec.name, id)
+    local desc_zh, desc_en, desc_ja, desc_ko = ExtractLocalized(spec.description, "")
     local author = (type(spec.author) == "string" and #spec.author > 0) and spec.author or "Unknown"
     local version = (type(spec.version) == "string" and #spec.version > 0) and spec.version or "1.0.0"
     local order = IsFiniteNum(spec.order) and spec.order or 100
@@ -259,7 +312,7 @@ local function ValidateAndNormalizeSpec(spec)
             slot_used[v_idx * 8 + c_idx] = true
             if v_idx > max_vec_idx then max_vec_idx = v_idx end
 
-            local lzh, len = ExtractLocalized(pd.label, pk)
+            local lzh, len, lja, lko = ExtractLocalized(pd.label, pk)
             local norm_p = {
                 key     = pk,
                 type    = ptype,
@@ -271,6 +324,8 @@ local function ValidateAndNormalizeSpec(spec)
                 fmt     = pfmt,
                 zh      = lzh,
                 en      = len,
+                ja      = lja,
+                ko      = lko,
                 vec_idx = v_idx,
                 comp    = c_idx,
                 slot    = FormatSlotSpec(v_idx, c_idx),
@@ -369,8 +424,12 @@ local function ValidateAndNormalizeSpec(spec)
         version         = version,
         name_zh         = name_zh,
         name_en         = name_en,
+        name_ja         = name_ja,
+        name_ko         = name_ko,
         desc_zh         = desc_zh,
         desc_en         = desc_en,
+        desc_ja         = desc_ja,
+        desc_ko         = desc_ko,
         author          = author,
         stage           = spec.stage,
         stage_rank      = STAGE_RANK[spec.stage],
@@ -1110,8 +1169,12 @@ local function GetSnapshot()
             version         = p.version,
             name_zh         = p.name_zh,
             name_en         = p.name_en,
+            name_ja         = p.name_ja,
+            name_ko         = p.name_ko,
             desc_zh         = p.desc_zh,
             desc_en         = p.desc_en,
+            desc_ja         = p.desc_ja,
+            desc_ko         = p.desc_ko,
             author          = p.author,
             stage           = p.stage,
             order           = p.order,
@@ -1141,27 +1204,33 @@ local function GetSnapshot()
 end
 
 local function PrintStatusReport()
-    local zh = resolve_zh_fn()
+    local lang = ResolveUiLang()
     local snap = GetSnapshot()
     if G.print then
-        G.print(zh
-            and string.format("[HyperSmooth 扩展管线 HS_EXT_V%d] 已注册=%d · 运行中=%d · 隔离=%d · 总旁路=%s · 扩展GPU合计=%.2fms",
-                snap.abi_version, snap.total_count, snap.active_count, snap.fault_count, tostring(snap.master_bypass), snap.total_gpu_ms)
-            or string.format("[HyperSmooth EXT v%d] registered=%d active=%d faulted=%d bypass=%s extGpu=%.2fms",
-                snap.abi_version, snap.total_count, snap.active_count, snap.fault_count, tostring(snap.master_bypass), snap.total_gpu_ms))
+        local hdr_fmt = ExtL(
+            "[HyperSmooth 扩展管线 HS_EXT_V%d] 已注册=%d · 运行中=%d · 隔离=%d · 总旁路=%s · 扩展GPU合计=%.2fms",
+            "[HyperSmooth EXT v%d] registered=%d active=%d faulted=%d bypass=%s extGpu=%.2fms",
+            "[HyperSmooth 拡張パイプライン HS_EXT_V%d] 登録=%d · 稼働中=%d · 隔離=%d · 一括バイパス=%s · 拡張GPU合計=%.2fms",
+            "[HyperSmooth 확장 파이프라인 HS_EXT_V%d] 등록=%d · 실행중=%d · 격리=%d · 전체 바이패스=%s · 확장 GPU 합계=%.2fms"
+        )
+        G.print(string.format(hdr_fmt,
+            snap.abi_version, snap.total_count, snap.active_count, snap.fault_count, tostring(snap.master_bypass), snap.total_gpu_ms))
+        local peak_fmt = ExtL("%.2fms %s (峰值 %.2fms)", "%.2fms %s (peak %.2fms)", "%.2fms %s (ピーク %.2fms)", "%.2fms %s (최대 %.2fms)")
+        local no_dll = ExtL("无DLL", "no-DLL", "DLLなし", "DLL 없음")
+        local rej_fmt = ExtL("  [已拒绝] %s -> %s", "  [REJECTED] %s -> %s", "  [拒否] %s -> %s", "  [거부됨] %s -> %s")
         for i = 1, #snap.plugins do
             local p = snap.plugins[i]
             local st = p.faulted and ("FAULT(" .. tostring(p.fault_msg) .. ")")
                 or (p.enabled and (snap.master_bypass and "BYPASSED" or "ON") or "OFF")
             local gstr = p.gpu.has_dll
-                and string.format("%.2fms %s (peak %.2fms)", p.gpu.ema_ms, p.gpu.is_hw and "GPU" or "CPU", p.gpu.peak_ms)
-                or "no-DLL"
+                and string.format(peak_fmt, p.gpu.ema_ms, p.gpu.is_hw and "GPU" or "CPU", p.gpu.peak_ms)
+                or no_dll
             G.print(string.format("  #%d [%s] %s v%s by %s | stage=%s | %s | %s",
-                i, st, p.id, p.version, p.author, p.stage, zh and p.name_zh or p.name_en, gstr))
+                i, st, p.id, p.version, p.author, p.stage, PickPluginText(p, "name", lang), gstr))
         end
         for i = 1, #snap.rejected do
             local r = snap.rejected[i]
-            G.print(string.format("  [REJECTED] %s -> %s", r.id, r.reason))
+            G.print(string.format(rej_fmt, r.id, r.reason))
         end
     end
 end
@@ -1200,19 +1269,32 @@ rawset(G, "c_hsext", function(action, a2, a3, a4)
         PrintStatusReport()
     elseif act == "enable" or act == "on" then
         local ok, err = SetPluginEnabled(tostring(a2 or ""), true)
-        if not ok and G.print then G.print("[HyperSmooth EXT] enable failed: " .. tostring(err)) end
+        if not ok and G.print then
+            G.print(ExtL("[HyperSmooth 扩展] 启用失败: ", "[HyperSmooth EXT] enable failed: ", "[HyperSmooth 拡張] 有効化に失敗しました: ", "[HyperSmooth 확장] 활성화 실패: ") .. tostring(err))
+        end
     elseif act == "disable" or act == "off" then
         local ok, err = SetPluginEnabled(tostring(a2 or ""), false)
-        if not ok and G.print then G.print("[HyperSmooth EXT] disable failed: " .. tostring(err)) end
+        if not ok and G.print then
+            G.print(ExtL("[HyperSmooth 扩展] 禁用失败: ", "[HyperSmooth EXT] disable failed: ", "[HyperSmooth 拡張] 無効化に失敗しました: ", "[HyperSmooth 확장] 비활성화 실패: ") .. tostring(err))
+        end
     elseif act == "set" then
         local ok, err = SetPluginParam(tostring(a2 or ""), tostring(a3 or ""), a4)
-        if not ok and G.print then G.print("[HyperSmooth EXT] set failed: " .. tostring(err)) end
+        if not ok and G.print then
+            G.print(ExtL("[HyperSmooth 扩展] 参数设置失败: ", "[HyperSmooth EXT] set failed: ", "[HyperSmooth 拡張] パラメータ設定に失敗しました: ", "[HyperSmooth 확장] 파라미터 설정 실패: ") .. tostring(err))
+        end
     elseif act == "reset" then
         local ok, err = ResetPlugin(tostring(a2 or ""))
-        if not ok and G.print then G.print("[HyperSmooth EXT] reset failed: " .. tostring(err)) end
+        if not ok and G.print then
+            G.print(ExtL("[HyperSmooth 扩展] 重置失败: ", "[HyperSmooth EXT] reset failed: ", "[HyperSmooth 拡張] リセットに失敗しました: ", "[HyperSmooth 확장] 초기화 실패: ") .. tostring(err))
+        end
     else
         if G.print then
-            G.print("[HyperSmooth EXT] Usage: c_hsext() | c_hsext('enable'|'disable'|'reset', id) | c_hsext('set', id, key, val) | c_hsext('bypass', true|false)")
+            G.print(ExtL(
+                "[HyperSmooth 扩展] 用法: c_hsext() | c_hsext('enable'|'disable'|'reset', id) | c_hsext('set', id, key, val) | c_hsext('bypass', true|false)",
+                "[HyperSmooth EXT] Usage: c_hsext() | c_hsext('enable'|'disable'|'reset', id) | c_hsext('set', id, key, val) | c_hsext('bypass', true|false)",
+                "[HyperSmooth 拡張] 使い方: c_hsext() | c_hsext('enable'|'disable'|'reset', id) | c_hsext('set', id, key, val) | c_hsext('bypass', true|false)",
+                "[HyperSmooth 확장] 사용법: c_hsext() | c_hsext('enable'|'disable'|'reset', id) | c_hsext('set', id, key, val) | c_hsext('bypass', true|false)"
+            ))
         end
     end
 end)
@@ -1239,8 +1321,13 @@ HS_ExtRuntime = {
     ExportPersistedMap = ExportPersistedMap,
     ApplyPersistedMap  = ApplyPersistedMap,
     PrintStatusReport  = PrintStatusReport,
-    SetHooks           = function(on_change, is_zh_fn)
+    SetHooks           = function(on_change, lang_or_zh_fn)
         on_state_changed_cb = on_change
-        if type(is_zh_fn) == "function" then resolve_zh_fn = is_zh_fn end
+        if type(lang_or_zh_fn) == "function" then
+            resolve_lang_fn = lang_or_zh_fn
+        elseif type(lang_or_zh_fn) == "boolean" or type(lang_or_zh_fn) == "string" then
+            local fixed = NormalizeLangResult(lang_or_zh_fn) or "en"
+            resolve_lang_fn = function() return fixed end
+        end
     end,
 }

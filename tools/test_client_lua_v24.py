@@ -57,8 +57,8 @@ AddSimPostInit(function()
     setfenv(fn_info, bare_env)
     fn_info()
     assert(bare_env.version == "3.0.0", "Expected modinfo version 3.0.0, got " .. tostring(bare_env.version))
-    assert(bare_env.dnh_github == "wangxu1428/DST-HyperSmooth-240FPS" and bare_env.dnh_github_asset == "dinput8.dll",
-           "Missing DNH bootstrap declaration in modinfo.lua")
+    assert(bare_env.dnh_github == nil and bare_env.dnh_github_asset == nil,
+           "Pro Edition modinfo.lua must NOT declare dnh_github (prevents Pure Edition DNH collision)")
     assert(bare_env.client_only_mod == true and bare_env.all_clients_require_mod == false, "Wrong mod flags")
     local cfg_map = {}
     for i = 1, #bare_env.configuration_options do
@@ -69,7 +69,7 @@ AddSimPostInit(function()
     for _, k in ipairs({"visual_af16", "visual_full_lightmap", "visual_cas", "visual_contact_ao", "visual_calm_env", "visual_soft_bloom", "visual_storybook_tone", "visual_mip_sharp", "visual_dark_clarity"}) do
         assert(cfg_map[k] ~= nil and cfg_map[k].default == false, "Player-First violated: " .. k .. " must exist and default to false!")
     end
-    assert(#bare_env.configuration_options == 33, "Expected 33 modinfo options for v3.0.0, got " .. tostring(#bare_env.configuration_options))
+    assert(#bare_env.configuration_options == 34, "Expected 34 modinfo options for v3.0.0 Pro, got " .. tostring(#bare_env.configuration_options))
     for _, k in ipairs({"visual_storybook_tone", "visual_dark_clarity", "visual_clean_filter"}) do
         assert(cfg_map[k] ~= nil and cfg_map[k].default == false, "v3.0.0 option must exist and default to false: " .. k)
     end
@@ -115,7 +115,23 @@ AddSimPostInit(function()
             end
         end
     end
-    print("[CLIENT_V24_TEST] 1. Bare-sandbox modinfo.lua PASS (v2.8.0 auto-locale ZH/EN, Compact HUD default, " .. tostring(#bare_env.configuration_options) .. " opts)")
+    for _, extra_loc in ipairs({"ja", "jp", "ko", "kr"}) do
+        local bare_ex = {
+            folder_name = "dst_smooth_highfps",
+            locale = extra_loc,
+            ChooseTranslationTable = function(t) return t[extra_loc] or t[1] end,
+        }
+        setfenv(fn_info, bare_ex)
+        fn_info()
+        assert(bare_ex.version == "3.0.0", "Expected " .. extra_loc .. " modinfo version 3.0.0")
+        assert(type(bare_ex.name) == "string" and bare_ex.name ~= bare_env.name and bare_ex.name ~= bare_env_en.name,
+               "Expected distinct localized name for locale=" .. extra_loc)
+        assert(type(bare_ex.description) == "string" and bare_ex.description ~= bare_env.description and bare_ex.description ~= bare_env_en.description,
+               "Expected distinct localized description for locale=" .. extra_loc)
+        assert(#bare_ex.configuration_options == #bare_env.configuration_options,
+               "Option count mismatch for locale=" .. extra_loc)
+    end
+    print("[CLIENT_V24_TEST] 1. Bare-sandbox modinfo.lua PASS (v3.0.0 Pro auto-locale ZH/EN/JA/KO, no DNH collision, " .. tostring(#bare_env.configuration_options) .. " opts)")
 
     -- =========================================================================
     -- TEST 2: modmain.lua Full Behavioral Suite (OptionsScreen + 1% Low HUD + HD-2D World Shaders + Route B)
@@ -349,7 +365,7 @@ AddSimPostInit(function()
         fn_main()
 
         -- Verify Player-First Default: 100% Vanilla Pure (0 forced post-process, 0 world shaders, exact 0.25x BloomSampler!)
-        assert(type(env.Assets) == "table" and #env.Assets == 16, "Expected 16 Assets (4 custom shaders + 2 VFX shaders + 6 FX images + lightrays + 2 shade tex + ds_fog1), got " .. tostring(env.Assets and #env.Assets))
+        assert(type(env.Assets) == "table" and #env.Assets == 18, "Expected 18 Assets (4 custom shaders + 2 VFX shaders + 6 FX images + lightrays + 2 shade tex + 2 UI atlas + ds_fog1), got " .. tostring(env.Assets and #env.Assets))
         assert(#hooks.sh_init == 1 and #hooks.sh_sort == 1, "Expected ModShadersInit & Sort hooks")
         hooks.sh_init[1]()
         hooks.sh_sort[1]()
@@ -460,8 +476,12 @@ AddSimPostInit(function()
             local st4, ver4 = fakeG.HyperSmooth_GetDllStatus()
             assert(st4 == "missing" and ver4 == nil, "Missing/v2.2.0 DLL must report missing, got " .. tostring(st4))
 
-            fakeG.HyperSmooth_Version = saved_ver
             fakeG.HyperSmooth_SetFps = saved_fps
+            fakeG.HyperSmooth_Version = function() return "DST-HyperSmooth/2.9.10-pure" end
+            local st_pure, ver_pure = fakeG.HyperSmooth_GetDllStatus()
+            assert(st_pure == "wrong_flavor", "Pure Edition DLL must report wrong_flavor, got " .. tostring(st_pure))
+
+            fakeG.HyperSmooth_Version = saved_ver
         end
 
         -- Test OptionsScreen native Refresh Rate takeover
@@ -996,6 +1016,10 @@ AddSimPostInit(function()
             function w:SetOnClick(fn) self._onclick = fn end
             function w:Show() self.visible = true end
             function w:Hide() self.visible = false end
+            function w:SetScale() end
+            function w:SetVAlign() end
+            function w:SetSize() end
+            function w:GetSize() return 10, 10 end
             function w:MoveToFront() end
             return w
         end
@@ -1046,7 +1070,12 @@ AddSimPostInit(function()
             AddSimPostInit = function() end,
             AddClientModRPCHandler = function() end,
             modimport = function(name)
-                if name == "hs_panel" then
+                if name == "hs_locale" then
+                    local fn_l, err_l = G.kleiloadlua("../mods/client_v24_lua_test/target_hs_locale.lua")
+                    assert(fn_l ~= nil, "hs_locale.lua syntax/load error: " .. tostring(err_l))
+                    setfenv(fn_l, env4)
+                    fn_l()
+                elseif name == "hs_panel" then
                     local fn_p, err_p = G.kleiloadlua("../mods/client_v24_lua_test/target_hs_panel.lua")
                     assert(fn_p ~= nil, "hs_panel.lua syntax/load error: " .. tostring(err_p))
                     setfenv(fn_p, env4)
@@ -2303,6 +2332,7 @@ AddSimPostInit(function()
                 }
                 local g_sub = {}
                 for k, v in G.pairs(g13) do g_sub[k] = v end
+                g_sub.__HYPERSMOOTH_MOD_ACTIVE = nil
                 g_sub._G = g_sub
                 g_sub.EntityScript = custom_es
                 g_sub.require = function(m)
@@ -2347,6 +2377,7 @@ AddSimPostInit(function()
             }
             local g_B = {}
             for k, v in G.pairs(g13) do g_B[k] = v end
+            g_B.__HYPERSMOOTH_MOD_ACTIVE = nil
             g_B._G = g_B
             g_B.EntityScript = custom_B
             g_B.require = function(m)
@@ -6542,6 +6573,7 @@ AddSimPostInit(function()
             end,
         }
         local function load31()
+            g31.__HYPERSMOOTH_MOD_ACTIVE = nil
             local sh_i, sh_s = nil, nil
             local e = {
                 GLOBAL = g31, MODROOT = "../mods/client_v24_lua_test/",
@@ -6895,6 +6927,7 @@ AddSimPostInit(function()
             end,
         }
         local function load33(with_panel)
+            g33.__HYPERSMOOTH_MOD_ACTIVE = nil
             local sh_i, sh_s = nil, nil
             local e
             e = {
@@ -7820,6 +7853,7 @@ def main():
     shutil.copy2(os.path.join(CLIENT_MOD, "modinfo.lua"), os.path.join(HARNESS_DIR, "target_modinfo.lua"))
     shutil.copy2(os.path.join(CLIENT_MOD, "modmain.lua"), os.path.join(HARNESS_DIR, "target_modmain.lua"))
     shutil.copy2(os.path.join(CLIENT_MOD, "keybind.lua"), os.path.join(HARNESS_DIR, "target_keybind.lua"))
+    shutil.copy2(os.path.join(CLIENT_MOD, "hs_locale.lua"), os.path.join(HARNESS_DIR, "target_hs_locale.lua"))
     shutil.copy2(os.path.join(CLIENT_MOD, "hs_ext.lua"), os.path.join(HARNESS_DIR, "target_hs_ext.lua"))
     shutil.copy2(os.path.join(CLIENT_MOD, "hs_vfx.lua"), os.path.join(HARNESS_DIR, "target_hs_vfx.lua"))
     shutil.copy2(os.path.join(CLIENT_MOD, "hs_vollight.lua"), os.path.join(HARNESS_DIR, "target_hs_vollight.lua"))
@@ -7846,7 +7880,7 @@ def main():
             [exe, "-persistent_storage_root", STORAGE, "-conf_dir", "DoNotStarveTogether",
              "-cluster", CLUSTER_NAME, "-shard", "Master", "-offline", "-port", "11016",
              "-steam_master_server_port", "27029", "-steam_authentication_port", "8779"],
-            cwd=BIN64, capture_output=True, text=True, timeout=60
+            cwd=BIN64, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
         )
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         out_lines = out.splitlines()
