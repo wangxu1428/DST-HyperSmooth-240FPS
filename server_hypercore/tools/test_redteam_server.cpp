@@ -2765,9 +2765,9 @@ int main() {
         // Elastic policy strings
         CHECK(ContainsAll(modmain, { "auto", "overload", "force" }));
 
-        // -- modinfo: DNH repo + the 3 new configuration options
+        // -- modinfo: DNH repo (co-hosted with client repo via unique asset iphlpapi.dll) + 3 new options
         CHECK(ContainsAll(modinfo, {
-            "dnh_github = \"wangxu1428/DST-HyperCore-Server\"",
+            "dnh_github = \"wangxu1428/DST-HyperSmooth-240FPS\"",
             "dnh_github_asset = \"iphlpapi.dll\"",
             "opt_net30",
             "opt_sim60_policy",

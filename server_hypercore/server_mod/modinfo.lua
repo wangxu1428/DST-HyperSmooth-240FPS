@@ -8,8 +8,13 @@ end
 
 name = L("HyperCore 服务端深度性能优化引擎", "HyperCore Server Performance Engine")
 description = L([[
-《饥荒联机版》纯服务端零玩法分歧深度性能优化套件（v1.6.0-beta5 测试版 · 默认 30Hz 极速发包 + 弹性 60Hz + 混装客户端护盾 + HUD 遥测）。
+《饥荒联机版》纯服务端零玩法分歧深度性能优化套件（v1.6.0-beta6 测试版 · 默认 30Hz 极速发包 + 弹性 60Hz + 混装客户端护盾 + HUD 遥测）。
 单装本 Mod 即可生效全部 Lua 级手术优化（零分配 PushEvent_Internal、HasTags 展开、C++ FastJson 加速与 c_hyperprof() 热点采样）；配合开源原生引擎插件 bin64/iphlpapi.dll（或 Linux x86_64 libhypercore.so）更可解锁无锁 mimalloc 内存池、5/5 空间网格零拷贝、O(N log N) 极速寻路引擎、压力驱动自适应 GC、C++ 原生极速存档序列化、因果 3 通道 RPC QoS、验证原子存盘与巨型基地副本分帧平滑！
+
+【v1.6.0-beta6 测试版紧急热修 · 止住慢动作与输入延迟】
+- 修复混装客户端护盾与进服逻辑刻广播在旧版 DLL（beta1~beta4）及本地无洞穴主机（dinput8.dll）下因缺少 HyperCore_GetTelemetry 而整段退出的问题：现已解耦，即便原生插件未升级也能正常监听 ms_playerjoined 并在原版客户端进入时自动 60→30Hz，彻底杜绝 0.5x 慢动作。
+- 修复输入微冲刷 RakNet 唤醒时序：改在 Rpc4Call 入队之后立即触发 SetEvent，避免网络线程提前空醒。
+- 同步修复 DNH 自动更新源：新版 iphlpapi.dll 已与客户端主仓 Latest Release 共存托管，DNH 一键恢复自动拉取。
 
 【v1.6.0-beta5 测试版热更新 · 底座升级】
 - 底座1 默认 30Hz 极速发包：原生插件在 30Hz 逻辑刻下把网络快照刻率由原版 15Hz 提升至 30Hz（U=30(1)），输入与动作反馈更跟手；60Hz 时自动 U=60(1)，回退时恢复 30Hz 而非 15Hz（可从 mod 配置关闭）。
@@ -34,8 +39,13 @@ description = L([[
 2. 鱼人村 RetargetFn 无过滤风暴修复 + 生物错峰苏醒 + 可选白名单惰性腐烂 + 60Hz 双端可选协同逻辑刻。
 3. 控制台 c_hyperstats() 实时查看 Tick P95/P99、GC、SpatialGrid、FastAStar、FastDump、FastJson、RepFast、FSNeg、AsyncSave 与 RpcQoS 指标。
 ]], [[
-Dedicated & Host-Server Deep Performance Optimization Suite for Don't Starve Together (v1.6.0-beta5 Beta: Default 30Hz Fast Dispatch + Elastic 60Hz + Mixed-Client Shield + HUD Telemetry).
+Dedicated & Host-Server Deep Performance Optimization Suite for Don't Starve Together (v1.6.0-beta6 Beta: Default 30Hz Fast Dispatch + Elastic 60Hz + Mixed-Client Shield + HUD Telemetry).
 Install this mod alone for all Lua-level surgical optimizations (zero-alloc PushEvent_Internal pool, unrolled HasTags, FastJson bridge, c_hyperprof() profiler); pair with open-source native companion bin64/iphlpapi.dll (Windows) or libhypercore.so (Linux x86_64) to unlock lockless mimalloc Lua heap, 5/5 SpatialGrid zero-copy, O(N log N) FastAStar pathfinding, pressure-driven adaptive GC, causal 3-channel RPC QoS, verified atomic save commits, and mega-base replica burst pacing!
+
+[v1.6.0-beta6 Beta Hotfix - Slow-Motion & Input-Lag Fix]
+- Fixed mixed-client 60->30Hz shield & join SimTickRate broadcast silently aborting on legacy beta1..beta4 DLLs and No-Caves Local Hosts (dinput8.dll) when HyperCore_GetTelemetry is absent: decoupled from telemetry so vanilla clients immediately trigger safe 60->30Hz rollback.
+- Fixed urgent input micro-flush wake ordering: RakNet SetEvent now fires immediately after Rpc4Call enqueues the packet so the network thread never wakes early on an empty queue.
+- Restored DNH auto-update delivery: iphlpapi.dll is now co-hosted in the latest release of wangxu1428/DST-HyperSmooth-240FPS alongside dinput8.dll.
 
 [v1.6.0-beta5 Beta Hotfix - Base Upgrade]
 - Base-1 Default 30Hz Fast Packet Dispatch: the native plugin raises the network snapshot tick rate from vanilla 15Hz to 30Hz at 30Hz sim (U=30(1)) for snappier input/action feedback; auto U=60(1) at 60Hz and restores FAST 30Hz (never 15Hz) on rollback (configurable, can be disabled from the mod config screen).
@@ -61,7 +71,7 @@ Install this mod alone for all Lua-level surgical optimizations (zero-alloc Push
 3. Run c_hyperstats() in server console to inspect Tick P95/P99, GC, SpatialGrid, FastAStar, FastDump, FastJson, RepFast, FSNeg, AsyncSave, and RpcQoS telemetry.
 ]])
 author = "Hakimi Tech Lab"
-version = "1.6.0-beta5"
+version = "1.6.0-beta6"
 dnh_github = "wangxu1428/DST-HyperSmooth-240FPS"
 dnh_github_asset = "iphlpapi.dll"
 forumthread = ""

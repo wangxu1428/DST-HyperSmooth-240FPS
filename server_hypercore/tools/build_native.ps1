@@ -51,7 +51,7 @@ $thunkObj = "$obj\iphlpapi_thunks.o"
 & $zig cc -target $target -c "$np\iphlpapi_thunks.S" -o $thunkObj
 if ($LASTEXITCODE -ne 0) { throw "Failed assembling iphlpapi_thunks.S" }
 
-Write-Host "[4/4] Compiling & linking iphlpapi.dll (DST HyperCore Server Native Engine v1.6.0-beta1)..."
+Write-Host "[4/4] Compiling & linking iphlpapi.dll (DST HyperCore Server Native Engine v1.6.0-beta6)..."
 $mainObj = "$obj\iphlpapi.o"
 & $zig c++ -target $target -std=c++20 -O3 -march=x86_64 -DNDEBUG `
     -Wall -Wextra -Wno-unused-parameter `

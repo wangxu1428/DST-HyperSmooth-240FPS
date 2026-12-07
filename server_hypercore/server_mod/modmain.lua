@@ -593,6 +593,9 @@ local function HC_CollectClientCounts()
             if rec == nil then
                 rec = { ack = false, proto = 0, sim_hz = 0, compatible = nil, join_t = now }
                 HC_CLIENTS[p.userid] = rec
+                if active_sim_hz == 60 then
+                    HC_SendCapabilityQuery(p.userid)
+                end
             end
             if HC_ClientCompatible(p.userid) then
                 -- Fully validated protocol v2 client: no shield penalty.
@@ -799,15 +802,30 @@ local function HC_ElasticTick()
         HC_SIM60_RUNTIME.world = nil
         return
     end
-    local fnTel = rawget(G, "HyperCore_GetTelemetry")
-    if type(fnTel) ~= "function" then return end
+    local has_tel = type(rawget(G, "HyperCore_GetTelemetry")) == "function"
+    local has_sim_setter = type(_hcSetSimTick) == "function"
+    if not has_tel and not (OPT_SIM_60HZ and (has_sim_setter or active_sim_hz == 60)) then
+        return
+    end
 
     local mixed, unacked = HC_CollectClientCounts()
     HC_LUA_STATS.sim60_mixed_snapshot = mixed
     HC_LUA_STATS.sim60_unacked_snapshot = unacked
 
     if OPT_SIM_60HZ then
-        local tel = HC_ReadTelemetry()
+        local tel = has_tel and HC_ReadTelemetry() or nil
+        if tel == nil and (has_sim_setter or active_sim_hz == 60) then
+            -- Legacy DLL (beta1..beta4 iphlpapi.dll) or No-Caves Local Host (dinput8.dll)
+            -- fallback: neutral MSPT band so mixed-client shield still downgrades 60->30Hz
+            -- immediately without blindly auto-upgrading 30->60Hz in the absence of MSPT data.
+            tel = {
+                sim_hz = active_sim_hz,
+                net_hz = (active_sim_hz == 60) and 60 or 15,
+                ema = 11.0,
+                p95 = 13.0,
+                overload = 0,
+            }
+        end
         if tel ~= nil then
             HC_SIM60_STATE.sim_hz = active_sim_hz
             local sample = {
@@ -827,7 +845,7 @@ local function HC_ElasticTick()
                 if HC_ApplySimHz(decision.hz, decision.reason) then
                     HC_SIM60_STATE.sim_hz = active_sim_hz
                     HC_SIM60_STATE.cooldown_left = HC_SIM60_COOLDOWN_SEC
-                    HC_BroadcastTelemetry(decision.reason)
+                    if has_tel then HC_BroadcastTelemetry(decision.reason) end
                 else
                     -- Native refused (e.g. missing DLL): keep the state honest.
                     HC_SIM60_STATE.sim_hz = active_sim_hz
@@ -837,7 +855,7 @@ local function HC_ElasticTick()
         end
     end
 
-    if OPT_TELEMETRY_BROADCAST then
+    if has_tel and OPT_TELEMETRY_BROADCAST then
         local reason = 0
         if not OPT_SIM_60HZ then
             reason = 5
@@ -872,8 +890,10 @@ local function HC_StartElasticTask()
     local w = G.TheWorld
     if w == nil or not w.ismastersim then return end
     local has_tel = type(rawget(G, "HyperCore_GetTelemetry")) == "function"
-    if not (OPT_SIM_60HZ or OPT_TELEMETRY_BROADCAST) then return end
-    if not has_tel then return end
+    local has_sim_setter = type(_hcSetSimTick) == "function"
+    local need_shield = OPT_SIM_60HZ and (has_sim_setter or active_sim_hz == 60)
+    local need_tel = OPT_TELEMETRY_BROADCAST and has_tel
+    if not (need_shield or need_tel) then return end
     HC_StopElasticTask()
     HC_SIM60_RUNTIME.world = w
     HC_SIM60_STATE = {
@@ -894,9 +914,17 @@ local function HC_StartElasticTask()
         -- Capability query on 60Hz activation for players already online (e.g. rollback reload).
         local players = G.AllPlayers
         if type(players) == "table" then
+            local now = HC_Now()
             for i = 1, #players do
                 local p = players[i]
-                if p ~= nil and p.userid ~= nil then HC_SendCapabilityQuery(p.userid) end
+                if p ~= nil and p.userid ~= nil then
+                    if HC_CLIENTS[p.userid] == nil then
+                        HC_CLIENTS[p.userid] = {
+                            ack = false, proto = 0, sim_hz = 0, compatible = nil, join_t = now,
+                        }
+                    end
+                    HC_SendCapabilityQuery(p.userid)
+                end
             end
         end
     end

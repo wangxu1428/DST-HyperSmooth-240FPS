@@ -3428,6 +3428,7 @@ static void HookRpc4Call(void* thisPtr, const char* uniqueID, void* bitStream,
     if (!g_origRpc4Call) return;
     const bool qosOn   = g_cfg.enable_rpc_qos && g_rpcQosActive.load(std::memory_order_acquire);
     const bool flushOn = g_cfg.enable_input_micro_flush && g_inputFlushActive.load(std::memory_order_acquire);
+    bool needFlush = false;
     if (bitStream != nullptr && (qosOn || flushOn)) {
         const uint8_t* bs = static_cast<const uint8_t*>(bitStream);
         uint32_t bsBits = 0;
@@ -3435,12 +3436,11 @@ static void HookRpc4Call(void* thisPtr, const char* uniqueID, void* bitStream,
         std::memcpy(&bsBits, bs + 0x00, sizeof(bsBits));
         std::memcpy(&bsData, bs + 0x10, sizeof(bsData));
 
-        // Base-1+3: urgent Client->Server input -> REAL zero-wait RakNet send-buffer wake.
+        // Base-1+3: classify urgent Client->Server input before call; fire the real
+        // zero-wait RakNet send-buffer wake right AFTER g_origRpc4Call enqueues it.
         if (flushOn) {
             const auto kind = g_rpcQos.ClassifyUrgentInput(uniqueID, bsData, bsBits);
-            if (g_rpcQos.NoteUrgentInput(kind, g_tickSeq.load(std::memory_order_relaxed))) {
-                RequestRakNetFlush();
-            }
+            needFlush = g_rpcQos.NoteUrgentInput(kind, g_tickSeq.load(std::memory_order_relaxed));
         }
         // Module 9: the channel rewrite itself stays strictly gated by enable_rpc_qos.
         if (qosOn) {
@@ -3451,6 +3451,9 @@ static void HookRpc4Call(void* thisPtr, const char* uniqueID, void* bitStream,
     }
     g_origRpc4Call(thisPtr, uniqueID, bitStream, priority, reliability, orderingChannel,
                    systemIdentifier, broadcast, callLocally);
+    if (needFlush) {
+        RequestRakNetFlush();
+    }
 }
 
 uint8_t HookWritePersistentFile(const char* utf8Path, const void* data, uint32_t size,

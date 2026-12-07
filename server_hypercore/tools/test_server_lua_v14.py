@@ -68,8 +68,8 @@ AddSimPostInit(function()
             }
             setfenv(fn_info, env_zh)
             fn_info()
-            assert(env_zh.version == "1.6.0-beta5", "Expected ZH modinfo version 1.6.0-beta5, got " .. tostring(env_zh.version))
-            assert(env_zh.dnh_github == "wangxu1428/DST-HyperCore-Server" and env_zh.dnh_github_asset == "iphlpapi.dll",
+            assert(env_zh.version == "1.6.0-beta6", "Expected ZH modinfo version 1.6.0-beta6, got " .. tostring(env_zh.version))
+            assert(env_zh.dnh_github == "wangxu1428/DST-HyperSmooth-240FPS" and env_zh.dnh_github_asset == "iphlpapi.dll",
                 "Missing/invalid DNH declaration in server modinfo.lua (got " .. tostring(env_zh.dnh_github) .. ")")
             assert(#env_zh.configuration_options == 12,
                 "Expected 12 server modinfo options (9 legacy + 3 new), got " .. tostring(#env_zh.configuration_options))
@@ -81,7 +81,7 @@ AddSimPostInit(function()
             }
             setfenv(fn_info, env_en)
             fn_info()
-            assert(env_en.version == "1.6.0-beta5", "Expected EN modinfo version 1.6.0-beta5, got " .. tostring(env_en.version))
+            assert(env_en.version == "1.6.0-beta6", "Expected EN modinfo version 1.6.0-beta6, got " .. tostring(env_en.version))
             assert(type(env_en.name) == "string" and env_en.name ~= env_zh.name, "EN/ZH server name must differ")
             assert(type(env_en.description) == "string" and env_en.description ~= env_zh.description, "EN/ZH server description must differ")
             assert(#env_en.configuration_options == 12, "Expected 12 EN options, got " .. tostring(#env_en.configuration_options))
@@ -124,7 +124,7 @@ AddSimPostInit(function()
             for _, sub in ipairs(o11.options) do pol[tostring(sub.data)] = true end
             assert(pol["auto"] and pol["overload"] and pol["force"],
                 "opt_sim60_policy must offer auto|overload|force")
-            print("[SERVER_V14_TEST] 1. Bare-sandbox server modinfo.lua ZH+EN PASS (v1.6.0-beta5, 12 opts, DNH=DST-HyperCore-Server)")
+            print("[SERVER_V14_TEST] 1. Bare-sandbox server modinfo.lua ZH+EN PASS (v1.6.0-beta6, 12 opts, DNH=DST-HyperSmooth-240FPS/iphlpapi.dll)")
         end
 
         -- =====================================================================
@@ -650,7 +650,128 @@ AddSimPostInit(function()
                                 "Test 12m: HyperCoreProto/ServerTelemetry slot missing (new telemetry RPC)")
                             assert(G.HyperCoreLuaStats ~= nil and G.HyperCoreLuaStats.net_tick_mode ~= nil,
                                 "Test 12n: HyperCoreLuaStats.net_tick_mode missing")
-                            print("[SERVER_V14_TEST] 12. Elastic 60Hz Sim60Step state machine + mixed-client shield + c_hyper60/c_hyperstats + HyperCoreProto slots PASS")
+
+                            -- Test 12t: Legacy DLL / Local Host (HyperCore_GetTelemetry == nil, SetSimTickRate present)
+                            -- must STILL register ms_playerjoined and downgrade 60->30Hz when a vanilla client joins!
+                            do
+                                local function run_shield_fallback(has_setter)
+                                    local fake_t = 100.0
+                                    local set_calls = {}
+                                    local rpc_calls = {}
+                                    local listeners = {}
+                                    local periodic_fn = nil
+                                    local sim_inits = {}
+                                    local tags = {}
+                                    local mock_world = {
+                                        ismastersim = true,
+                                        AddTag = function(_, t) tags[t] = true end,
+                                        RemoveTag = function(_, t) tags[t] = nil end,
+                                        ListenForEvent = function(_, ev, fn) listeners[ev] = fn end,
+                                        RemoveEventCallback = function(_, ev) listeners[ev] = nil end,
+                                        DoPeriodicTask = function(_, period, fn)
+                                            periodic_fn = fn
+                                            return { Cancel = function() periodic_fn = nil end }
+                                        end,
+                                    }
+                                    local client_rpcs = { HyperCoreProto = {} }
+                                    local mock_g = {
+                                        rawget = G.rawget, rawset = G.rawset, pcall = G.pcall, type = G.type,
+                                        tostring = G.tostring, tonumber = G.tonumber, string = G.string,
+                                        math = G.math, table = G.table, print = function() end,
+                                        ipairs = G.ipairs, pairs = G.pairs, next = G.next, unpack = G.unpack,
+                                        BRANCH = "release",
+                                        TheNet = { GetIsServer = function() return true end },
+                                        TheSim = {
+                                            GetTick = function() return 100 end,
+                                            GetTickTime = function() return 1/60 end,
+                                            GetStaticTick = function() return 100 end,
+                                        },
+                                        TheWorld = mock_world,
+                                        AllPlayers = {},
+                                        GetTimeRealSeconds = function() return fake_t end,
+                                        CLIENT_MOD_RPC = client_rpcs,
+                                        MOD_RPC = {},
+                                        GetClientModRPC = function(ns, name) return client_rpcs[ns] and client_rpcs[ns][name] end,
+                                        SendModRPCToClient = function(rpc, uid, hz)
+                                            rpc_calls[#rpc_calls + 1] = { name = rpc and rpc.name, uid = uid, hz = hz }
+                                        end,
+                                    }
+                                    if has_setter then
+                                        mock_g.HyperCore_GetSimTickRate = function() return 30 end
+                                        mock_g.HyperCore_SetSimTickRate = function(hz)
+                                            set_calls[#set_calls + 1] = hz
+                                            return true
+                                        end
+                                    end
+                                    mock_g._G = mock_g
+                                    local mock_env = {
+                                        GLOBAL = mock_g,
+                                        GetModConfigData = function(k)
+                                            if k == "opt_sim_60hz" then return true end
+                                            if k == "opt_sim60_policy" then return "auto" end
+                                            if k == "opt_telemetry_broadcast" then return true end
+                                            if k == "opt_wild_beefalo_cap" or k == "hardware_tier" or k == "opt_replica_pacing" then return 0 end
+                                            return false
+                                        end,
+                                        AddSimPostInit = function(fn) sim_inits[#sim_inits + 1] = fn end,
+                                        AddPrefabPostInit = function() end,
+                                        AddPrefabPostInitAny = function() end,
+                                        AddComponentPostInit = function() end,
+                                        AddClassPostConstruct = function() end,
+                                        AddClientModRPCHandler = function(ns, name)
+                                            client_rpcs[ns] = client_rpcs[ns] or {}
+                                            client_rpcs[ns][name] = { name = name }
+                                        end,
+                                        AddModRPCHandler = function() end,
+                                        AddShardModRPCHandler = function() end,
+                                    }
+                                    G.setmetatable(mock_env, { __index = mock_g })
+                                    local fn_m = assert(G.kleiloadlua("../mods/hypercore_server/modmain.lua"))
+                                    setfenv(fn_m, mock_env)
+                                    fn_m()
+                                    for _, init_fn in ipairs(sim_inits) do init_fn() end
+                                    return {
+                                        set_calls = set_calls, rpc_calls = rpc_calls, listeners = listeners,
+                                        get_periodic = function() return periodic_fn end,
+                                        set_time = function(t) fake_t = t end,
+                                        players = mock_g.AllPlayers,
+                                        tags = tags,
+                                    }
+                                end
+
+                                -- Case A: Legacy DLL (no HyperCore_GetTelemetry, has SetSimTickRate) -> shield ACTIVE!
+                                local leg = run_shield_fallback(true)
+                                assert(type(leg.listeners["ms_playerjoined"]) == "function",
+                                    "Test 12t-A: legacy DLL fallback must register ms_playerjoined")
+                                assert(type(leg.get_periodic()) == "function",
+                                    "Test 12t-A: legacy DLL fallback must start HC_ElasticTick")
+                                local vanilla_p = { userid = "KU_vanilla_1" }
+                                leg.players[1] = vanilla_p
+                                leg.listeners["ms_playerjoined"](nil, vanilla_p)
+                                assert(#leg.rpc_calls >= 1 and leg.rpc_calls[1].hz == 60,
+                                    "Test 12t-A: legacy DLL must still send SimTickRate(60) on join")
+                                -- Advance past 8s grace -> mixed-client shield must immediately revert 60->30Hz!
+                                leg.set_time(109.0)
+                                leg.get_periodic()()
+                                assert(leg.set_calls[#leg.set_calls] == 30,
+                                    "Test 12t-A: legacy DLL mixed-client shield must downgrade 60->30Hz!")
+                                assert(leg.tags["hypercore_sim60"] == nil,
+                                    "Test 12t-A: hypercore_sim60 tag must be removed after 60->30Hz downgrade")
+                                -- Even if vanilla player leaves, legacy DLL (no MSPT) must NOT blindly auto-upgrade back to 60Hz!
+                                leg.players[1] = nil
+                                for step = 1, 35 do
+                                    leg.set_time(109.0 + step)
+                                    leg.get_periodic()()
+                                end
+                                assert(leg.set_calls[#leg.set_calls] == 30,
+                                    "Test 12t-A: legacy DLL without telemetry must stay safely at 30Hz")
+
+                                -- Case B: Missing DLL (no telemetry, no setter) -> zero periodic tasks
+                                local nodll = run_shield_fallback(false)
+                                assert(nodll.get_periodic() == nil,
+                                    "Test 12t-B: missing DLL must remain a clean no-op with 0 periodic tasks")
+                            end
+                            print("[SERVER_V14_TEST] 12. Elastic 60Hz Sim60Step + legacy-DLL mixed-client shield fallback + c_hyper60/c_hyperstats + HyperCoreProto slots PASS")
                         end
 
                         print("[SERVER_V14_TEST] ALL_PASS")
