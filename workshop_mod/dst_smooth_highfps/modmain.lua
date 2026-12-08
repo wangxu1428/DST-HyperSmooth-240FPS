@@ -7601,7 +7601,7 @@ do
                 cam.continuousdistancegain = orig_cdist
             end
             if not ok_upd then
-                error(upd_err)
+                GLOBAL.error(upd_err)
             end
 
             local tgt_step_sq = 0.0

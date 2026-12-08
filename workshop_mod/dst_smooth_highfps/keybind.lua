@@ -5,6 +5,7 @@
 -- =============================================================================
 
 local G = GLOBAL
+local pcall = G.pcall
 local C = G.UICOLOURS
 local S = G.STRINGS and G.STRINGS.UI and G.STRINGS.UI.CONTROLSSCREEN
 if not (C and S and S.INPUTS and modinfo and modinfo.keys and modinfo.configuration_options) then
@@ -69,14 +70,14 @@ end
 
 local function GetUiLang()
     local ok_fn, fn_lang = pcall(function() return HS_GetUiLang end)
-    if not ok_fn then fn_lang = G.rawget(G, "HS_GetUiLang") end
+    if not ok_fn or type(fn_lang) ~= "function" then fn_lang = G.rawget(G, "HS_GetUiLang") end
     if type(fn_lang) == "function" then
         local ok, lang = pcall(fn_lang)
         local norm = ok and NormalizeLang(lang) or nil
         if norm then return norm end
     end
     local ok_loc, loc_tbl = pcall(function() return HS_Locale end)
-    if not ok_loc then loc_tbl = G.rawget(G, "HS_Locale") end
+    if not ok_loc or type(loc_tbl) ~= "table" then loc_tbl = G.rawget(G, "HS_Locale") end
     if type(loc_tbl) == "table" and type(loc_tbl.DetectGameLang) == "function" then
         local ok, lang = pcall(loc_tbl.DetectGameLang)
         local norm = ok and NormalizeLang(lang) or nil
