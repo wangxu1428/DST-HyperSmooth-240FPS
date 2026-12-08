@@ -53,9 +53,10 @@ inline constexpr uint32_t kGlBgraExt                   = 0x80E1u;
 inline constexpr uint32_t kGlUnsignedByte              = 0x1401u;
 
 inline constexpr uint32_t kFramesInFlight              = 6u;
-inline constexpr size_t   kDefaultSlotBytes            = 8u * 1024u * 1024u;  // 8 MB / slot (6 x 8 MB = 48 MB total)
-inline constexpr size_t   kMinSlotBytes                = 4u * 1024u * 1024u;  // 4 MB / slot fallback (6 x 4 MB = 24 MB total)
-inline constexpr size_t   kTightSlotBytes              = 2u * 1024u * 1024u;  // 2 MB / slot tight-VRAM fallback (6 x 2 MB = 12 MB total)
+inline constexpr size_t   kDefaultSlotBytes            = 16u * 1024u * 1024u; // 16 MB / slot (absorbs 2K DXT5 HyperTex bursts w/ 0 overflow)
+inline constexpr size_t   kMinSlotBytes                = 8u * 1024u * 1024u;  // 8 MB / slot fallback (48 MB total)
+inline constexpr size_t   kTightSlotBytes              = 4u * 1024u * 1024u;  // 4 MB / slot tight-VRAM fallback (24 MB total)
+inline constexpr size_t   kUltraTightSlotBytes         = 2u * 1024u * 1024u;  // 2 MB / slot ultra-tight fallback (12 MB total)
 inline constexpr size_t   kMaxSlotBytes                = 16u * 1024u * 1024u; // 16 MB / slot max clamp
 inline constexpr size_t   kMinUncompressedPboBytes     = 16384u;              // Skip tiny <16KB UI glyphs
 inline constexpr size_t   kUploadAlignBytes            = 256u;
@@ -264,17 +265,18 @@ private:
             failed_ = true;
             return false;
         }
-        size_t trySizes[3]{};
+        size_t trySizes[4]{};
         int numTries = 0;
         auto pushTry = [&](size_t sz) noexcept {
             for (int i = 0; i < numTries; ++i) {
                 if (trySizes[i] == sz) return;
             }
-            if (numTries < 3) trySizes[numTries++] = sz;
+            if (numTries < 4) trySizes[numTries++] = sz;
         };
         pushTry(wantSlotBytes_);
         if (kMinSlotBytes < wantSlotBytes_) pushTry(kMinSlotBytes);
         if (kTightSlotBytes < wantSlotBytes_) pushTry(kTightSlotBytes);
+        if (kUltraTightSlotBytes < wantSlotBytes_) pushTry(kUltraTightSlotBytes);
         for (int attempt = 0; attempt < numTries; ++attempt) {
             const size_t slotSz  = trySizes[attempt];
             const size_t totalSz = slotSz * static_cast<size_t>(kFramesInFlight);
