@@ -4554,7 +4554,9 @@ AddSimPostInit(function()
     --     & Real-Time High-DPI Detail (A3-1) + Tab2 Sub2 UI + HS1 #90..#93
     -- =========================================================================
     do
-        local af_calls, det_calls = {}, {}
+        local af_calls, det_calls, combat_calls, ocean_calls, water_calls = {}, {}, {}, {}, {}
+        local hd2d_calls, world_calls, shadow_calls, wind_calls = {}, 0, 0, 0
+        local playerhud_post_22 = nil
         local g22 = {
             print = G.print, pcall = G.pcall, xpcall = G.xpcall, error = G.error, assert = G.assert,
             type = G.type, pairs = G.pairs, ipairs = G.ipairs, next = G.next, tostring = G.tostring,
@@ -4582,14 +4584,16 @@ AddSimPostInit(function()
             HyperSmooth_SetVfxSmooth = function() return true end,
             HyperSmooth_SetLowLatency = function() return true end,
             HyperSmooth_SetVisual = function() return true end,
-            HyperSmooth_SetHd2d = function() return true end,
-            HyperSmooth_SetWorldStudio = function() return true end,
-            HyperSmooth_SetShadowDyn = function() return true end,
+            HyperSmooth_SetHd2d = function(...) hd2d_calls[#hd2d_calls + 1] = {...}; return true end,
+            HyperSmooth_SetWorldStudio = function(...) world_calls = world_calls + 1; return true end,
+            HyperSmooth_SetShadowDyn = function(...) shadow_calls = shadow_calls + 1; return true end,
             HyperSmooth_SetShadowConfig = function() return true, false end,
             HyperSmooth_SetPointLights = function() return true end,
-            HyperSmooth_SetWaterRefl = function() return true end,
-            HyperSmooth_SetWindField = function() return true end,
+            HyperSmooth_SetWaterRefl = function(...) water_calls[#water_calls + 1] = {...}; return true end,
+            HyperSmooth_SetWindField = function(...) wind_calls = wind_calls + 1; return true end,
             HyperSmooth_SetFoliageAnchors = function() return true end,
+            HyperSmooth_SetCombatConfig = function(...) combat_calls[#combat_calls + 1] = {...}; return true end,
+            HyperSmooth_SetOceanPbr = function(...) ocean_calls[#ocean_calls + 1] = {...}; return true end,
             HyperSmooth_SetAnimFluid = function(sp, xf)
                 af_calls[#af_calls + 1] = { sp, xf }
                 return true
@@ -4625,7 +4629,9 @@ AddSimPostInit(function()
                 return nil
             end,
             AddSimPostInit = function(fn) fn() end,
-            AddClassPostConstruct = function() end,
+            AddClassPostConstruct = function(cls, fn)
+                if cls == "screens/playerhud" then playerhud_post_22 = fn end
+            end,
             AddComponentPostInit = function() end,
             AddPrefabPostInit = function() end,
             AddModShadersInit = function() end,
@@ -4643,6 +4649,10 @@ AddSimPostInit(function()
         local fn22 = assert(G.kleiloadlua("../mods/client_v24_lua_test/target_modmain.lua"))
         setfenv(fn22, env22)
         fn22()
+        local first_sync_pushed_22 = g22.HyperSmooth_GetStaticSetterStats()
+        assert(first_sync_pushed_22 >= 5 and #af_calls > 0 and #det_calls > 0
+            and #combat_calls > 0 and #ocean_calls > 0 and #water_calls > 0,
+            "Test 22: first native sync must push all five static configuration setters")
 
         -- 1) Preset 0 (Vanilla Pure): detail shaders MUST be 0, while smooth skeletal defaults (0.75, 55ms) stay active!
         env22.HS_PanelApi.SetPreset(0)
@@ -4682,6 +4692,52 @@ AddSimPostInit(function()
                math.abs(st22.tune.anim_crossfade - 70.0) < 0.5 and
                math.abs(st22.tune.sprite_detail - 0.50) < 0.02,
             "Test 22 HS1 ShareCode #90..#93 roundtrip failed: " .. tostring(err22))
+
+        -- Static tuple cache: initial sync populates all four pure-static setters.
+        local initial_pushed, initial_skipped = g22.HyperSmooth_GetStaticSetterStats()
+        assert(initial_pushed >= 5 and #af_calls > 0 and #det_calls > 0 and #combat_calls > 0
+            and #ocean_calls > 0 and #water_calls > 0,
+            "Test 22: first sync must push AnimFluid, DetailParams, CombatConfig, OceanPbr, and WaterRefl")
+
+        -- Consecutive live ticks skip unchanged static tuples while dynamic setters continue every frame.
+        local tick_hud_22 = { OnUpdate = function() end }
+        function tick_hud_22:AddChild(child) return child end
+        assert(type(playerhud_post_22) == "function", "Test 22: PlayerHUD update hook missing")
+        g22.c_hsopt("env", true)
+        playerhud_post_22(tick_hud_22)
+        local pushed_before_ticks, skipped_before_ticks = g22.HyperSmooth_GetStaticSetterStats()
+        local hd2d_before_ticks, world_before_ticks, shadow_before_ticks, wind_before_ticks = #hd2d_calls, world_calls, shadow_calls, wind_calls
+        for _ = 1, 3 do tick_hud_22:OnUpdate(0.05) end
+        local pushed_after_ticks, skipped_after_ticks = g22.HyperSmooth_GetStaticSetterStats()
+        assert(pushed_after_ticks == pushed_before_ticks and skipped_after_ticks >= skipped_before_ticks + 15,
+            "Test 22: unchanged static setter tuples were not skipped over consecutive ticks")
+        assert(#hd2d_calls >= hd2d_before_ticks + 3 and world_calls >= world_before_ticks + 3
+            and shadow_calls >= shadow_before_ticks + 3 and wind_calls >= wind_before_ticks + 3,
+            "Test 22: dynamic lighting/shadow/wind bridge calls must remain per-tick")
+        local wet_before = hd2d_calls[#hd2d_calls][12]
+        g22.TheWorld.state.wetness = 42
+        g22.TheWorld.state.israining = true
+        g22.TheWorld.state.precipitationrate = 0.95
+        tick_hud_22:OnUpdate(0.05)
+        assert(#hd2d_calls == hd2d_before_ticks + 4 and hd2d_calls[#hd2d_calls][12] ~= wet_before,
+            "Test 22: live wetness must be recomputed and forwarded on every tick")
+
+        -- Any normalized static tune change pushes immediately; preset and bridge reset invalidate all tuples.
+        local tune_push_before = g22.HyperSmooth_GetStaticSetterStats()
+        g22.c_hstune("anim_spline", 0.81)
+        local tune_push_after = g22.HyperSmooth_GetStaticSetterStats()
+        assert(tune_push_after > tune_push_before, "Test 22: changed static tune did not push immediately")
+        local preset_push_before = g22.HyperSmooth_GetStaticSetterStats()
+        env22.HS_PanelApi.SetPreset(2)
+        local preset_push_after = g22.HyperSmooth_GetStaticSetterStats()
+        assert(preset_push_after >= preset_push_before + 5,
+            "Test 22: preset transition must immediately repush every static setter")
+        local reset_push_before = g22.HyperSmooth_GetStaticSetterStats()
+        g22.HyperSmooth_InvalidateStaticBridgeCache()
+        env22.HS_PanelApi.SetPreset(2)
+        local reset_push_after = g22.HyperSmooth_GetStaticSetterStats()
+        assert(reset_push_after >= reset_push_before + 5,
+            "Test 22: world/bridge reset invalidation must repush every static setter")
 
         -- 6) hs_panel.lua instantiates Tab 2 Sub-2 cleanly with zero Lua errors!
         g22.ThePlayer = { HUD = g22.require("widgets/widget")() }

@@ -425,6 +425,7 @@ struct GlShadowOps {
     MultiDrawElementsBaseVertex_t glMultiDrawElementsBaseVertex = nullptr; // Optional GL 3.2+ core (coalesces multi-baseVertex GPU shadow batches)
     DrawBuffers_t                 glDrawBuffers                 = nullptr; // Optional GL 2.0+/3.0+ core (enables single-pass MRT Shadow+Height!)
     Scissor_t                     glScissor                     = nullptr; // Optional GL core (enables tight local scissor rects for point lights!)
+    int64_t                     (*nowQpc)()                     = nullptr;
 
     bool IsComplete() const noexcept {
         return glGenFramebuffers && glDeleteFramebuffers && glBindFramebuffer &&
@@ -471,6 +472,13 @@ struct ShadowPassState {
     SavedAttrib0 attr1{};
     uint32_t     boundTex[8]       = {};
     bool         hasBoundTex       = false;
+};
+
+struct DeferredUnbFlushStats {
+    uint32_t queueLength = 0u;
+    uint64_t passScans = 0u;
+    uint64_t passHits = 0u;
+    int64_t maskQpc = 0;
 };
 
 struct DeferredUnbDraw {
@@ -1912,8 +1920,12 @@ public:
                                        hs_gl_cache::ThreadState& glCache,
                                        uint32_t* outTouchedProgs = nullptr,
                                        uint32_t maxTouchedProgs = 0u,
-                                       uint32_t* outTouchedProgCount = nullptr) noexcept {
+                                       uint32_t* outTouchedProgCount = nullptr,
+                                       uint32_t* outSubmittedDraws = nullptr,
+                                       DeferredUnbFlushStats* outStats = nullptr) noexcept {
         if (outTouchedProgCount) *outTouchedProgCount = 0u;
+        if (outSubmittedDraws) *outSubmittedDraws = 0u;
+        if (outStats) *outStats = {};
         if (deferredUnbDraws_.empty()) return false;
         auto clearQueue = [&]() noexcept {
             deferredUnbDraws_.clear();
@@ -1935,7 +1947,10 @@ public:
         }
 
         const size_t n = deferredUnbDraws_.size();
-        unbLightMask_.assign(n, 0u);
+        uint32_t submittedDraws = 0u;
+        if (outStats) outStats->queueLength = static_cast<uint32_t>(n);
+        const int64_t maskT0 = (outStats && ops_.nowQpc) ? ops_.nowQpc() : 0;
+        unbLightMask_.resize(n);
         uint8_t anyMask = 0u;
         for (size_t i = 0u; i < n; ++i) {
             const auto& d = deferredUnbDraws_[i];
@@ -1950,6 +1965,10 @@ public:
             }
             unbLightMask_[i] = m;
             anyMask |= m;
+        }
+        if (outStats && maskT0 != 0 && ops_.nowQpc) {
+            const int64_t maskT1 = ops_.nowQpc();
+            if (maskT1 > maskT0) outStats->maskQpc = maskT1 - maskT0;
         }
         if (anyMask == 0u) {
             clearQueue();
@@ -2095,7 +2114,9 @@ public:
                 const uint32_t passTag = (isHeightPass ? 16u : 0u) | pass;
 
                 for (size_t i = 0u; i < n; ++i) {
+                    if (outStats) ++outStats->passScans;
                     if ((unbLightMask_[i] & passBit) == 0u) continue;
+                    if (outStats) ++outStats->passHits;
                     const auto& d = deferredUnbDraws_[i];
                     if (curProg != d.progId) {
                         ops_.glUseProgram(d.progId);
@@ -2167,6 +2188,7 @@ public:
                     } else {
                         ops_.glDrawArrays(d.mode, d.first, d.count);
                     }
+                    ++submittedDraws;
                     ++curFrameDraws_;
                     ++curFrameUnbatchedDraws_;
                     ++curFrameDeferredUnbDraws_;
@@ -2286,6 +2308,7 @@ public:
         }
 
         clearQueue();
+        if (outSubmittedDraws) *outSubmittedDraws = submittedDraws;
         return touchedMetaCnt > 0u;
     }
 

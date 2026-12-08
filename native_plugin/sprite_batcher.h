@@ -35,6 +35,31 @@
 namespace hs_sprite_batch {
 
 inline constexpr uint32_t kGlTriangles              = 0x0004u;
+
+struct StencilStateKey {
+    bool enabled = false;
+    uint32_t func = 0x0207u;
+    int32_t ref = 0;
+    uint32_t funcMask = 0xFFFFFFFFu;
+    uint32_t writeMask = 0xFFFFFFFFu;
+    uint32_t opFail = 0x1E00u;
+    uint32_t opZfail = 0x1E00u;
+    uint32_t opZpass = 0x1E00u;
+
+    bool IsReadOnly() const noexcept {
+        if (!enabled) return true;
+        return writeMask == 0u ||
+               (opFail == 0x1E00u && opZfail == 0x1E00u && opZpass == 0x1E00u);
+    }
+    bool operator==(const StencilStateKey& o) const noexcept {
+        if (!enabled && !o.enabled) return true;
+        return enabled == o.enabled && func == o.func && ref == o.ref &&
+               funcMask == o.funcMask && writeMask == o.writeMask &&
+               opFail == o.opFail && opZfail == o.opZfail && opZpass == o.opZpass;
+    }
+    bool operator!=(const StencilStateKey& o) const noexcept { return !(*this == o); }
+};
+
 inline constexpr uint32_t kGlTriangleStrip          = 0x0005u;
 inline constexpr uint32_t kGlUnsignedShort          = 0x1403u;
 inline constexpr uint32_t kGlFloat                  = 0x1406u;
@@ -158,6 +183,10 @@ struct BatchProgInfo {
     bool     checked             = false;
     bool     eligible            = false;
     bool     canaryVerifiedStandardAnim = false; // Set only after visual-diff verification
+    bool     canaryAttempted = false;
+    bool     canaryFailed = false;
+    uint32_t canaryMaxDiff = 0;
+    uint32_t canaryProfileMask = 0;
     bool     hasGpuDriven        = false;
     bool     isBloomPass         = false;
     bool     samplersInit        = false;
@@ -273,6 +302,60 @@ struct GlBatchOps {
     MakeTextureHandleNonResidentArb_t glMakeTextureHandleNonResidentARB = nullptr;
     NowQpc_t                          nowQpc                           = nullptr;
     bool                              preferOrphanSubData              = false;
+    using GenFramebuffers_t = void (WINAPI*)(int32_t, uint32_t*);
+    using DeleteFramebuffers_t = void (WINAPI*)(int32_t, const uint32_t*);
+    using BindFramebuffer_t = void (WINAPI*)(uint32_t, uint32_t);
+    using FramebufferTexture2D_t = void (WINAPI*)(uint32_t, uint32_t, uint32_t, uint32_t, int32_t);
+    using CheckFramebufferStatus_t = uint32_t (WINAPI*)(uint32_t);
+    using GenTextures_t = void (WINAPI*)(int32_t, uint32_t*);
+    using DeleteTextures_t = void (WINAPI*)(int32_t, const uint32_t*);
+    using TexImage2D_t = void (WINAPI*)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void*);
+    using TexParameteri_t = void (WINAPI*)(uint32_t, uint32_t, int32_t);
+    using Viewport_t = void (WINAPI*)(int32_t, int32_t, int32_t, int32_t);
+    using ClearColor_t = void (WINAPI*)(float, float, float, float);
+    using Clear_t = void (WINAPI*)(uint32_t);
+    using ReadPixels_t = void (WINAPI*)(int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, void*);
+    using UseProgram_t = void (WINAPI*)(uint32_t);
+    using Enable_t = void (WINAPI*)(uint32_t);
+    using Disable_t = void (WINAPI*)(uint32_t);
+    using ColorMask_t = void (WINAPI*)(uint8_t, uint8_t, uint8_t, uint8_t);
+    using StencilMask_t = void (WINAPI*)(uint32_t);
+    using DepthMask_t = void (WINAPI*)(uint8_t);
+    using GetBooleanv_t = void (WINAPI*)(uint32_t, uint8_t*);
+    using GetFloatv_t = void (WINAPI*)(uint32_t, float*);
+    using GetUniformLocation_t = int32_t (WINAPI*)(uint32_t, const char*);
+    using GetUniformfv_t = void (WINAPI*)(uint32_t, int32_t, float*);
+    using GetUniformiv_t = void (WINAPI*)(uint32_t, int32_t, int32_t*);
+    using IsEnabled_t = uint8_t (WINAPI*)(uint32_t);
+    using GetVertexAttribiv_t = void (WINAPI*)(uint32_t, uint32_t, int32_t*);
+    using GetVertexAttribPointerv_t = void (WINAPI*)(uint32_t, uint32_t, void**);
+    GetVertexAttribiv_t glGetVertexAttribiv = nullptr;
+    GetVertexAttribPointerv_t glGetVertexAttribPointerv = nullptr;
+    GetUniformLocation_t glGetUniformLocation = nullptr;
+    GetUniformfv_t glGetUniformfv = nullptr;
+    GetUniformiv_t glGetUniformiv = nullptr;
+    IsEnabled_t glIsEnabled = nullptr;
+    GenFramebuffers_t glGenFramebuffers = nullptr;
+    UseProgram_t glUseProgram = nullptr;
+    DeleteFramebuffers_t glDeleteFramebuffers = nullptr;
+    BindFramebuffer_t glBindFramebuffer = nullptr;
+    FramebufferTexture2D_t glFramebufferTexture2D = nullptr;
+    CheckFramebufferStatus_t glCheckFramebufferStatus = nullptr;
+    GenTextures_t glGenTextures = nullptr;
+    DeleteTextures_t glDeleteTextures = nullptr;
+    TexImage2D_t glTexImage2D = nullptr;
+    TexParameteri_t glTexParameteri = nullptr;
+    Viewport_t glViewport = nullptr;
+    ClearColor_t glClearColor = nullptr;
+    Clear_t glClear = nullptr;
+    ReadPixels_t glReadPixels = nullptr;
+    Enable_t glEnable = nullptr;
+    Disable_t glDisable = nullptr;
+    ColorMask_t glColorMask = nullptr;
+    StencilMask_t glStencilMask = nullptr;
+    DepthMask_t glDepthMask = nullptr;
+    GetBooleanv_t glGetBooleanv = nullptr;
+    GetFloatv_t glGetFloatv = nullptr;
 };
 
 struct FlushBlendStateRestore {
@@ -340,6 +423,8 @@ struct Stats {
     int64_t flushes        = 0; // Actual GPU glDrawElements issued by batcher
     int64_t vertsBatched   = 0;
     int64_t bypassDraws    = 0; // Draws falling back to vanilla path
+    int64_t canaryReject3Draws = 0;
+    int64_t otherRejectDraws = 0;
     int64_t shadowHits     = 0;
     int64_t shadowMisses   = 0;
     int64_t flReason[static_cast<size_t>(FlushReason::Count)]{};
@@ -1529,6 +1614,211 @@ public:
         canaryStrictMode_ = enabled;
     }
     bool IsCanaryStrictMode() const noexcept { return canaryStrictMode_; }
+    void OnStencilState(const StencilStateKey& key, bool stateKnown) noexcept {
+        if (HasPending() && (!stateKnown || !key.IsReadOnly() || pendingStencilKey_ != key)) {
+            Flush(FlushReason::State);
+        }
+        curStencilKey_ = key;
+        stencilStateKnown_ = stateKnown;
+    }
+    bool CanBatchCurrentStencil() const noexcept {
+        return !curStencilKey_.enabled || (stencilStateKnown_ && curStencilKey_.IsReadOnly());
+    }
+
+    bool VerifyStandardAnimCanary(uint32_t progId, BatchProgInfo& info) noexcept {
+        info.canaryAttempted = true;
+        info.canaryVerifiedStandardAnim = false;
+        info.canaryFailed = true;
+        info.canaryMaxDiff = 0u;
+        info.canaryProfileMask = 0u;
+        auto& g = ops_;
+        const bool ready = info.eligible && progId != 0u &&
+            g.glGenFramebuffers && g.glDeleteFramebuffers && g.glBindFramebuffer && g.glFramebufferTexture2D &&
+            g.glCheckFramebufferStatus && g.glGenTextures && g.glDeleteTextures && g.glTexImage2D && g.glTexParameteri &&
+            g.glViewport && g.glClearColor && g.glClear && g.glReadPixels && g.glUseProgram && g.glUniform1i &&
+            g.glUniform1f && g.glUniformMatrix4fv && g.glUniform3fv && g.glUniform4fv && g.glEnable && g.glDisable &&
+            g.glColorMask && g.glDepthMask && g.glGetBooleanv && g.glGetFloatv && g.glGetIntegerv &&
+            g.glGetUniformLocation && g.glGetUniformfv && g.glGetUniformiv && g.glIsEnabled && g.glActiveTexture && g.glBindTexture &&
+            g.glGenBuffers && g.glDeleteBuffers && g.glBindBuffer && g.glBufferData && g.glVertexAttribPointer &&
+            g.glEnableVertexAttribArray && g.glDisableVertexAttribArray && g.glDrawElements &&
+            g.glGetVertexAttribiv && g.glGetVertexAttribPointerv;
+        if (!ready || HasPending() || info.locBatchActive < 0 || info.locPos2dUv < 0 || info.locBatchWpos < 0 ||
+            info.locBatchCMult < 0 || info.locBatchCAdd < 0 || info.locBatchTex[0] < 0 || info.locBatchTex[1] < 0 ||
+            info.locSampler0 < 0 || info.locSampler1 < 0) return false;
+
+        constexpr uint32_t GL_FRAMEBUFFER = 0x8D40u, GL_FRAMEBUFFER_BINDING = 0x8CA6u;
+        constexpr uint32_t GL_COLOR_ATTACHMENT0 = 0x8CE0u, GL_FRAMEBUFFER_COMPLETE = 0x8CD5u;
+        constexpr uint32_t GL_RGBA = 0x1908u, GL_UNSIGNED_BYTE = 0x1401u, GL_RGBA8 = 0x8058u;
+        constexpr uint32_t GL_TEXTURE_MIN_FILTER = 0x2801u, GL_TEXTURE_MAG_FILTER = 0x2800u;
+        constexpr uint32_t GL_NEAREST = 0x2600u, GL_CLAMP_TO_EDGE = 0x812Fu;
+        constexpr uint32_t GL_TEXTURE_WRAP_S = 0x2802u, GL_TEXTURE_WRAP_T = 0x2803u;
+        constexpr uint32_t GL_COLOR_BUFFER_BIT = 0x00004000u, GL_DEPTH_BUFFER_BIT = 0x00000100u, GL_STENCIL_BUFFER_BIT = 0x00000400u;
+        constexpr uint32_t GL_CURRENT_PROGRAM = 0x8B8Du, GL_VIEWPORT = 0x0BA2u, GL_COLOR_CLEAR_VALUE = 0x0C22u;
+        constexpr uint32_t GL_ACTIVE_TEXTURE = 0x84E0u, GL_TEXTURE_BINDING_2D = 0x8069u;
+        constexpr uint32_t GL_ARRAY_BUFFER_BINDING = 0x8894u, GL_ELEMENT_ARRAY_BUFFER_BINDING = 0x8895u;
+        constexpr uint32_t GL_BLEND = 0x0BE2u, GL_DEPTH_TEST = 0x0B71u, GL_STENCIL_TEST = 0x0B90u;
+        constexpr uint32_t GL_SCISSOR_TEST = 0x0C11u, GL_COLOR_WRITEMASK = 0x0C23u, GL_DEPTH_WRITEMASK = 0x0B72u;
+        constexpr uint32_t GL_BLEND_SRC_RGB = 0x80C9u, GL_BLEND_DST_RGB = 0x80C8u;
+        constexpr uint32_t GL_BLEND_SRC_ALPHA = 0x80CBu, GL_BLEND_DST_ALPHA = 0x80CAu;
+        constexpr uint32_t GL_BLEND_EQUATION_RGB = 0x8009u, GL_BLEND_EQUATION_ALPHA = 0x883Du;
+        constexpr uint32_t GL_ARRAY_BUFFER = kGlArrayBuffer, GL_ELEMENT_ARRAY_BUFFER = kGlElementArrayBuffer;
+        constexpr uint32_t GL_STREAM_DRAW = kGlStreamDraw;
+        const uint32_t attrs[4] = { static_cast<uint32_t>(info.locPos2dUv), static_cast<uint32_t>(info.locBatchWpos),
+                                     static_cast<uint32_t>(info.locBatchCMult), static_cast<uint32_t>(info.locBatchCAdd) };
+        for (uint32_t a : attrs) if (a >= 16u) return false;
+
+        int32_t oldFbo=0, oldProgram=0, oldViewport[4]{}, oldActive=static_cast<int32_t>(kGlTexture0), oldArray=0, oldElem=0;
+        int32_t oldBlendSrcRgb=0, oldBlendDstRgb=0, oldBlendSrcA=0, oldBlendDstA=0, oldBlendEqRgb=0, oldBlendEqA=0;
+        float oldClear[4]{};
+        uint8_t oldColorMask[4]{}, oldDepthMask=0;
+        const bool wasBlend = g.glIsEnabled(GL_BLEND) != 0, wasDepth = g.glIsEnabled(GL_DEPTH_TEST) != 0;
+        const bool wasStencil = g.glIsEnabled(GL_STENCIL_TEST) != 0, wasScissor = g.glIsEnabled(GL_SCISSOR_TEST) != 0;
+        g.glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldFbo); g.glGetIntegerv(GL_CURRENT_PROGRAM, &oldProgram);
+        g.glGetIntegerv(GL_VIEWPORT, oldViewport); g.glGetFloatv(GL_COLOR_CLEAR_VALUE, oldClear);
+        g.glGetIntegerv(GL_ACTIVE_TEXTURE, &oldActive); g.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oldArray);
+        g.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &oldElem);
+        g.glGetIntegerv(GL_BLEND_SRC_RGB, &oldBlendSrcRgb); g.glGetIntegerv(GL_BLEND_DST_RGB, &oldBlendDstRgb);
+        g.glGetIntegerv(GL_BLEND_SRC_ALPHA, &oldBlendSrcA); g.glGetIntegerv(GL_BLEND_DST_ALPHA, &oldBlendDstA);
+        g.glGetIntegerv(GL_BLEND_EQUATION_RGB, &oldBlendEqRgb); g.glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &oldBlendEqA);
+        g.glGetBooleanv(GL_COLOR_WRITEMASK, oldColorMask);
+        g.glGetBooleanv(GL_DEPTH_WRITEMASK, &oldDepthMask);
+        int32_t oldTex[4]{};
+        const uint32_t units[4] = { 0u, 1u, 6u, 7u };
+        for (uint32_t i=0;i<4u;++i) { g.glActiveTexture(kGlTexture0+units[i]); g.glGetIntegerv(GL_TEXTURE_BINDING_2D,&oldTex[i]); }
+        constexpr uint32_t GL_VERTEX_ATTRIB_ARRAY_ENABLED=0x8622u, GL_VERTEX_ATTRIB_ARRAY_SIZE=0x8623u;
+        constexpr uint32_t GL_VERTEX_ATTRIB_ARRAY_STRIDE=0x8624u, GL_VERTEX_ATTRIB_ARRAY_TYPE=0x8625u;
+        constexpr uint32_t GL_VERTEX_ATTRIB_ARRAY_NORMALIZED=0x886Au, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING=0x889Fu;
+        struct SavedAttrib { int32_t enabled=0,size=4,stride=0,type=static_cast<int32_t>(kGlFloat),normalized=0,buffer=0; void* pointer=nullptr; } oldAttrs[4]{};
+        for (uint32_t i=0;i<4u;++i) {
+            g.glGetVertexAttribiv(attrs[i],GL_VERTEX_ATTRIB_ARRAY_ENABLED,&oldAttrs[i].enabled);
+            g.glGetVertexAttribiv(attrs[i],GL_VERTEX_ATTRIB_ARRAY_SIZE,&oldAttrs[i].size);
+            g.glGetVertexAttribiv(attrs[i],GL_VERTEX_ATTRIB_ARRAY_STRIDE,&oldAttrs[i].stride);
+            g.glGetVertexAttribiv(attrs[i],GL_VERTEX_ATTRIB_ARRAY_TYPE,&oldAttrs[i].type);
+            g.glGetVertexAttribiv(attrs[i],GL_VERTEX_ATTRIB_ARRAY_NORMALIZED,&oldAttrs[i].normalized);
+            g.glGetVertexAttribiv(attrs[i],GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING,&oldAttrs[i].buffer);
+            g.glGetVertexAttribPointerv(attrs[i],0x8645u,&oldAttrs[i].pointer);
+        }
+
+        struct SavedUniform { int32_t loc=-1; uint8_t kind=0; int32_t intValue=0; float value[16]{}; } saved[32]{};
+        uint32_t savedCount=0u;
+        auto saveUniform = [&](int32_t loc, uint8_t kind) {
+            if (loc < 0 || savedCount >= 32u) return;
+            for (uint32_t n=0;n<savedCount;++n) if (saved[n].loc==loc) return;
+            saved[savedCount].loc=loc; saved[savedCount].kind=kind;
+            if (kind==2u) g.glGetUniformiv(progId,loc,&saved[savedCount].intValue);
+            else g.glGetUniformfv(progId,loc,saved[savedCount].value);
+            ++savedCount;
+        };
+        saveUniform(info.locBatchActive,1); saveUniform(info.locSampler0,2); saveUniform(info.locSampler1,2);
+        for (uint32_t i=0;i<2u;++i) saveUniform(info.locBatchTex[i],2);
+        const char* names[] = { "MatrixP", "MatrixV", "MatrixPV", "MatrixPVW", "MatrixW", "TIMEPARAMS", "FLOAT_PARAMS", "PARAMS", "COLOUR_XFORM", "OCEAN_BLEND_PARAMS" };
+        int32_t extraLocs[10];
+        for (uint32_t i=0;i<10u;++i) { extraLocs[i]=g.glGetUniformLocation(progId,names[i]); saveUniform(extraLocs[i],(i<=4u||i==8u)?16u:((i==5u||i==9u)?4u:3u)); }
+
+        uint32_t fbo=0u, target=0u, textures[3]{}, vbo=0u, ibo=0u;
+        uint8_t vanilla[16u*16u*4u]{}, batched[16u*16u*4u]{};
+        bool passed=false;
+        g.glGenFramebuffers(1,&fbo); g.glGenTextures(3,textures); g.glGenBuffers(1,&vbo); g.glGenBuffers(1,&ibo);
+        if (fbo && textures[0] && textures[1] && textures[2] && vbo && ibo) {
+            target=textures[2];
+            g.glActiveTexture(kGlTexture0); g.glBindTexture(kGlTexture2D,target);
+            g.glTexImage2D(kGlTexture2D,0,static_cast<int32_t>(GL_RGBA8),16,16,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+            g.glTexParameteri(kGlTexture2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST); g.glTexParameteri(kGlTexture2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+            g.glTexParameteri(kGlTexture2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE); g.glTexParameteri(kGlTexture2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+            g.glBindFramebuffer(GL_FRAMEBUFFER,fbo); g.glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,kGlTexture2D,target,0);
+            if (g.glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE) {
+                const uint8_t texels[2][4*4*4] = {
+                    { 220,90,40,255, 220,90,40,255, 220,90,40,255, 220,90,40,255,
+                      220,90,40,255, 220,90,40,255, 220,90,40,255, 220,90,40,255,
+                      220,90,40,255, 220,90,40,255, 220,90,40,255, 220,90,40,255,
+                      220,90,40,255, 220,90,40,255, 220,90,40,255, 220,90,40,255 },
+                    { 40,180,230,255, 40,180,230,255, 40,180,230,255, 40,180,230,255,
+                      40,180,230,255, 40,180,230,255, 40,180,230,255, 40,180,230,255,
+                      40,180,230,255, 40,180,230,255, 40,180,230,255, 40,180,230,255,
+                      40,180,230,255, 40,180,230,255, 40,180,230,255, 40,180,230,255 }
+                };
+                for(uint32_t i=0;i<2u;++i){ g.glBindTexture(kGlTexture2D,textures[i]); g.glTexImage2D(kGlTexture2D,0,static_cast<int32_t>(GL_RGBA8),4,4,0,GL_RGBA,GL_UNSIGNED_BYTE,texels[i]);
+                    g.glTexParameteri(kGlTexture2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST); g.glTexParameteri(kGlTexture2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST); }
+                BatchedVertex verts[8]{};
+                const float xy[8][2]={{-1,-1},{0,-1},{0,1},{-1,1},{0,-1},{1,-1},{1,1},{0,1}};
+                const float mult[2][4]={{0.8f,0.7f,0.9f,1.0f},{0.6f,0.85f,0.7f,1.0f}};
+                const float add[2][3]={{0.08f,0.02f,0.04f},{0.02f,0.06f,0.10f}};
+                for(uint32_t i=0;i<8u;++i){const uint32_t q=i/4u; verts[i].x=xy[i][0]; verts[i].y=xy[i][1]; verts[i].u=static_cast<float>(q*2u)+((i==1||i==2||i==4||i==5)?1.0f:0.0f); verts[i].v=(i==2||i==3||i==6||i==7)?1.0f:0.0f; verts[i].wx=xy[i][0]; verts[i].wy=xy[i][1]; verts[i].wz=0; verts[i].slot=static_cast<float>(q); verts[i].mr=mult[q][0]; verts[i].mg=mult[q][1]; verts[i].mb=mult[q][2]; verts[i].ma=mult[q][3]; verts[i].ar=add[q][0]; verts[i].ag=add[q][1]; verts[i].ab=add[q][2];}
+                const uint16_t idx[12]={0,1,2,0,2,3,4,5,6,4,6,7};
+                g.glBindBuffer(GL_ARRAY_BUFFER,vbo); g.glBufferData(GL_ARRAY_BUFFER,sizeof(verts),verts,GL_STREAM_DRAW);
+                g.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,ibo); g.glBufferData(GL_ELEMENT_ARRAY_BUFFER,sizeof(idx),idx,GL_STREAM_DRAW);
+                g.glViewport(0,0,16,16); g.glDisable(GL_DEPTH_TEST); g.glDisable(GL_STENCIL_TEST); g.glDisable(GL_SCISSOR_TEST);
+                g.glColorMask(1,1,1,1); g.glDepthMask(1);
+                g.glClearColor(0,0,0,0); g.glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT); g.glUseProgram(progId);
+                g.glBindBuffer(GL_ARRAY_BUFFER,vbo); g.glEnableVertexAttribArray(attrs[0]);
+                g.glVertexAttribPointer(attrs[0],4,kGlFloat,0,sizeof(BatchedVertex),reinterpret_cast<const void*>(offsetof(BatchedVertex,x)));
+                g.glActiveTexture(kGlTexture0); g.glBindTexture(kGlTexture2D,textures[0]);
+                g.glActiveTexture(kGlTexture0+1u); g.glBindTexture(kGlTexture2D,textures[1]);
+                float ident[16]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+                for(uint32_t i=0;i<5u;++i) if(extraLocs[i]>=0) g.glUniformMatrix4fv(extraLocs[i],1,0,ident);
+                if(extraLocs[5]>=0){const float v[4]={0.25f,0.5f,0.75f,1.0f};g.glUniform4fv(extraLocs[5],1,v);}
+                if(extraLocs[6]>=0){const float v[3]={0,0,0};g.glUniform3fv(extraLocs[6],1,v);}
+                if(extraLocs[7]>=0){const float v[3]={0,0,0};g.glUniform3fv(extraLocs[7],1,v);}
+                if(extraLocs[9]>=0){const float v[4]={0,0,0,0};g.glUniform4fv(extraLocs[9],1,v);}
+                g.glUniform1i(info.locSampler0,0); g.glUniform1i(info.locSampler1,1);
+                for(uint32_t q=0;q<2u;++q){
+                    g.glActiveTexture(kGlTexture0+q); g.glBindTexture(kGlTexture2D,textures[q]);
+                    float cx[16]={mult[q][0],0,0,add[q][0], 0,mult[q][1],0,add[q][1], 0,0,mult[q][2],add[q][2], 0,0,0,mult[q][3]};
+                    if(extraLocs[8]>=0)g.glUniformMatrix4fv(extraLocs[8],1,0,cx);
+                    g.glUniform1f(info.locBatchActive,0.0f);
+                    g.glDrawElements(kGlTriangles,6,kGlUnsignedShort,reinterpret_cast<const void*>(q*6u*sizeof(uint16_t)));
+                }
+                g.glReadPixels(0,0,16,16,GL_RGBA,GL_UNSIGNED_BYTE,vanilla);
+                g.glClearColor(0,0,0,0); g.glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);
+                g.glActiveTexture(kGlTexture0+6u); g.glBindTexture(kGlTexture2D,textures[0]);
+                g.glActiveTexture(kGlTexture0+7u); g.glBindTexture(kGlTexture2D,textures[1]);
+                g.glUniform1i(info.locBatchTex[0],6); g.glUniform1i(info.locBatchTex[1],7); g.glUniform1f(info.locBatchActive,1.0f);
+                for(uint32_t a=0;a<4u;++a){g.glEnableVertexAttribArray(attrs[a]); const size_t off=(a==0)?offsetof(BatchedVertex,x):(a==1)?offsetof(BatchedVertex,wx):(a==2)?offsetof(BatchedVertex,mr):offsetof(BatchedVertex,ar); const int sz=(a==0)?4:4; g.glVertexAttribPointer(attrs[a],sz,kGlFloat,0,sizeof(BatchedVertex),reinterpret_cast<const void*>(off));}
+                g.glDrawElements(kGlTriangles,12,kGlUnsignedShort,nullptr);
+                g.glReadPixels(0,0,16,16,GL_RGBA,GL_UNSIGNED_BYTE,batched);
+                uint32_t maxDiff=0u; uint32_t nonzero=0u;
+                for(size_t i=0;i<sizeof(vanilla);++i){if(vanilla[i])++nonzero; const int d=std::abs(static_cast<int>(vanilla[i])-static_cast<int>(batched[i]));if(static_cast<uint32_t>(d)>maxDiff)maxDiff=static_cast<uint32_t>(d);}
+                info.canaryMaxDiff=maxDiff; info.canaryProfileMask=1u;
+                passed=nonzero>0u && maxDiff<=2u;
+            }
+        }
+        // Restore program uniforms by their declared GL type.
+        g.glUseProgram(progId);
+        for(uint32_t i=0;i<savedCount;++i){
+            const auto& u=saved[i];
+            if(u.kind==16u) g.glUniformMatrix4fv(u.loc,1,0,u.value);
+            else if(u.kind==4u) g.glUniform4fv(u.loc,1,u.value);
+            else if(u.kind==3u) g.glUniform3fv(u.loc,1,u.value);
+            else if(u.kind==2u) g.glUniform1i(u.loc,u.intValue);
+            else g.glUniform1f(u.loc,u.value[0]);
+        }
+        for(uint32_t i=0;i<4u;++i){
+            if(oldAttrs[i].buffer!=static_cast<int32_t>(vbo))g.glBindBuffer(GL_ARRAY_BUFFER,static_cast<uint32_t>(oldAttrs[i].buffer));
+            g.glVertexAttribPointer(attrs[i],oldAttrs[i].size,static_cast<uint32_t>(oldAttrs[i].type),static_cast<uint8_t>(oldAttrs[i].normalized),oldAttrs[i].stride,oldAttrs[i].pointer);
+            if(oldAttrs[i].enabled)g.glEnableVertexAttribArray(attrs[i]);else g.glDisableVertexAttribArray(attrs[i]);
+        }
+        g.glBindBuffer(GL_ARRAY_BUFFER,static_cast<uint32_t>(oldArray)); g.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,static_cast<uint32_t>(oldElem));
+        for(uint32_t i=0;i<4u;++i){g.glActiveTexture(kGlTexture0+units[i]);g.glBindTexture(kGlTexture2D,static_cast<uint32_t>(oldTex[i]));}
+        g.glActiveTexture(static_cast<uint32_t>(oldActive)); g.glBindFramebuffer(GL_FRAMEBUFFER,static_cast<uint32_t>(oldFbo));
+        g.glViewport(oldViewport[0],oldViewport[1],oldViewport[2],oldViewport[3]); g.glClearColor(oldClear[0],oldClear[1],oldClear[2],oldClear[3]);
+        g.glColorMask(oldColorMask[0],oldColorMask[1],oldColorMask[2],oldColorMask[3]); g.glDepthMask(oldDepthMask);
+        if(wasBlend)g.glEnable(GL_BLEND);else g.glDisable(GL_BLEND); if(wasDepth)g.glEnable(GL_DEPTH_TEST);else g.glDisable(GL_DEPTH_TEST);
+        if(wasStencil)g.glEnable(GL_STENCIL_TEST);else g.glDisable(GL_STENCIL_TEST); if(wasScissor)g.glEnable(GL_SCISSOR_TEST);else g.glDisable(GL_SCISSOR_TEST);
+        if(g.glBlendFuncSeparate)g.glBlendFuncSeparate(oldBlendSrcRgb,oldBlendDstRgb,oldBlendSrcA,oldBlendDstA);
+        if(g.glBlendEquationSeparate)g.glBlendEquationSeparate(oldBlendEqRgb,oldBlendEqA);
+        g.glUseProgram(static_cast<uint32_t>(oldProgram));
+        if(fbo)g.glDeleteFramebuffers(1,&fbo); if(textures[0]||textures[1]||textures[2])g.glDeleteTextures(3,textures);
+        if(vbo)g.glDeleteBuffers(1,&vbo); if(ibo)g.glDeleteBuffers(1,&ibo);
+        info.canaryVerifiedStandardAnim=passed; info.canaryFailed=!passed;
+        return passed;
+    }
+    void SetProgramCanaryVerified(BatchProgInfo& info, bool verified) noexcept {
+        info.canaryVerifiedStandardAnim = verified;
+        info.canaryFailed = !verified;
+    }
+    bool IsCurrentProgramCanaryVerified() const noexcept {
+        return curProg_ != nullptr && curProg_->canaryVerifiedStandardAnim;
+    }
 
     void SetEnabled(bool en) noexcept {
         if (!en) {
@@ -2011,6 +2301,9 @@ public:
         lastFlushHasShadowBounds_ = false;
         curProg_          = nullptr;
         curProgId_        = 0;
+        curStencilKey_ = {};
+        pendingStencilKey_ = {};
+        stencilStateKnown_ = false;
         hasMatrixW_       = false;
         matrixWDirty_     = false;
         hasColourXform_   = false;
@@ -2418,6 +2711,21 @@ public:
                             float foliageSwayBase = 0.0f,
                             float foliageWakeBase = 0.0f,
                             const float* entityRoot = nullptr) {
+        const bool accepted = TryBatchDrawArraysInternal(mode, first, count, foliageClass,
+                                                         foliageSwayBase, foliageWakeBase, entityRoot);
+        if (!accepted) {
+            if (lastRejectCode_ == 3u) ++stats_.canaryReject3Draws;
+            else ++stats_.otherRejectDraws;
+        }
+        return accepted;
+    }
+
+private:
+    bool TryBatchDrawArraysInternal(uint32_t mode, int32_t first, int32_t count,
+                                    uint8_t foliageClass = 0u,
+                                    float foliageSwayBase = 0.0f,
+                                    float foliageWakeBase = 0.0f,
+                                    const float* entityRoot = nullptr) {
         if (!CanBatchBase(mode) || first < 0 || count < 3 ||
             static_cast<uint32_t>(count) > kMaxSingleDrawVerts) {
             return false;
@@ -2590,12 +2898,28 @@ public:
         return true;
     }
 
+public:
     // Returns true if draw call was absorbed into the sprite batch!
     bool TryBatchDrawElements(uint32_t mode, int32_t count, uint32_t type, const void* indicesPtr,
                               uint8_t foliageClass = 0u,
                               float foliageSwayBase = 0.0f,
                               float foliageWakeBase = 0.0f,
-                            const float* entityRoot = nullptr) {
+                              const float* entityRoot = nullptr) {
+        const bool accepted = TryBatchDrawElementsInternal(mode, count, type, indicesPtr, foliageClass,
+                                                           foliageSwayBase, foliageWakeBase, entityRoot);
+        if (!accepted) {
+            if (lastRejectCode_ == 3u) ++stats_.canaryReject3Draws;
+            else ++stats_.otherRejectDraws;
+        }
+        return accepted;
+    }
+
+private:
+    bool TryBatchDrawElementsInternal(uint32_t mode, int32_t count, uint32_t type, const void* indicesPtr,
+                                      uint8_t foliageClass = 0u,
+                                      float foliageSwayBase = 0.0f,
+                                      float foliageWakeBase = 0.0f,
+                                      const float* entityRoot = nullptr) {
         if (!CanBatchBase(mode) || type != kGlUnsignedShort || count < 3) {
             return false;
         }
@@ -2989,6 +3313,7 @@ public:
         return true;
     }
 
+public:
     void Flush(FlushReason reason = FlushReason::Other) {
         if (indexCount_ == 0u) return;
         const size_t rIdx = static_cast<size_t>(reason);
@@ -3427,6 +3752,11 @@ private:
         if (ringFailed_) { lastRejectCode_ = 13; return false; }
         if (mode != kGlTriangles && mode != kGlTriangleStrip) { lastRejectCode_ = 2; return false; }
         if (!curProg_ || !curProg_->eligible || (canaryStrictMode_ && !curProg_->canaryVerifiedStandardAnim)) { lastRejectCode_ = 3; return false; }
+        if (curStencilKey_.enabled && (!stencilStateKnown_ || !curStencilKey_.IsReadOnly())) {
+            lastRejectCode_ = 14;
+            return false;
+        }
+        if (!HasPending()) pendingStencilKey_ = curStencilKey_;
         if (!hasMatrixW_) { lastRejectCode_ = 4; return false; }
         if (curProg_->locColourXform >= 0 && curProg_->locBatchCMult >= 0 &&
             curProg_->locBatchCAdd >= 0 && !hasColourXform_) {
@@ -4550,6 +4880,9 @@ private:
     void*          curCtx_                   = nullptr;
     bool           enabled_                  = false;
     bool           canaryStrictMode_         = false;
+    StencilStateKey curStencilKey_{};
+    StencilStateKey pendingStencilKey_{};
+    bool            stencilStateKnown_ = false;
     bool           persistentRingPreferred_  = true;
     bool           persistentRingActive_     = false;
     bool           gpuDrivenPreferred_       = false;

@@ -102,6 +102,8 @@ inline const char* UiProgKindName(UiProgKind k) noexcept {
     }
 }
 
+enum class UiStateFlushCause : uint8_t { Blend = 0, Depth, Cap, Scissor, Stencil, PolyOff, TexImg, Other, Count };
+
 struct UiBatchedVertex {
     float cx, cy, cz, cw;     // loc 0: HS_UI_CLIP (clip-space gl_Position)
     float u, v, slot, mode;   // loc 1: HS_UI_UVSM (uv, texSlot 0..7, mode 0/1/2)
@@ -218,6 +220,40 @@ struct UiGlOps {
     bool                       preferOrphanSubData        = false; // True in production: 4-slot Mode-4 orphan+glBufferSubData (0 glMapBufferRange stalls)
 };
 
+struct DisabledCapDeferral {
+    void Reset() noexcept { *this = {}; }
+    void DeferBlendFunc(uint32_t src, uint32_t dst) noexcept { blendFunc_ = true; blendSrc_ = src; blendDst_ = dst; }
+    bool TakeBlendFunc(uint32_t& src, uint32_t& dst) noexcept { if (!blendFunc_) return false; src = blendSrc_; dst = blendDst_; blendFunc_ = false; return true; }
+    void DeferBlendEquation(uint32_t mode) noexcept { blendEquation_ = true; blendEquationMode_ = mode; }
+    bool TakeBlendEquation(uint32_t& mode) noexcept { if (!blendEquation_) return false; mode = blendEquationMode_; blendEquation_ = false; return true; }
+    void DeferDepthFunc(uint32_t func) noexcept { depthFunc_ = true; depthFuncValue_ = func; }
+    bool TakeDepthFunc(uint32_t& func) noexcept { if (!depthFunc_) return false; func = depthFuncValue_; depthFunc_ = false; return true; }
+    void DeferDepthMask(uint8_t flag) noexcept { depthMask_ = true; depthMaskValue_ = flag; }
+    bool TakeDepthMask(uint8_t& flag) noexcept { if (!depthMask_) return false; flag = depthMaskValue_; depthMask_ = false; return true; }
+    void DeferCullFace(uint32_t mode) noexcept { cullFace_ = true; cullFaceValue_ = mode; }
+    bool TakeCullFace(uint32_t& mode) noexcept { if (!cullFace_) return false; mode = cullFaceValue_; cullFace_ = false; return true; }
+    void DeferFrontFace(uint32_t mode) noexcept { frontFace_ = true; frontFaceValue_ = mode; }
+    bool TakeFrontFace(uint32_t& mode) noexcept { if (!frontFace_) return false; mode = frontFaceValue_; frontFace_ = false; return true; }
+    void DeferScissor(int32_t x, int32_t y, int32_t w, int32_t h) noexcept { scissor_ = true; scissorX_ = x; scissorY_ = y; scissorW_ = w; scissorH_ = h; }
+    bool TakeScissor(int32_t& x, int32_t& y, int32_t& w, int32_t& h) noexcept { if (!scissor_) return false; x = scissorX_; y = scissorY_; w = scissorW_; h = scissorH_; scissor_ = false; return true; }
+    void DeferPolygonOffset(float factor, float units) noexcept { polyOff_ = true; polyFactor_ = factor; polyUnits_ = units; }
+    bool TakePolygonOffset(float& factor, float& units) noexcept { if (!polyOff_) return false; factor = polyFactor_; units = polyUnits_; polyOff_ = false; return true; }
+    bool HasAny() const noexcept { return HasBlend() || HasDepth() || HasCull() || HasScissor() || HasPolyOff(); }
+    bool HasBlend() const noexcept { return blendFunc_ || blendEquation_; }
+    bool HasDepth() const noexcept { return depthFunc_ || depthMask_; }
+    bool HasCull() const noexcept { return cullFace_ || frontFace_; }
+    bool HasScissor() const noexcept { return scissor_; }
+    bool HasPolyOff() const noexcept { return polyOff_; }
+private:
+    bool blendFunc_ = false, blendEquation_ = false, depthFunc_ = false, depthMask_ = false;
+    bool cullFace_ = false, frontFace_ = false, scissor_ = false, polyOff_ = false;
+    uint32_t blendSrc_ = 0, blendDst_ = 0, blendEquationMode_ = 0, depthFuncValue_ = 0;
+    uint32_t cullFaceValue_ = 0, frontFaceValue_ = 0;
+    uint8_t depthMaskValue_ = 0;
+    int32_t scissorX_ = 0, scissorY_ = 0, scissorW_ = 0, scissorH_ = 0;
+    float polyFactor_ = 0.0f, polyUnits_ = 0.0f;
+};
+
 struct UiBatchStats {
     int64_t drawsIn      = 0;
     int64_t drawsBatched = 0;
@@ -227,6 +263,7 @@ struct UiBatchStats {
     int64_t progSkips    = 0;
     int64_t readbacks    = 0;
     int64_t flReason[static_cast<size_t>(hs_sprite_batch::FlushReason::Count)] = {};
+    int64_t stateCauses[static_cast<size_t>(UiStateFlushCause::Count)] = {};
 };
 
 // Compact only for conservative token-presence checks; shader text itself is never rewritten.
@@ -354,6 +391,17 @@ public:
     }
     bool     IsEnabled() const noexcept { return enabled_; }
     bool     HasPending() const noexcept { return indexCount_ > 0u; }
+    bool IsTextureReferencedByPending(uint32_t texId) const noexcept {
+        if (indexCount_ == 0u || texId == 0u) return false;
+        for (uint32_t i = 0; i < batchTexCount_; ++i) if (batchTexIds_[i] == texId) return true;
+        return false;
+    }
+    void FlushStateWithCause(UiStateFlushCause cause) {
+        if (!HasPending()) return;
+        const size_t i = static_cast<size_t>(cause);
+        if (i < static_cast<size_t>(UiStateFlushCause::Count)) ++stats_.stateCauses[i];
+        Flush(hs_sprite_batch::FlushReason::State);
+    }
     bool     IsCurrentProgramEligible() const noexcept { return curProg_ != nullptr && curProg_->eligible; }
     uint32_t CurrentProgramId() const noexcept { return dstProgram_; }
     uint32_t LastRejectCode() const noexcept { return lastRejectCode_; }
@@ -1026,6 +1074,9 @@ public:
         out.readbacks    = stats_.readbacks    - lastFlushed_.readbacks;
         for (size_t i = 0; i < static_cast<size_t>(hs_sprite_batch::FlushReason::Count); ++i) {
             out.flReason[i] = stats_.flReason[i] - lastFlushed_.flReason[i];
+        }
+        for (size_t i = 0; i < static_cast<size_t>(UiStateFlushCause::Count); ++i) {
+            out.stateCauses[i] = stats_.stateCauses[i] - lastFlushed_.stateCauses[i];
         }
         lastFlushed_ = stats_;
         return out;

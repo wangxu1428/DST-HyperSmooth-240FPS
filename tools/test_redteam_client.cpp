@@ -10065,6 +10065,246 @@ int main() {
         std::printf("[PASS] 49. HyperScheduler M4 FrameOrchestrator (Epoch ABA Guard) + SpriteBatcher Static IBO Span Cache verified!\n");
     }
 
-    std::printf("ALL 49 CLIENT RED-TEAM, RTSS PACER, VFX240, SHADOW240, D3D9EX, GL-UNIFORM, FS-NEG, FASTJSON, NATIVE-GL, VBPOOL, RPC-QOS, ASYNC-SAVE, SPRITE-BATCH, UI-BATCH, STENCIL-CACHE, PLL-WORLD-POS, FLUID-SKELETAL, COMBAT-IMPACT, LOOK-MATCH, HW-TIER, LAZY-STENCIL, AZDO-BUMP, F16C, 16-SLOT-BATCH, MT-SKELETAL, SPEC-STENCIL, STICKY-AZDO-16UI, ELASTIC-POOL, GPU-DRIVEN-BINDLESS, PBO-TEX-RING, PHASE2-SIMD-TEXPOOL, PHASE3-ADAPTIVE-ZEROWAIT, PHASE4-KLEI-FASTPATH-GPU-LADDER, PHASE4.5-VBPOOL-ORPHAN-INPUT-GC-DIAG, PHASE5-ZERO-MAP-FBO-STENCIL-DECL-CACHE, PHASE6-ANIMPRECOMP-STBYP-IME-4KHYST, TRACKS1-3-COMPAT-IME, GPU-COMPAT-4LAYER, BINDLESS-UPLOAD-GATE, HYPERSCHEDULER-M0M1M2M3M4 & ASTAR TESTS PASSED!\n");
+    // [50] Stencil batching, UI state bookkeeping, canary strict gate and mock canary verification
+    {
+        using namespace hs_sprite_batch;
+        StencilStateKey disabledA{}, disabledB{};
+        disabledB.func = 0x0202u;
+        CHECK(disabledA == disabledB && disabledA.IsReadOnly());
+        StencilStateKey readOnly{};
+        readOnly.enabled = true; readOnly.writeMask = 0u;
+        StencilStateKey writesStencil = readOnly;
+        writesStencil.writeMask = 0xFFu;
+        writesStencil.opZpass = 0x1E01u;
+        CHECK(readOnly.IsReadOnly() && !writesStencil.IsReadOnly());
+
+        struct BatchMock { uint32_t next = 1u, draws = 0u; };
+        static BatchMock* sbMock = nullptr;
+        BatchMock bm{}; sbMock = &bm;
+        GlBatchOps sops{};
+        ConfigureSpriteBatchStateTestOps(sops);
+        sops.glGenBuffers = [](int32_t n, uint32_t* p) WINAPI { for (int32_t i=0;i<n;++i) p[i]=sbMock->next++; };
+        sops.glDeleteBuffers = [](int32_t, const uint32_t*) WINAPI {};
+        sops.glBindBuffer = [](uint32_t, uint32_t) WINAPI {};
+        sops.glBufferData = [](uint32_t, ptrdiff_t, const void*, uint32_t) WINAPI {};
+        sops.glBufferSubData = [](uint32_t, ptrdiff_t, ptrdiff_t, const void*) WINAPI {};
+        sops.glGetBufferParameteriv = [](uint32_t, uint32_t, int32_t* p) WINAPI { if (p) *p=1<<20; };
+        sops.glActiveTexture = [](uint32_t) WINAPI {};
+        sops.glBindTexture = [](uint32_t, uint32_t) WINAPI {};
+        sops.glUniform1f = [](int32_t, float) WINAPI {};
+        sops.glUniform1i = [](int32_t, int32_t) WINAPI {};
+        sops.glUniformMatrix4fv = [](int32_t, int32_t, uint8_t, const float*) WINAPI {};
+        sops.glVertexAttribPointer = [](uint32_t, int32_t, uint32_t, uint8_t, int32_t, const void*) WINAPI {};
+        sops.glEnableVertexAttribArray = [](uint32_t) WINAPI {};
+        sops.glDisableVertexAttribArray = [](uint32_t) WINAPI {};
+        sops.glDrawElements = [](uint32_t, int32_t, uint32_t, const void*) WINAPI { ++sbMock->draws; };
+        // Texture-unit cap plus baseline blend state for this SpriteBatcher mock.
+        sops.glGetIntegerv = [](uint32_t pname,int32_t* p) WINAPI {
+            if(!p)return;
+            switch(pname){case 0x8872u:*p=32;return;case 0x80C9u:*p=0x0302;return;case 0x80C8u:*p=0x0303;return;
+                case 0x80CBu:*p=1;return;case 0x80CAu:*p=0x0303;return;case 0x8009u:case 0x883Du:*p=0x8006;return;default:*p=0;return;}
+        };
+        SpriteBatcher sb;
+        sb.SetOps(sops); sb.SetEnabled(true); sb.SetGpuDrivenPreferred(false);
+        BatchProgInfo prog{};
+        prog.checked=true; prog.eligible=true; prog.locPos2dUv=0; prog.locBatchWpos=7;
+        prog.locBatchActive=2; prog.locMatrixW=3; prog.locColourXform=4;
+        prog.locBatchCMult=5; prog.locBatchCAdd=6; prog.locSampler0=10; prog.locSampler1=21; prog.samplerUnit0=0; prog.samplerUnit1=1;
+        prog.progMaxTexSlots=8u;
+        for (int i=0;i<8;++i) prog.locBatchTex[i]=20+i;
+        sb.OnUseProgram(10u,&prog); sb.OnActiveTexture(kGlTexture0); sb.OnBindTexture(kGlTexture2D,50u);
+        const float ident[16]={1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        CHECK(sb.TryAbsorbMatrixW(3,1,0,ident)); CHECK(sb.TryAbsorbColourXform(4,1,0,ident));
+        const float v[16]={0,0,0,0, 1,0,1,0, 1,1,1,1, 0,1,0,1};
+        const uint16_t ix[6]={0,1,2,0,2,3};
+        sb.OnBindBuffer(kGlArrayBuffer,0); sb.OnBindBuffer(kGlElementArrayBuffer,0);
+        sb.OnEnableDisableVertexAttribArray(0,true); sb.OnVertexAttribPointer(0,4,kGlFloat,0,16,v);
+        auto batchDraw=[&]() { CHECK(sb.TryBatchDrawElements(kGlTriangles,6,kGlUnsignedShort,ix)); };
+        sb.OnStencilState(readOnly,true); batchDraw(); sb.OnStencilState(readOnly,true);
+        CHECK(sb.HasPending() && bm.draws==0u); // identical read-only key keeps batch open
+        StencilStateKey readOnlyChanged=readOnly; readOnlyChanged.func=0x0202u;
+        sb.OnStencilState(readOnlyChanged,true);
+        CHECK(!sb.HasPending() && bm.draws==1u); // changed key flushes first
+        sb.OnStencilState(readOnlyChanged,true); batchDraw();
+        sb.OnStencilState(writesStencil,true);
+        CHECK(!sb.HasPending() && bm.draws==2u && !sb.CanBatchCurrentStencil());
+        sb.OnStencilState(readOnly,true); batchDraw();
+        sb.OnStencilState(readOnly,false);
+        CHECK(!sb.HasPending() && bm.draws==3u); // unknown state fails closed
+        CHECK(!sb.TryBatchDrawElements(kGlTriangles,6,kGlUnsignedShort,ix) && sb.LastRejectCode()==14u);
+        StencilStateKey keepOps=readOnly; keepOps.writeMask=0xFFu;
+        CHECK(keepOps.IsReadOnly()); // KEEP/KEEP/KEEP remains read-only with write mask enabled
+        sb.OnStencilState(keepOps,true); batchDraw();
+        CHECK(sb.HasPending());
+        sb.OnStencilState(writesStencil,true);
+        CHECK(!sb.HasPending() && bm.draws==4u);
+        CHECK(!sb.TryBatchDrawElements(kGlTriangles,6,kGlUnsignedShort,ix) && sb.LastRejectCode()==14u);
+
+        // Strict canary gate rejection and counters; same valid draw setup.
+        sb.SetCanaryStrictMode(true);
+        CHECK(!sb.TryBatchDrawElements(kGlTriangles,6,kGlUnsignedShort,ix));
+        CHECK(sb.LastRejectCode()==3u && sb.GetStats().canaryReject3Draws==1);
+        CHECK(!sb.IsCurrentProgramCanaryVerified());
+
+        // GL mock for VerifyStandardAnimCanary: ReadPixels supplies deterministic test images.
+        struct CanaryMock { uint32_t id=1u, reads=0u; int mode=0, stateCalls=0; };
+        static CanaryMock* cm=nullptr;
+        CanaryMock c{}; cm=&c;
+        GlBatchOps cops{};
+        cops.glGenFramebuffers=[](int32_t n,uint32_t* p) WINAPI { for(int32_t i=0;i<n;++i)p[i]=cm->id++; };
+        cops.glDeleteFramebuffers=[](int32_t,const uint32_t*) WINAPI {};
+        cops.glBindFramebuffer=[](uint32_t,uint32_t) WINAPI {};
+        cops.glFramebufferTexture2D=[](uint32_t,uint32_t,uint32_t,uint32_t,int32_t) WINAPI {};
+        cops.glCheckFramebufferStatus=[](uint32_t) WINAPI -> uint32_t { return 0x8CD5u; };
+        cops.glGenTextures=[](int32_t n,uint32_t* p) WINAPI { for(int32_t i=0;i<n;++i)p[i]=cm->id++; };
+        cops.glDeleteTextures=[](int32_t,const uint32_t*) WINAPI {};
+        cops.glTexImage2D=[](uint32_t,int32_t,int32_t,int32_t,int32_t,int32_t,uint32_t,uint32_t,const void*) WINAPI {};
+        cops.glTexParameteri=[](uint32_t,uint32_t,int32_t) WINAPI {};
+        cops.glViewport=[](int32_t,int32_t,int32_t,int32_t) WINAPI { ++cm->stateCalls; };
+        cops.glClearColor=[](float,float,float,float) WINAPI { ++cm->stateCalls; };
+        cops.glClear=[](uint32_t) WINAPI { ++cm->stateCalls; };
+        cops.glReadPixels=[](int32_t,int32_t,int32_t w,int32_t h,uint32_t,uint32_t,void* px) WINAPI {
+            auto* p=static_cast<uint8_t*>(px); const size_t n=static_cast<size_t>(w)*h*4u;
+            uint8_t base=cm->mode==2?0u:40u;
+            if (cm->mode==1 && cm->reads==1u) base=10u;
+            std::memset(p,base,n); ++cm->reads;
+        };
+        cops.glUseProgram=[](uint32_t) WINAPI { ++cm->stateCalls; };
+        cops.glUniform1i=[](int32_t,int32_t) WINAPI {};
+        cops.glUniform1f=[](int32_t,float) WINAPI {};
+        cops.glUniformMatrix4fv=[](int32_t,int32_t,uint8_t,const float*) WINAPI {};
+        cops.glUniform3fv=[](int32_t,int32_t,const float*) WINAPI {};
+        cops.glUniform4fv=[](int32_t,int32_t,const float*) WINAPI {};
+        cops.glEnable=[](uint32_t) WINAPI { ++cm->stateCalls; };
+        cops.glDisable=[](uint32_t) WINAPI { ++cm->stateCalls; };
+        cops.glColorMask=[](uint8_t,uint8_t,uint8_t,uint8_t) WINAPI { ++cm->stateCalls; };
+        cops.glStencilMask=[](uint32_t) WINAPI { ++cm->stateCalls; };
+        cops.glDepthMask=[](uint8_t) WINAPI { ++cm->stateCalls; };
+        cops.glGetBooleanv=[](uint32_t pname,uint8_t* p) WINAPI { if(p) std::memset(p,1,pname==0x0C23u?4u:1u); };
+        cops.glGetFloatv=[](uint32_t,float* p) WINAPI { if(p) { p[0]=0.f;p[1]=0.f;p[2]=0.f;p[3]=0.f; } };
+        cops.glGetIntegerv=[](uint32_t pname,int32_t* p) WINAPI {
+            if(!p)return; if(pname==0x0BA2u){p[0]=0;p[1]=0;p[2]=64;p[3]=64;}
+            else if(pname==0x84E0u)*p=static_cast<int32_t>(kGlTexture0);
+            else if(pname==0x8872u)*p=32;
+            else if(pname==0x80C9u)*p=0x0302;
+            else if(pname==0x80C8u)*p=0x0303;
+            else if(pname==0x80CBu)*p=1;
+            else if(pname==0x80CAu)*p=0x0303;
+            else if(pname==0x8009u||pname==0x883Du)*p=0x8006;
+            else *p=0;
+        };
+        cops.glGetUniformLocation=[](uint32_t,const char*) WINAPI -> int32_t { return -1; };
+        cops.glGetUniformfv=[](uint32_t,int32_t,float* p) WINAPI { if(p)std::memset(p,0,16*sizeof(float)); };
+        cops.glIsEnabled=[](uint32_t) WINAPI -> uint8_t { return 0; };
+        cops.glActiveTexture=[](uint32_t) WINAPI {};
+        cops.glBindTexture=[](uint32_t,uint32_t) WINAPI {};
+        cops.glGenBuffers=[](int32_t n,uint32_t* p) WINAPI { for(int32_t i=0;i<n;++i)p[i]=cm->id++; };
+        cops.glDeleteBuffers=[](int32_t,const uint32_t*) WINAPI {};
+        cops.glBindBuffer=[](uint32_t,uint32_t) WINAPI {};
+        cops.glBufferData=[](uint32_t,ptrdiff_t,const void*,uint32_t) WINAPI {};
+        cops.glGetBufferParameteriv=[](uint32_t,uint32_t,int32_t* p) WINAPI { if(p)*p=1<<30; };
+        cops.glVertexAttribPointer=[](uint32_t,int32_t,uint32_t,uint8_t,int32_t,const void*) WINAPI {};
+        cops.glEnableVertexAttribArray=[](uint32_t) WINAPI {};
+        cops.glDisableVertexAttribArray=[](uint32_t) WINAPI {};
+        cops.glDrawElements=[](uint32_t,int32_t,uint32_t,const void*) WINAPI {};
+        cops.glBlendFuncSeparate=[](uint32_t,uint32_t,uint32_t,uint32_t) WINAPI {};
+        cops.glBlendEquationSeparate=[](uint32_t,uint32_t) WINAPI {};
+        cops.glGetVertexAttribiv=[](uint32_t,uint32_t,int32_t* p) WINAPI { if(p)*p=0; };
+        cops.glGetVertexAttribPointerv=[](uint32_t,uint32_t,void** p) WINAPI { if(p)*p=nullptr; };
+        sb.SetOps(cops); sb.SetGpuDrivenPreferred(false);
+        CHECK(sb.VerifyStandardAnimCanary(10u,prog));
+        CHECK(prog.canaryAttempted && prog.canaryVerifiedStandardAnim && !prog.canaryFailed && prog.canaryMaxDiff==0u && prog.canaryProfileMask==1u);
+        CHECK(c.stateCalls>0 && c.reads==2u);
+        c={}; cm=&c; c.mode=1;
+        CHECK(!sb.VerifyStandardAnimCanary(10u,prog));
+        CHECK(prog.canaryAttempted && !prog.canaryVerifiedStandardAnim && prog.canaryFailed && prog.canaryMaxDiff==30u);
+        c={}; cm=&c; c.mode=2;
+        CHECK(!sb.VerifyStandardAnimCanary(10u,prog));
+        CHECK(prog.canaryAttempted && !prog.canaryVerifiedStandardAnim && prog.canaryFailed && prog.canaryMaxDiff==0u);
+        CHECK(c.stateCalls>0 && c.reads==2u);
+        c={}; cm=&c;
+        CHECK(sb.VerifyStandardAnimCanary(10u,prog) && prog.canaryVerifiedStandardAnim);
+        sb.OnStencilState(readOnly,true);
+        CHECK(sb.TryBatchDrawElements(kGlTriangles,6,kGlUnsignedShort,ix));
+        CHECK(sb.HasPending() && sb.IsCurrentProgramCanaryVerified());
+
+        // UI cause counters and exact pending texture membership.
+        {
+            using UiGlOps = hs_ui_batch::UiGlOps;
+            using UiBatcher = hs_ui_batch::UiBatcher;
+            using UiProgInfo = hs_ui_batch::UiProgInfo;
+            using UiProgKind = hs_ui_batch::UiProgKind;
+            using UiStateFlushCause = hs_ui_batch::UiStateFlushCause;
+            struct UiMock { uint32_t next=10u, draws=0u, unit=0u; std::vector<uint8_t> vb,ib; };
+            static UiMock* um=nullptr; UiMock ui{}; um=&ui;
+            UiGlOps uops{};
+            uops.glCreateShader=[](uint32_t)->uint32_t{return ++um->next;};
+            uops.glShaderSource=[](uint32_t,int32_t,const char* const*,const int32_t*){};
+            uops.glCompileShader=[](uint32_t){}; uops.glGetShaderiv=[](uint32_t,uint32_t,int32_t* p){if(p)*p=1;};
+            uops.glDeleteShader=[](uint32_t){}; uops.glCreateProgram=[]()->uint32_t{return ++um->next;};
+            uops.glAttachShader=[](uint32_t,uint32_t){}; uops.glBindAttribLocation=[](uint32_t,uint32_t,const char*){};
+            uops.glLinkProgram=[](uint32_t){}; uops.glGetProgramiv=[](uint32_t,uint32_t,int32_t* p){if(p)*p=1;};
+            uops.glDeleteProgram=[](uint32_t){}; uops.glUseProgram=[](uint32_t){};
+            uops.glGetUniformLocation=[](uint32_t,const char* name)->int32_t{return name&&std::strncmp(name,"u_tex",5)==0?100+std::atoi(name+5):-1;};
+            uops.glUniform1i=[](int32_t,int32_t){}; uops.glUniformMatrix4fv=[](int32_t,int32_t,uint8_t,const float*){};
+            uops.glGenBuffers=[](int32_t n,uint32_t* p){for(int32_t i=0;i<n;++i)p[i]=++um->next;};
+            uops.glDeleteBuffers=[](int32_t,const uint32_t*){}; uops.glBindBuffer=[](uint32_t,uint32_t){};
+            uops.glBufferData=[](uint32_t target,ptrdiff_t sz,const void*,uint32_t){auto& v=target==hs_ui_batch::kGlArrayBuffer?um->vb:um->ib;v.assign(static_cast<size_t>(sz),0u);};
+            uops.glBufferSubData=[](uint32_t,ptrdiff_t,ptrdiff_t,const void*){};
+            uops.glMapBufferRange=[](uint32_t target,ptrdiff_t,ptrdiff_t,uint32_t)->void*{auto& v=target==hs_ui_batch::kGlArrayBuffer?um->vb:um->ib;return v.data();};
+            uops.glUnmapBuffer=[](uint32_t)->uint8_t{return 1;};
+            uops.glActiveTexture=[](uint32_t t){um->unit=t-0x84C0u;}; uops.glBindTexture=[](uint32_t,uint32_t){};
+            uops.glVertexAttribPointer=[](uint32_t,int32_t,uint32_t,uint8_t,int32_t,const void*){};
+            uops.glEnableVertexAttribArray=[](uint32_t){}; uops.glDisableVertexAttribArray=[](uint32_t){};
+            uops.glDrawElements=[](uint32_t,int32_t,uint32_t,const void*){++um->draws;};
+            uops.glGetIntegerv=[](uint32_t pname,int32_t* p){if(p&&pname==0x8872u)*p=32;};
+            uops.glGetBufferParameteriv=[](uint32_t, uint32_t, int32_t* p){if(p)*p=1024*1024;};
+            UiBatcher ub; ub.SetOps(uops); ub.SetEnabled(true);
+            UiProgInfo inf{}; inf.kind=UiProgKind::UiBasic; inf.eligible=true; inf.locPos=0; inf.locUv=1; inf.locDiffuse=2; inf.locMatrixPVW=10; inf.locSampler0=11;
+            ub.OnUseProgram(51u,&inf); ub.OnActiveTexture(0x84C0u); ub.OnBindTexture(0x0DE1u,101u);
+            const float ident4[16]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+            CHECK(ub.TryAbsorbMatrix4(inf.locMatrixPVW,1,0,ident4));
+            struct Uv {float x,y,z,u,v,r,g,b,a;};
+            Uv uv[4]={{0,0,0,0,0,1,1,1,1},{1,0,0,1,0,1,1,1,1},{0,1,0,0,1,1,1,1,1},{1,1,0,1,1,1,1,1,1}};
+            const uint16_t uix[6]={0,1,2,2,1,3};
+            ub.OnBindBuffer(hs_ui_batch::kGlArrayBuffer,0); ub.OnBindBuffer(hs_ui_batch::kGlElementArrayBuffer,0);
+            ub.OnEnableDisableVertexAttribArray(0,true); ub.OnEnableDisableVertexAttribArray(1,true); ub.OnEnableDisableVertexAttribArray(2,true);
+            ub.OnVertexAttribPointer(0,3,hs_ui_batch::kGlFloat,0,sizeof(Uv),&uv[0].x); ub.OnVertexAttribPointer(1,2,hs_ui_batch::kGlFloat,0,sizeof(Uv),&uv[0].u); ub.OnVertexAttribPointer(2,4,hs_ui_batch::kGlFloat,0,sizeof(Uv),&uv[0].r);
+            CHECK(ub.TryBatchDrawElements(hs_ui_batch::kGlTriangles,6,hs_ui_batch::kGlUnsignedShort,uix));
+            CHECK(ub.HasPending() && ub.IsTextureReferencedByPending(101u));
+            CHECK(!ub.IsTextureReferencedByPending(0u) && !ub.IsTextureReferencedByPending(102u));
+            ub.FlushStateWithCause(UiStateFlushCause::Stencil);
+            CHECK(!ub.HasPending() && !ub.IsTextureReferencedByPending(101u));
+            auto delta=ub.TakeStatsDelta();
+            CHECK(delta.stateCauses[static_cast<size_t>(UiStateFlushCause::Stencil)]==1 && delta.flushes==1);
+            CHECK(um->draws==1u);
+            ub.OnBindTexture(0x0DE1u,102u); CHECK(ub.TryBatchDrawElements(hs_ui_batch::kGlTriangles,6,hs_ui_batch::kGlUnsignedShort,uix));
+            ub.FlushStateWithCause(UiStateFlushCause::TexImg);
+            delta=ub.TakeStatsDelta();
+            CHECK(delta.stateCauses[static_cast<size_t>(UiStateFlushCause::TexImg)]==1 && delta.flushes==1);
+            CHECK(!ub.HasPending() && um->draws==2u);
+        }
+
+        // Disabled-cap deferrals overwrite by latest call and each Take consumes its slot.
+        hs_ui_batch::DisabledCapDeferral defer{};
+        defer.DeferBlendFunc(1u,2u); defer.DeferBlendFunc(3u,4u);
+        defer.DeferBlendEquation(5u); defer.DeferDepthFunc(6u); defer.DeferDepthMask(7u);
+        defer.DeferCullFace(8u); defer.DeferFrontFace(9u); defer.DeferScissor(10,11,12,13);
+        defer.DeferPolygonOffset(1.5f,2.5f);
+        CHECK(defer.HasAny() && defer.HasBlend() && defer.HasDepth() && defer.HasCull() && defer.HasScissor() && defer.HasPolyOff());
+        uint32_t a=0,b=0,u=0; uint8_t flag=0; int32_t x=0,y=0,w=0,h=0; float f=0,g=0;
+        CHECK(defer.TakeBlendFunc(a,b) && a==3u && b==4u && !defer.TakeBlendFunc(a,b));
+        CHECK(defer.TakeBlendEquation(u) && u==5u && !defer.TakeBlendEquation(u));
+        CHECK(defer.TakeDepthFunc(u) && u==6u && !defer.TakeDepthFunc(u));
+        CHECK(defer.TakeDepthMask(flag) && flag==7u && !defer.TakeDepthMask(flag));
+        CHECK(defer.TakeCullFace(u) && u==8u && !defer.TakeCullFace(u));
+        CHECK(defer.TakeFrontFace(u) && u==9u && !defer.TakeFrontFace(u));
+        CHECK(defer.TakeScissor(x,y,w,h) && x==10 && y==11 && w==12 && h==13 && !defer.TakeScissor(x,y,w,h));
+        CHECK(defer.TakePolygonOffset(f,g) && f==1.5f && g==2.5f && !defer.TakePolygonOffset(f,g) && !defer.HasAny());
+
+        std::printf("[PASS] 50. Stencil state flush/read-only policy, UI deferral bookkeeping and canary strict gate/cases verified\n");
+    }
+
+    std::printf("ALL 50 CLIENT RED-TEAM, RTSS PACER, VFX240, SHADOW240, D3D9EX, GL-UNIFORM, FS-NEG, FASTJSON, NATIVE-GL, VBPOOL, RPC-QOS, ASYNC-SAVE, SPRITE-BATCH, UI-BATCH, STENCIL-CACHE, PLL-WORLD-POS, FLUID-SKELETAL, COMBAT-IMPACT, LOOK-MATCH, HW-TIER, LAZY-STENCIL, AZDO-BUMP, F16C, 16-SLOT-BATCH, MT-SKELETAL, SPEC-STENCIL, STICKY-AZDO-16UI, ELASTIC-POOL, GPU-DRIVEN-BINDLESS, PBO-TEX-RING, PHASE2-SIMD-TEXPOOL, PHASE3-ADAPTIVE-ZEROWAIT, PHASE4-KLEI-FASTPATH-GPU-LADDER, PHASE4.5-VBPOOL-ORPHAN-INPUT-GC-DIAG, PHASE5-ZERO-MAP-FBO-STENCIL-DECL-CACHE, PHASE6-ANIMPRECOMP-STBYP-IME-4KHYST, TRACKS1-3-COMPAT-IME, GPU-COMPAT-4LAYER, BINDLESS-UPLOAD-GATE, HYPERSCHEDULER-M0M1M2M3M4 & ASTAR TESTS PASSED!\n");
     return 0;
 }

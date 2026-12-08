@@ -2958,6 +2958,57 @@ end
 local hs_native_van_synced = false
 local hs_last_clip_en = nil
 local hs_last_clip_safe = nil
+local static_bridge_gen = 1
+local static_setter_pushed = 0
+local static_setter_skipped = 0
+local static_anim_cache = {}
+local static_detail_cache = {}
+local static_combat_cache = {}
+local static_ocean_cache = {}
+local static_water_refl_cache = {}
+local function InvalidateStaticBridgeCache()
+    static_bridge_gen = static_bridge_gen + 1
+end
+local function PushStaticBridgeTuple(cache, fn, argc, a1, a2, a3, a4, a5, a6)
+    if type(fn) ~= "function" then return end
+    local same = cache.valid
+        and cache.gen == static_bridge_gen
+        and cache.preset == current_visual_preset
+        and cache.fn == fn
+        and cache.argc == argc
+        and cache.a1 == a1 and cache.a2 == a2 and cache.a3 == a3
+        and cache.a4 == a4 and cache.a5 == a5 and cache.a6 == a6
+    if same then
+        static_setter_skipped = static_setter_skipped + 1
+        return
+    end
+    local ok
+    if argc == 2 then
+        ok = pcall(fn, a1, a2)
+    elseif argc == 3 then
+        ok = pcall(fn, a1, a2, a3)
+    elseif argc == 4 then
+        ok = pcall(fn, a1, a2, a3, a4)
+    else
+        ok = pcall(fn, a1, a2, a3, a4, a5, a6)
+    end
+    if not ok then
+        cache.valid = false
+        return
+    end
+    cache.valid = true
+    cache.gen = static_bridge_gen
+    cache.preset = current_visual_preset
+    cache.fn = fn
+    cache.argc = argc
+    cache.a1, cache.a2, cache.a3 = a1, a2, a3
+    cache.a4, cache.a5, cache.a6 = a4, a5, a6
+    static_setter_pushed = static_setter_pushed + 1
+end
+rawset(GLOBAL, "HyperSmooth_InvalidateStaticBridgeCache", InvalidateStaticBridgeCache)
+rawset(GLOBAL, "HyperSmooth_GetStaticSetterStats", function()
+    return static_setter_pushed, static_setter_skipped, static_bridge_gen
+end)
 local function PushHd2dEnvToNative(dt_step, precomputed_lst)
     local fl = GetActiveVisualFlags()
     local tn = GetActiveVisTune()
@@ -3015,22 +3066,22 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
         if type(fnAnimFluid) == "function" then
             local sp_val = ClampTuneValue("anim_spline", tn.anim_spline)
             local xf_val = ClampTuneValue("anim_crossfade", tn.anim_crossfade)
-            pcall(fnAnimFluid, sp_val, xf_val)
+            PushStaticBridgeTuple(static_anim_cache, fnAnimFluid, 2, sp_val, xf_val)
         end
         local fnDet = rawget(GLOBAL, "HyperSmooth_SetDetailParams")
         if type(fnDet) == "function" then
             if is_van or IsExternalBcasActive() then
-                pcall(fnDet, 0.0, 0.0, 0.0, 0.0)
+                PushStaticBridgeTuple(static_detail_cache, fnDet, 4, 0.0, 0.0, 0.0, 0.0)
             else
                 local gd = math.min(0.85, ClampTuneValue("ground_detail", tn.ground_detail))
                 local sd = math.min(0.85, ClampTuneValue("sprite_detail", tn.sprite_detail))
-                pcall(fnDet, gd, sd * 0.65, sd * 0.75, 0.0)
+                PushStaticBridgeTuple(static_detail_cache, fnDet, 4, gd, sd * 0.65, sd * 0.75, 0.0)
             end
         end
         local hf_on = (not is_van) and (ClampTuneValue("hitfeel_enabled", tn.hitfeel_enabled) > 0.5)
         local fnCombat = rawget(GLOBAL, "HyperSmooth_SetCombatConfig")
         if type(fnCombat) == "function" then
-            pcall(fnCombat,
+            PushStaticBridgeTuple(static_combat_cache, fnCombat, 6,
                 hf_on,
                 ClampTuneValue("hitfeel_hitstop", tn.hitfeel_hitstop),
                 ClampTuneValue("hitfeel_recoil", tn.hitfeel_recoil),
@@ -3049,9 +3100,9 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
         local fnOcPbr = rawget(GLOBAL, "HyperSmooth_SetOceanPbr")
         if type(fnOcPbr) == "function" then
             if is_van or IsExternalBcasActive() then
-                pcall(fnOcPbr, 0.0, 0.0, 0.0, 0.0)
+                PushStaticBridgeTuple(static_ocean_cache, fnOcPbr, 4, 0.0, 0.0, 0.0, 0.0)
             else
-                pcall(fnOcPbr,
+                PushStaticBridgeTuple(static_ocean_cache, fnOcPbr, 4,
                     ClampTuneValue("ocean_pbr", tn.ocean_pbr),
                     ClampTuneValue("ocean_sky_refl", tn.ocean_sky_refl),
                     ClampTuneValue("ocean_sun_glow", tn.ocean_sun_glow),
@@ -3080,7 +3131,7 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                 pcall(fnSun, 1.00, 0.97, 0.92, 0.0, 0.26, 0.36, 0.56, 0.0, 0.0, 0.0)
             end
             if type(fnWr) == "function" then
-                pcall(fnWr, 0.0, 0.55, 1.00)
+                PushStaticBridgeTuple(static_water_refl_cache, fnWr, 3, 0.0, 0.55, 1.00)
             end
             local prev_v2 = studio_light_state.world_shadow_v2_active
             if type(fnSc) == "function" then
@@ -3273,7 +3324,7 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
             HS_M2.SyncCanopyOccluders(dt_step, gpu_canopy_active and (canopy_eff > 0.001))
             HS_M2.SyncGiPipeline(dt_step, false, tn)
             if type(fnWr) == "function" then
-                pcall(fnWr,
+                PushStaticBridgeTuple(static_water_refl_cache, fnWr, 3,
                     ClampTuneValue("water_refl_str", tn.water_refl_str),
                     ClampTuneValue("water_refl_ripple", tn.water_refl_ripple),
                     1.00)
@@ -6780,6 +6831,7 @@ end
 --------------------------------------------------------------------------------
 pcall(function()
     local function RunPreResetTeardown(instanceparameters)
+        InvalidateStaticBridgeCache()
         local ok_vl, vl = pcall(function() return HS_VOLLIGHT end)
         if ok_vl and type(vl) == "table" then
             if type(vl.GetPersistentShadeIds) == "function" then

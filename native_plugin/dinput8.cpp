@@ -338,11 +338,20 @@ volatile LONG64   g_sbDrawsBatched = 0;
 volatile LONG64   g_sbFlushes = 0;
 volatile LONG64   g_sbVertsBatched = 0;
 volatile LONG64   g_sbBypassDraws = 0;
+volatile LONG64   g_sbCanaryReject3Draws = 0;
+volatile LONG64   g_sbOtherRejectDraws = 0;
+volatile LONG64   g_sbPrepareFallbackDraws = 0;
+volatile LONG64   g_sbOriginalDrawCalls = 0;
+std::atomic<bool> g_sbStrictCurrent{false};
+std::atomic<bool> g_sbVerifiedCurrent{false};
+std::atomic<bool> g_sbEnabledCurrent{false};
+std::atomic<uint32_t> g_sbProgramCurrent{0u};
 volatile LONG64   g_sbFlReason[static_cast<size_t>(hs_sprite_batch::FlushReason::Count)]{};
 enum class StateFlushCause : uint8_t {
     Blend = 0,
     Depth,
     Cap,
+    Scissor,
     Stencil,
     PolyOff,
     Viewport,
@@ -609,6 +618,7 @@ std::atomic<uint32_t> g_worldShadowDeferredUnbDraws{0};
 std::atomic<uint32_t> g_worldShadowDeferredBatches{0};
 std::atomic<uint64_t> g_worldShadowReuseSkips{0ULL};
 std::atomic<uint32_t> g_worldShadowCoalescedDraws{0};
+std::atomic<bool>     g_worldShadowReusedCurrent{false};
 std::atomic<uint32_t> g_wsOpsGen{1};
 Hd2dProgSlot          g_hd2dProgs[kMaxHd2dProgs]{};
 // Multi-context overflow map when two distinct non-shared EGL contexts use the same program ID
@@ -635,6 +645,7 @@ volatile LONG64       g_uiBypassDraws  = 0;
 volatile LONG64       g_uiProgSkips    = 0;
 volatile LONG64       g_uiReadbacks    = 0;
 volatile LONG64       g_uiFlReason[static_cast<size_t>(hs_sprite_batch::FlushReason::Count)] = {};
+volatile LONG64       g_uiStateCause[static_cast<size_t>(hs_ui_batch::UiStateFlushCause::Count)] = {};
 static thread_local bool     tl_wallLuaActive      = false;
 static thread_local uint32_t tl_wallSpatialCalls   = 0u;
 static thread_local uint32_t tl_wallSpatialEnts    = 0u;
@@ -950,6 +961,7 @@ std::atomic<float>    g_emaSwapUs{0.0f};
 std::atomic<float>    g_emaWxLmUs{0.0f};
 std::atomic<float>    g_emaWxShReplayUs{0.0f};
 std::atomic<float>    g_emaWxShUnbUs{0.0f};
+std::atomic<float>    g_emaWxShImmUs{0.0f};
 std::atomic<float>    g_emaWxShCompUs{0.0f};
 std::atomic<float>    g_emaWxReflUnbUs{0.0f};
 std::atomic<uint64_t> g_worldShadowRebuildFrames{0};
@@ -996,6 +1008,10 @@ std::atomic<uint32_t> g_texPoolAvail{0u};
 std::atomic<uint32_t> g_lastNativeGpuUs{0u};
 std::atomic<float>    g_emaWxUnbDrawUs{0.0f};
 std::atomic<uint32_t> g_lastWxShUnbCnt{0u};
+std::atomic<uint32_t> g_lastWxShUnbQueue{0u};
+std::atomic<uint64_t> g_lastWxShMaskUs{0ULL};
+std::atomic<uint64_t> g_lastWxShPassScans{0ULL};
+std::atomic<uint64_t> g_lastWxShPassHits{0ULL};
 std::atomic<uint32_t> g_lastWxUnbDrawCnt{0u};
 std::atomic<uint32_t> g_lastWxUnbTopProg{0u};
 std::atomic<uint32_t> g_lastWxUnbTopCnt{0u};
@@ -9771,6 +9787,7 @@ static inline void SyncWorldShadowEngine() {
         ops.glGetIntegerv              = g_fnGlGetIntegerv;
         ops.glGetError                 = g_fnGlGetError;
         ops.logFn                      = &WorldShadowLogBridge;
+        ops.nowQpc                     = &NowQpc;
         tl_worldShadow.SetOps(ops, isNat);
         tl_waterRefl.SetOps(ops, isNat);
         tl_combatVfx.SetOps(ops, isNat);
@@ -10430,6 +10447,7 @@ static thread_local bool       tl_rtXrayThisFrame = false;
 static thread_local int64_t    tl_rtLmQpc         = 0;
 static thread_local int64_t    tl_rtShReplayQpc   = 0;
 static thread_local int64_t    tl_rtShUnbQpc      = 0;
+static thread_local int64_t    tl_rtShImmQpc      = 0;
 static thread_local int64_t    tl_rtShCompQpc     = 0;
 static thread_local int64_t    tl_rtReflUnbQpc    = 0;
 static thread_local int64_t    tl_rtSbTryQpc      = 0;
@@ -10514,8 +10532,19 @@ static inline void FlushDeferredWorldShadowsIfPending() {
     if (hasShU) {
         uint32_t pArr[32]{};
         uint32_t pCnt = 0u;
-        const int64_t t0 = IsRtWorldXrayActive() ? NowQpc() : 0;
-        tl_worldShadow.FlushDeferredUnbatchedShadows(GetCachedShadowConfig(), saved, glc, pArr, 32u, &pCnt);
+        uint32_t deferredDraws = 0u;
+        hs_world_shadow::DeferredUnbFlushStats profile{};
+        const bool sampleProfile = IsRtWorldXrayActive();
+        const int64_t t0 = sampleProfile ? NowQpc() : 0;
+        tl_worldShadow.FlushDeferredUnbatchedShadows(GetCachedShadowConfig(), saved, glc, pArr, 32u, &pCnt,
+                                                      &deferredDraws, sampleProfile ? &profile : nullptr);
+        if (sampleProfile) {
+            tl_rtShUnbCnt += deferredDraws;
+            g_lastWxShUnbQueue.store(profile.queueLength, std::memory_order_relaxed);
+            g_lastWxShMaskUs.store(static_cast<uint64_t>(std::max<int64_t>(0, static_cast<int64_t>(profile.maskQpc * g_qpcToUs))), std::memory_order_relaxed);
+            g_lastWxShPassScans.store(profile.passScans, std::memory_order_relaxed);
+            g_lastWxShPassHits.store(profile.passHits, std::memory_order_relaxed);
+        }
         if (t0 != 0) {
             const int64_t t1 = NowQpc();
             if (t1 > t0) tl_rtShUnbQpc += (t1 - t0);
@@ -11012,6 +11041,7 @@ static void OnSpriteBatchShadowMirror(uint32_t indexCount, void*) {
         }
         SyncWorldShadowEngine();
         const auto saved = BuildShadowPassState(tl_spriteBatcher.CurrentProgramId());
+        const int64_t shT0 = (wantShadow && !shadowDeferred && IsRtWorldXrayActive()) ? NowQpc() : 0;
         if (wantShadow && !shadowDeferred) {
             if (isGpu) {
                 tl_worldShadow.MirrorBatchedSpritesGpu(
@@ -11026,6 +11056,10 @@ static void OnSpriteBatchShadowMirror(uint32_t indexCount, void*) {
                                                     tl_spriteBatcher.LastFlushShadowBoundsXZ(),
                                                     tl_spriteBatcher.LastFlushIndexByteOffset());
             }
+        }
+        if (shT0 != 0) {
+            const int64_t shT1 = NowQpc();
+            if (shT1 > shT0) tl_rtShImmQpc += (shT1 - shT0);
         }
         if (wantRefl) {
             if (isGpu) {
@@ -11286,6 +11320,43 @@ static __declspec(noinline) void SyncSpriteBatcherSlow(uint32_t gen) {
         ops.glMakeTextureHandleNonResidentARB = g_fnGlMakeTextureHandleNonResidentARB;
         ops.nowQpc                     = &NowQpc;
         ops.preferOrphanSubData        = true;
+        ops.glGenFramebuffers          = g_fnGlGenFramebuffers;
+        ops.glDeleteFramebuffers       = g_fnGlDeleteFramebuffers;
+        ops.glBindFramebuffer          = g_origGlBindFramebuffer;
+        ops.glFramebufferTexture2D     = g_fnGlFramebufferTexture2D;
+        ops.glCheckFramebufferStatus   = g_fnGlCheckFramebufferStatus;
+        ops.glGenTextures              = g_fnGlGenTextures;
+        ops.glDeleteTextures           = g_origGlDeleteTextures;
+        ops.glTexImage2D               = g_origGlTexImage2D;
+        ops.glTexParameteri            = g_origGlTexParameteri;
+        ops.glViewport                 = g_origGlViewport;
+        ops.glClearColor               = g_origGlClearColor;
+        ops.glClear                    = g_origGlClear;
+        ops.glReadPixels               = g_origGlReadPixels;
+        ops.glEnable                   = g_origGlEnable;
+        ops.glDisable                  = g_origGlDisable;
+        ops.glColorMask                = g_origGlColorMask;
+        ops.glStencilMask              = g_origGlStencilMask;
+        ops.glDepthMask                = g_origGlDepthMask;
+        ops.glGetBooleanv              = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetBooleanv_t>(
+            g_nativeGlActive.load(std::memory_order_acquire)
+                ? g_wglRt.ResolveGlProc("glGetBooleanv")
+                : (g_origEglGetProcAddress ? g_origEglGetProcAddress("glGetBooleanv") : nullptr));
+        ops.glGetFloatv                = g_fnGlGetFloatv;
+        ops.glGetUniformLocation       = g_fnGlGetUniformLocation;
+        ops.glGetUniformfv             = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetUniformfv_t>(
+            g_nativeGlActive.load(std::memory_order_acquire)
+                ? g_wglRt.ResolveGlProc("glGetUniformfv")
+                : (g_origEglGetProcAddress ? g_origEglGetProcAddress("glGetUniformfv") : nullptr));
+        ops.glIsEnabled                = g_fnGlIsEnabled;
+        ops.glGetVertexAttribiv        = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetVertexAttribiv_t>(
+            g_nativeGlActive.load(std::memory_order_acquire)
+                ? g_wglRt.ResolveGlProc("glGetVertexAttribiv")
+                : (g_origEglGetProcAddress ? g_origEglGetProcAddress("glGetVertexAttribiv") : nullptr));
+        ops.glGetVertexAttribPointerv  = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetVertexAttribPointerv_t>(
+            g_nativeGlActive.load(std::memory_order_acquire)
+                ? g_wglRt.ResolveGlProc("glGetVertexAttribPointerv")
+                : (g_origEglGetProcAddress ? g_origEglGetProcAddress("glGetVertexAttribPointerv") : nullptr));
         sb.SetOps(ops);
         tl_sbOpsGen = gen;
     }
@@ -11470,7 +11541,21 @@ static void FlushSpriteBatchIfPending(hs_sprite_batch::FlushReason reason) {
     }
 }
 
-static inline void FlushSpriteBatchStateCause(StateFlushCause cause) {
+static inline hs_ui_batch::UiStateFlushCause UiFlushCauseFor(StateFlushCause cause) noexcept {
+    using C = hs_ui_batch::UiStateFlushCause;
+    switch (cause) {
+        case StateFlushCause::Blend: return C::Blend;
+        case StateFlushCause::Depth: return C::Depth;
+        case StateFlushCause::Cap: return C::Cap;
+        case StateFlushCause::Scissor: return C::Scissor;
+        case StateFlushCause::Stencil: return C::Stencil;
+        case StateFlushCause::PolyOff: return C::PolyOff;
+        case StateFlushCause::TexImg: return C::TexImg;
+        default: return C::Other;
+    }
+}
+
+static inline void FlushSpriteBatchStateCause(StateFlushCause cause, bool flushUi = true) {
     const auto& tls = HotTls();
     if (tls.sb->HasPending()) {
         const size_t idx = static_cast<size_t>(cause);
@@ -11485,9 +11570,9 @@ static inline void FlushSpriteBatchStateCause(StateFlushCause cause) {
             if (t1 > t0) tl_rtSbFlushQpc += (t1 - t0);
         }
     }
-    if (tls.ui->HasPending()) {
+    if (flushUi && tls.ui->HasPending()) {
         SyncUiBatcher();
-        tls.ui->Flush(hs_sprite_batch::FlushReason::State);
+        tls.ui->FlushStateWithCause(UiFlushCauseFor(cause));
     }
 }
 
@@ -11510,9 +11595,15 @@ static inline void FlushSpriteBatchStatsToGlobals() {
     if (d.flushes)      InterlockedAdd64(&g_sbFlushes,      static_cast<LONG64>(d.flushes));
     if (d.vertsBatched) InterlockedAdd64(&g_sbVertsBatched, static_cast<LONG64>(d.vertsBatched));
     if (d.bypassDraws)  InterlockedAdd64(&g_sbBypassDraws,  static_cast<LONG64>(d.bypassDraws));
+    if (d.canaryReject3Draws) InterlockedAdd64(&g_sbCanaryReject3Draws, static_cast<LONG64>(d.canaryReject3Draws));
+    if (d.otherRejectDraws) InterlockedAdd64(&g_sbOtherRejectDraws, static_cast<LONG64>(d.otherRejectDraws));
     for (size_t i = 0; i < static_cast<size_t>(hs_sprite_batch::FlushReason::Count); ++i) {
         if (d.flReason[i]) InterlockedAdd64(&g_sbFlReason[i], static_cast<LONG64>(d.flReason[i]));
     }
+    g_sbStrictCurrent.store(tl_spriteBatcher.IsCanaryStrictMode(), std::memory_order_relaxed);
+    g_sbVerifiedCurrent.store(tl_spriteBatcher.IsCurrentProgramCanaryVerified(), std::memory_order_relaxed);
+    g_sbEnabledCurrent.store(tl_spriteBatcher.IsEnabled(), std::memory_order_relaxed);
+    g_sbProgramCurrent.store(tl_spriteBatcher.CurrentProgramId(), std::memory_order_relaxed);
     g_sbPersistentRingActive.store(tl_spriteBatcher.IsPersistentRingActive(), std::memory_order_relaxed);
     g_sbShadowCacheUsedBytes.store(tl_spriteBatcher.ShadowCacheTotalBytes(), std::memory_order_relaxed);
     g_sbGpuDrivenActive.store(tl_spriteBatcher.IsGpuDrivenActive(), std::memory_order_relaxed);
@@ -11559,6 +11650,9 @@ static inline void FlushSpriteBatchStatsToGlobals() {
     for (size_t i = 0; i < static_cast<size_t>(hs_sprite_batch::FlushReason::Count); ++i) {
         if (u.flReason[i]) InterlockedAdd64(&g_uiFlReason[i], static_cast<LONG64>(u.flReason[i]));
     }
+    for (size_t i = 0; i < static_cast<size_t>(hs_ui_batch::UiStateFlushCause::Count); ++i) {
+        if (u.stateCauses[i]) InterlockedAdd64(&g_uiStateCause[i], static_cast<LONG64>(u.stateCauses[i]));
+    }
 }
 
 static inline void FlushGlCacheStatsIfReady(hs_gl_cache::ThreadState& st) {
@@ -11576,6 +11670,40 @@ static inline void FlushGlCacheStatsIfReady(hs_gl_cache::ThreadState& st) {
             st.batchUniHits  = 0;
         }
     }
+}
+
+static thread_local hs_ui_batch::DisabledCapDeferral tl_uiDisabledCapDefer{};
+
+static inline void CommitDeferredUiBlend() noexcept {
+    uint32_t a = 0u, b = 0u, eq = 0u;
+    if (tl_uiDisabledCapDefer.TakeBlendFunc(a, b) && g_origGlBlendFunc) g_origGlBlendFunc(a, b);
+    if (tl_uiDisabledCapDefer.TakeBlendEquation(eq) && g_origGlBlendEquation) g_origGlBlendEquation(eq);
+}
+static inline void CommitDeferredUiDepth() noexcept {
+    uint32_t fn = 0u;
+    uint8_t mask = 0u;
+    if (tl_uiDisabledCapDefer.TakeDepthFunc(fn) && g_origGlDepthFunc) g_origGlDepthFunc(fn);
+    if (tl_uiDisabledCapDefer.TakeDepthMask(mask) && g_origGlDepthMask) g_origGlDepthMask(mask);
+}
+static inline void CommitDeferredUiCull() noexcept {
+    uint32_t face = 0u, front = 0u;
+    if (tl_uiDisabledCapDefer.TakeCullFace(face) && g_origGlCullFace) g_origGlCullFace(face);
+    if (tl_uiDisabledCapDefer.TakeFrontFace(front) && g_origGlFrontFace) g_origGlFrontFace(front);
+}
+static inline void CommitDeferredUiScissor() noexcept {
+    int32_t x = 0, y = 0, w = 0, h = 0;
+    if (tl_uiDisabledCapDefer.TakeScissor(x, y, w, h) && g_origGlScissor) g_origGlScissor(x, y, w, h);
+}
+static inline void CommitDeferredUiPolyOff() noexcept {
+    float factor = 0.0f, units = 0.0f;
+    if (tl_uiDisabledCapDefer.TakePolygonOffset(factor, units) && g_origGlPolygonOffset) g_origGlPolygonOffset(factor, units);
+}
+static inline void CommitAllDeferredDisabledCaps() noexcept {
+    CommitDeferredUiBlend();
+    CommitDeferredUiDepth();
+    CommitDeferredUiCull();
+    CommitDeferredUiScissor();
+    CommitDeferredUiPolyOff();
 }
 
 static inline bool IsGlCacheOperational() {
@@ -12051,6 +12179,7 @@ static uint32_t WINAPI HookEglMakeCurrent(void* dpy, void* draw, void* read, voi
         // because eglMakeCurrent may be rebinding draw/read surfaces!).
         FlushSpriteBatchIfPending();
         FlushDeferredWorldShadowsIfPending();
+        CommitAllDeferredDisabledCaps();
         tl_spriteBatcher.CommitDeferredMatrixW();
         tl_uiBatcher.FlushDeferredStateForCurrentProg();
         CommitLazyBatchBindings();
@@ -12147,6 +12276,7 @@ static uint32_t WINAPI HookEglMakeCurrent(void* dpy, void* draw, void* read, voi
         tl_drawFrameCache.valid = false;
         tl_glCache.OnMakeCurrent(ctx);
         if (prevCtx != ctx) {
+            tl_uiDisabledCapDefer.Reset();
             ResetMipTexTracker(ctx);
             tl_curCcProgBinding = nullptr;
             tl_ccRgbTracker.Reset();
@@ -12249,6 +12379,7 @@ static uint32_t WINAPI HookEglMakeCurrent(void* dpy, void* draw, void* read, voi
 }
 
 static uint32_t WINAPI HookEglSwapBuffers(void* dpy, void* surface) {
+    CommitAllDeferredDisabledCaps();
     tl_curAnimRoot.valid = false;
     RegisterRenderThreadForHitchSampler();
     RenderWorkPhaseScope phaseScope(6u);
@@ -12285,12 +12416,21 @@ static uint32_t WINAPI HookEglSwapBuffers(void* dpy, void* surface) {
         g_worldShadowDraws.store(tl_worldShadow.LastFrameShadowDraws(), std::memory_order_relaxed);
         g_worldShadowReuseSkips.store(tl_worldShadow.ShadowReuseSkips(), std::memory_order_relaxed);
         g_worldShadowFastRecv1Tap.store(tl_worldShadow.IsFastEntityReceive1Tap(), std::memory_order_relaxed);
-        if (!tl_worldShadow.LastFrameReused()) {
+        g_worldShadowReuseSkips.store(tl_worldShadow.ShadowReuseSkips(), std::memory_order_relaxed);
+        const bool shReused = tl_worldShadow.LastFrameReused();
+        g_worldShadowReusedCurrent.store(shReused, std::memory_order_relaxed);
+        if (!shReused) {
             g_worldShadowBatchDraws.store(tl_worldShadow.LastFrameBatchedDraws(), std::memory_order_relaxed);
             g_worldShadowUnbatchedDraws.store(tl_worldShadow.LastFrameUnbatchedDraws(), std::memory_order_relaxed);
             g_worldShadowDeferredUnbDraws.store(tl_worldShadow.LastFrameDeferredUnbatchedDraws(), std::memory_order_relaxed);
             g_worldShadowDeferredBatches.store(tl_worldShadow.LastFrameDeferredBatches(), std::memory_order_relaxed);
             g_worldShadowCoalescedDraws.store(tl_worldShadow.LastFrameCoalescedDraws(), std::memory_order_relaxed);
+        } else {
+            g_worldShadowBatchDraws.store(0u, std::memory_order_relaxed);
+            g_worldShadowUnbatchedDraws.store(0u, std::memory_order_relaxed);
+            g_worldShadowDeferredUnbDraws.store(0u, std::memory_order_relaxed);
+            g_worldShadowDeferredBatches.store(0u, std::memory_order_relaxed);
+            g_worldShadowCoalescedDraws.store(0u, std::memory_order_relaxed);
         }
     } else {
         g_worldShadowFastRecv1Tap.store(false, std::memory_order_relaxed);
@@ -12411,40 +12551,24 @@ static void WINAPI HookGlActiveTexture(uint32_t texture) {
     g_origGlActiveTexture(texture);
 }
 
-static __declspec(noinline) bool NeedsMipTexUpgradeSlow(uint32_t texture) noexcept {
+static __declspec(noinline) MipTexEntry* FindPendingMipTexUpgradeSlow(uint32_t texture) noexcept {
     auto it = tl_mipTexGen.find(texture);
     if (it == tl_mipTexGen.end() || it->second.gen == tl_mipTexLastGen) {
-        return false;
+        return nullptr;
     }
     if (HotTls().sb->IsTextureBindless(texture)) {
         it->second.gen = tl_mipTexLastGen;
         if (tl_mipTexPending > 0u) --tl_mipTexPending;
-        return false;
+        return nullptr;
     }
-    return true;
+    return &it->second;
 }
 
-static inline bool NeedsMipTexUpgrade(uint32_t target, uint32_t texture) noexcept {
-    if (tl_mipTexPending == 0u || target != 0x0DE1u || texture == 0u) return false;
-    return NeedsMipTexUpgradeSlow(texture);
-}
-
-static __declspec(noinline) void MaybeUpgradeBoundMipTexSlow(uint32_t texture) noexcept {
-    auto it = tl_mipTexGen.find(texture);
-    if (it == tl_mipTexGen.end() || it->second.gen == tl_mipTexLastGen) return;
-    if (HotTls().sb->IsTextureBindless(texture)) {
-        it->second.gen = tl_mipTexLastGen;
-        if (tl_mipTexPending > 0u) --tl_mipTexPending;
-        return;
-    }
-    ApplyCurrentVisualParamsToBoundTex(it->second.origMinFilter, true);
-    it->second.gen = tl_mipTexLastGen;
+static inline void ApplyPendingMipTexUpgrade(MipTexEntry* entry) noexcept {
+    if (!entry) return;
+    ApplyCurrentVisualParamsToBoundTex(entry->origMinFilter, true);
+    entry->gen = tl_mipTexLastGen;
     if (tl_mipTexPending > 0u) --tl_mipTexPending;
-}
-
-static inline void MaybeUpgradeBoundMipTex(uint32_t target, uint32_t texture) noexcept {
-    if (tl_mipTexPending == 0u || target != 0x0DE1u || texture == 0u) return;
-    MaybeUpgradeBoundMipTexSlow(texture);
 }
 
 static __declspec(noinline) void RefreshMipTexPendingOnGenChange(uint32_t curGen) noexcept {
@@ -12469,7 +12593,11 @@ static void WINAPI HookGlBindTexture(uint32_t target, uint32_t texture) {
     sb.OnBindTexture(target, texture);
     ui.OnBindTexture(target, texture);
     if (!g_origGlBindTexture) return;
-    if (target == 0x0DE1u && unit < 16u && !NeedsMipTexUpgrade(target, texture) &&
+    MipTexEntry* mipUpgrade = nullptr;
+    if (tl_mipTexPending != 0u && target == 0x0DE1u && texture != 0u) {
+        mipUpgrade = FindPendingMipTexUpgradeSlow(texture);
+    }
+    if (target == 0x0DE1u && unit < 16u && !mipUpgrade &&
         IsGlCacheOperational() && sb.IsEnabled() && sb.IsCurrentProgramEligible() &&
         sb.IsUnitEntityAtlas(unit)) {
         tl_lazyTex2dDirtyMask |= (1u << unit);
@@ -12499,7 +12627,7 @@ static void WINAPI HookGlBindTexture(uint32_t target, uint32_t texture) {
         FlushGlCacheStatsIfReady(st);
         if (!call) {
             // Texture is already bound to active unit -> safe to upgrade/restore its AF & LOD bias in place!
-            MaybeUpgradeBoundMipTex(target, texture);
+            ApplyPendingMipTexUpgrade(mipUpgrade);
             return;
         }
     }
@@ -12507,7 +12635,7 @@ static void WINAPI HookGlBindTexture(uint32_t target, uint32_t texture) {
         sb.InvalidateStickyTexUnit(unit);
     }
     g_origGlBindTexture(target, texture);
-    MaybeUpgradeBoundMipTex(target, texture);
+    ApplyPendingMipTexUpgrade(mipUpgrade);
 }
 
 static void WINAPI HookGlDeleteTextures(int32_t n, const uint32_t* textures) {
@@ -12564,6 +12692,11 @@ static void WINAPI HookGlBlendFunc(uint32_t sfactor, uint32_t dfactor) {
         const bool redundant = st.IsBlendFuncRedundant(sfactor, dfactor);
         FlushGlCacheStatsIfReady(st);
         if (redundant) return;
+        if (st.caps[0] == 0) {
+            tl_uiDisabledCapDefer.DeferBlendFunc(sfactor, dfactor);
+            st.RecordBlendFunc(sfactor, dfactor);
+            return;
+        }
     }
     FlushSpriteBatchStateCause(StateFlushCause::Blend);
     if (IsGlCacheOperational()) {
@@ -12579,6 +12712,11 @@ static void WINAPI HookGlDepthMask(uint8_t flag) {
         const bool redundant = st.IsDepthMaskRedundant(flag);
         FlushGlCacheStatsIfReady(st);
         if (redundant) return;
+        if (st.caps[1] == 0) {
+            tl_uiDisabledCapDefer.DeferDepthMask(flag);
+            st.RecordDepthMask(flag);
+            return;
+        }
     }
     FlushSpriteBatchStateCause(StateFlushCause::Depth);
     if (IsGlCacheOperational()) {
@@ -12598,6 +12736,11 @@ static void WINAPI HookGlEnable(uint32_t cap) {
     FlushSpriteBatchStateCause(StateFlushCause::Cap);
     if (IsGlCacheOperational()) {
         auto& st = GetSyncedGlCache();
+        if (cap == 0x0BE2u) CommitDeferredUiBlend();
+        else if (cap == 0x0B71u) CommitDeferredUiDepth();
+        else if (cap == 0x0B44u) CommitDeferredUiCull();
+        else if (cap == 0x0C11u) CommitDeferredUiScissor();
+        else if (cap == 0x8037u) CommitDeferredUiPolyOff();
         if (cap == hs_gl_cache::kGlStencilTest) {
             CommitDeferredStencilState(st);
         }
@@ -12713,6 +12856,11 @@ static void WINAPI HookGlBlendEquation(uint32_t mode) {
         const bool redundant = st.IsBlendEquationRedundant(mode);
         FlushGlCacheStatsIfReady(st);
         if (redundant) return;
+        if (st.caps[0] == 0) {
+            tl_uiDisabledCapDefer.DeferBlendEquation(mode);
+            st.RecordBlendEquation(mode);
+            return;
+        }
     }
     FlushSpriteBatchStateCause(StateFlushCause::Blend);
     if (IsGlCacheOperational()) {
@@ -12743,6 +12891,11 @@ static void WINAPI HookGlCullFace(uint32_t mode) {
         const bool redundant = st.IsCullFaceRedundant(mode);
         FlushGlCacheStatsIfReady(st);
         if (redundant) return;
+        if (st.caps[2] == 0) {
+            tl_uiDisabledCapDefer.DeferCullFace(mode);
+            st.RecordCullFace(mode);
+            return;
+        }
     }
     FlushSpriteBatchStateCause(StateFlushCause::Other);
     if (IsGlCacheOperational()) {
@@ -12758,6 +12911,11 @@ static void WINAPI HookGlDepthFunc(uint32_t func) {
         const bool redundant = st.IsDepthFuncRedundant(func);
         FlushGlCacheStatsIfReady(st);
         if (redundant) return;
+        if (st.caps[1] == 0) {
+            tl_uiDisabledCapDefer.DeferDepthFunc(func);
+            st.RecordDepthFunc(func);
+            return;
+        }
     }
     FlushSpriteBatchStateCause(StateFlushCause::Depth);
     if (IsGlCacheOperational()) {
@@ -12803,6 +12961,11 @@ static void WINAPI HookGlFrontFace(uint32_t mode) {
         const bool redundant = st.IsFrontFaceRedundant(mode);
         FlushGlCacheStatsIfReady(st);
         if (redundant) return;
+        if (st.caps[2] == 0) {
+            tl_uiDisabledCapDefer.DeferFrontFace(mode);
+            st.RecordFrontFace(mode);
+            return;
+        }
     }
     FlushSpriteBatchStateCause(StateFlushCause::Other);
     if (IsGlCacheOperational()) {
@@ -12818,8 +12981,13 @@ static void WINAPI HookGlScissor(int32_t x, int32_t y, int32_t width, int32_t he
         const bool redundant = st.IsScissorRedundant(x, y, width, height);
         FlushGlCacheStatsIfReady(st);
         if (redundant) return;
+        if (st.caps[3] == 0) {
+            tl_uiDisabledCapDefer.DeferScissor(x, y, width, height);
+            st.RecordScissor(x, y, width, height);
+            return;
+        }
     }
-    FlushSpriteBatchStateCause(StateFlushCause::Viewport);
+    FlushSpriteBatchStateCause(StateFlushCause::Scissor);
     if (IsGlCacheOperational()) {
         GetSyncedGlCache().RecordScissor(x, y, width, height);
     }
@@ -13310,6 +13478,7 @@ static inline bool TryHandleSpriteBatchDraw(const RtHotTlsPointers& tls,
                                             uint32_t mode,
                                             int32_t diagA,
                                             int32_t count) {
+    if (!tls.sb->CanBatchCurrentStencil()) return false;
     auto& fc = tl_drawFrameCache;
     if (!fc.valid) {
         RefreshDrawFrameCache(tls);
@@ -13371,8 +13540,30 @@ static inline bool TryHandleSpriteBatchDraw(const RtHotTlsPointers& tls,
     return false;
 }
 
+static inline void SyncSpriteBatchStencilState(const RtHotTlsPointers& tls) noexcept {
+    auto& st = GetSyncedGlCache();
+    const bool enabled = st.caps[4] != 0;
+    if (st.caps[4] == 1 &&
+        (!st.stencilFuncValid || !st.stencilOpValid || !st.stencilWriteMaskValid)) {
+        SyncStencilStateIfUnknown(st);
+    }
+    const bool stateKnown = st.caps[4] == 0 ||
+        (st.caps[4] == 1 && st.stencilFuncValid && st.stencilOpValid && st.stencilWriteMaskValid);
+    hs_sprite_batch::StencilStateKey key{};
+    key.enabled = enabled;
+    key.func = st.stencilFunc;
+    key.ref = st.stencilRef;
+    key.funcMask = st.stencilFuncMask;
+    key.writeMask = st.stencilWriteMask;
+    key.opFail = st.stencilOpFail;
+    key.opZfail = st.stencilOpZfail;
+    key.opZpass = st.stencilOpZpass;
+    tls.sb->OnStencilState(key, stateKnown);
+}
+
 static inline bool IsStencilDirectBypassActive(const RtHotTlsPointers& tls) noexcept {
-    return IsGlCacheOperational() && tls.glc->caps[4] == 1;
+    SyncSpriteBatchStencilState(tls);
+    return IsGlCacheOperational() && tls.glc->caps[4] == 1 && !tls.sb->CanBatchCurrentStencil();
 }
 
 static inline bool IsColorWriteFullyMasked(const RtHotTlsPointers& tls) noexcept {
@@ -13496,7 +13687,7 @@ static __declspec(noinline) void PromoteConfirmedColourCubeSamplersSlow(const hs
         if (unitInt < 0 || unitInt >= 32) continue;
         const uint32_t unit  = static_cast<uint32_t>(unitInt);
         const uint32_t texId = tl_boundTex2d[unit];
-        if (texId == 0u || !tl_ccRgbTracker.IsTrackedPending(texId)) continue;
+        if (texId == 0u) continue;
         int32_t pw = 0, ph = 0;
         if (tl_ccRgbTracker.TryPromoteConfirmedTexture(
                 texId, unit, ops, curUnit, texId,
@@ -13536,7 +13727,10 @@ static inline bool ShouldBypassHeavyDrawHooks() noexcept {
 
 static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count) {
     if (ShouldBypassHeavyDrawHooks()) {
-        if (g_origGlDrawArrays) g_origGlDrawArrays(mode, first, count);
+        if (g_origGlDrawArrays) {
+            InterlockedIncrement64(&g_sbOriginalDrawCalls);
+            g_origGlDrawArrays(mode, first, count);
+        }
         return;
     }
     if (tl_curLookProgRole == 2u && tl_curBoundFbo == 0u && tl_worldPostSeenThisFrame) {
@@ -13590,6 +13784,7 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
             LogUiBatchDiagOnce("DA", mode, count);
         }
     }
+    InterlockedIncrement64(&g_sbPrepareFallbackDraws);
     sb.PrepareForUnbatchedDraw();
     tls.ui->PrepareForUnbatchedDraw();
     CommitLazyBatchBindings();
@@ -13660,6 +13855,7 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
         }
         const uint32_t extSlotP1 = tl_curExtProfSlotPlus1;
         const int64_t unbT0 = IsRtWorldXrayActive() ? NowQpc() : 0;
+        InterlockedIncrement64(&g_sbOriginalDrawCalls);
         if (extSlotP1 != 0u) {
             ExecuteExtProfiledDraw(static_cast<int32_t>(extSlotP1 - 1u), [&]() { g_origGlDrawArrays(mode, first, count); });
         } else {
@@ -13695,8 +13891,7 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
                         tl_curWorldProg->locShadowRoot, tl_curWorldProg->locShadowTilt, entityRoot);
                     if (shT0 != 0) {
                         const int64_t shT1 = NowQpc();
-                        if (shT1 > shT0) tl_rtShUnbQpc += (shT1 - shT0);
-                        ++tl_rtShUnbCnt;
+                        if (shT1 > shT0) tl_rtShImmQpc += (shT1 - shT0);
                     }
                 }
                 if (mirrorRefl) {
@@ -13722,7 +13917,10 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
 
 static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t type, const void* indices) {
     if (ShouldBypassHeavyDrawHooks()) {
-        if (g_origGlDrawElements) g_origGlDrawElements(mode, count, type, indices);
+        if (g_origGlDrawElements) {
+            InterlockedIncrement64(&g_sbOriginalDrawCalls);
+            g_origGlDrawElements(mode, count, type, indices);
+        }
         return;
     }
     if (tl_curLookProgRole == 2u && tl_curBoundFbo == 0u && tl_worldPostSeenThisFrame) {
@@ -13776,6 +13974,7 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
             LogUiBatchDiagOnce("DE", mode, count);
         }
     }
+    InterlockedIncrement64(&g_sbPrepareFallbackDraws);
     sb.PrepareForUnbatchedDraw();
     tls.ui->PrepareForUnbatchedDraw();
     CommitLazyBatchBindings();
@@ -13846,6 +14045,7 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
         }
         const uint32_t extSlotP1 = tl_curExtProfSlotPlus1;
         const int64_t unbT0 = IsRtWorldXrayActive() ? NowQpc() : 0;
+        InterlockedIncrement64(&g_sbOriginalDrawCalls);
         if (extSlotP1 != 0u) {
             ExecuteExtProfiledDraw(static_cast<int32_t>(extSlotP1 - 1u), [&]() { g_origGlDrawElements(mode, count, type, indices); });
         } else {
@@ -13881,8 +14081,7 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
                         tl_curWorldProg->locShadowRoot, tl_curWorldProg->locShadowTilt, entityRoot);
                     if (shT0 != 0) {
                         const int64_t shT1 = NowQpc();
-                        if (shT1 > shT0) tl_rtShUnbQpc += (shT1 - shT0);
-                        ++tl_rtShUnbCnt;
+                        if (shT1 > shT0) tl_rtShImmQpc += (shT1 - shT0);
                     }
                 }
                 if (mirrorRefl) {
@@ -14037,6 +14236,7 @@ static void WINAPI HookGlRenderbufferStorage(uint32_t target, uint32_t internalf
 }
 
 static void WINAPI HookGlGetIntegerv(uint32_t pname, int32_t* params) {
+    CommitAllDeferredDisabledCaps();
     if (!g_fnGlGetIntegerv) return;
     if (pname >= 0x0B91u && pname <= 0x0B98u && IsGlCacheOperational()) {
         CommitDeferredStencilState(GetSyncedGlCache());
@@ -14055,6 +14255,7 @@ static void WINAPI HookGlGetIntegerv(uint32_t pname, int32_t* params) {
 static void WINAPI HookGlClear(uint32_t mask) {
     StampRtFrameStart();
     FlushSpriteBatchIfPending(hs_sprite_batch::FlushReason::End);
+    if ((mask & 0x0100u /*GL_DEPTH_BUFFER_BIT*/) != 0u) CommitDeferredUiDepth();
     if ((mask & 0x0400u /*GL_STENCIL_BUFFER_BIT*/) != 0u && IsGlCacheOperational()) {
         CommitDeferredStencilMask(GetSyncedGlCache());
     }
@@ -14292,6 +14493,11 @@ static void WINAPI HookGlPolygonOffset(float factor, float units) {
         const bool redundant = st.IsPolygonOffsetRedundant(factor, units);
         FlushGlCacheStatsIfReady(st);
         if (redundant) return;
+        if (st.caps[5] == 0) {
+            tl_uiDisabledCapDefer.DeferPolygonOffset(factor, units);
+            st.RecordPolygonOffset(factor, units);
+            return;
+        }
     }
     FlushSpriteBatchStateCause(StateFlushCause::PolyOff);
     if (IsGlCacheOperational()) {
@@ -14523,8 +14729,14 @@ static void WINAPI HookGlCompressedTexImage2D(uint32_t target, int32_t level, ui
                                               int32_t height, int32_t border, int32_t imageSize, const void* data) {
     // Compressed textures (DXT1/DXT3/DXT5) are never valid FBO render-target attachments in OpenGL;
     // do NOT wipe tl_fboCompleteCache on streaming compressed texture uploads (prevents 14-19ms fboSlow driver stalls).
-    FlushSpriteBatchStateCause(StateFlushCause::TexImg);
+    FlushSpriteBatchStateCause(StateFlushCause::TexImg, false);
     CommitLazyBatchBindings();
+    const uint32_t texUnit = (tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u;
+    const uint32_t mutatedTex = (target == 0x0DE1u) ? tl_boundTex2d[texUnit] : 0u;
+    if (mutatedTex != 0u && tl_uiBatcher.HasPending() && tl_uiBatcher.IsTextureReferencedByPending(mutatedTex)) {
+        SyncUiBatcher();
+        tl_uiBatcher.FlushStateWithCause(hs_ui_batch::UiStateFlushCause::TexImg);
+    }
     if (target == 0x0DE1u) {
         const uint32_t unit = (tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u;
         const uint32_t boundTex = tl_boundTex2d[unit];
@@ -14596,8 +14808,14 @@ static void WINAPI HookGlPixelStorei(uint32_t pname, int32_t param) {
 
 static void WINAPI HookGlTexSubImage2D(uint32_t target, int32_t level, int32_t xoffset, int32_t yoffset,
                                        int32_t width, int32_t height, uint32_t format, uint32_t type, const void* pixels) {
-    FlushSpriteBatchStateCause(StateFlushCause::TexImg);
+    FlushSpriteBatchStateCause(StateFlushCause::TexImg, false);
     CommitLazyBatchBindings();
+    const uint32_t texUnit = (tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u;
+    const uint32_t mutatedTex = (target == 0x0DE1u) ? tl_boundTex2d[texUnit] : 0u;
+    if (mutatedTex != 0u && tl_uiBatcher.HasPending() && tl_uiBatcher.IsTextureReferencedByPending(mutatedTex)) {
+        SyncUiBatcher();
+        tl_uiBatcher.FlushStateWithCause(hs_ui_batch::UiStateFlushCause::TexImg);
+    }
     if (target == 0x0DE1u) {
         const uint32_t unit = (tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u;
         const uint32_t boundTex = tl_boundTex2d[unit];
@@ -15174,6 +15392,13 @@ static void WINAPI HookGlLinkProgram(uint32_t program) {
                               binfo.locSampler0 >= 0 &&
                               binfo.locSampler1 >= 0);
             if (binfo.eligible) {
+                if (curCtx != nullptr) {
+                    SyncSpriteBatcher();
+                    const bool verified = tl_spriteBatcher.VerifyStandardAnimCanary(program, binfo);
+                    tl_sbProgs[program] = binfo;
+                    LogMsg("[SBATCH_CANARY] prog=%u verified=%d maxDiff=%u",
+                           program, verified ? 1 : 0, binfo.canaryMaxDiff);
+                }
                 auto gpit = tl_sbGpuProgMask.find(program);
                 auto wroleIt = tl_progWorldRole.find(program);
                 binfo.hasGpuDriven = (gpit != tl_sbGpuProgMask.end() && (gpit->second & 3u) == 3u);
@@ -15975,12 +16200,17 @@ static void HookGameRender(void* self, void* renderData) {
                 tl_rtLmQpc       = 0;
                 tl_rtShReplayQpc = 0;
                 tl_rtShUnbQpc    = 0;
+                tl_rtShImmQpc    = 0;
                 tl_rtShCompQpc   = 0;
                 tl_rtReflUnbQpc  = 0;
                 tl_rtSbTryQpc    = 0;
                 tl_rtSbFlushQpc  = 0;
                 tl_rtUnbDrawQpc  = 0;
                 tl_rtShUnbCnt    = 0u;
+                g_lastWxShUnbQueue.store(0u, std::memory_order_relaxed);
+                g_lastWxShMaskUs.store(0ULL, std::memory_order_relaxed);
+                g_lastWxShPassScans.store(0ULL, std::memory_order_relaxed);
+                g_lastWxShPassHits.store(0ULL, std::memory_order_relaxed);
                 tl_rtUnbDrawCnt  = 0u;
                 tl_rtUnbBinCnt   = 0u;
             }
@@ -16128,6 +16358,7 @@ static void HookGameRender(void* self, void* renderData) {
         UpdateAtomicEma(g_emaWxLmUs,       static_cast<float>(static_cast<double>(tl_rtLmQpc)       * g_qpcToUs), kXrayEmaAlpha);
         UpdateAtomicEma(g_emaWxShReplayUs, static_cast<float>(static_cast<double>(tl_rtShReplayQpc) * g_qpcToUs), kXrayEmaAlpha);
         UpdateAtomicEma(g_emaWxShUnbUs,    static_cast<float>(static_cast<double>(tl_rtShUnbQpc)    * g_qpcToUs), kXrayEmaAlpha);
+        UpdateAtomicEma(g_emaWxShImmUs,    static_cast<float>(static_cast<double>(tl_rtShImmQpc)    * g_qpcToUs), kXrayEmaAlpha);
         UpdateAtomicEma(g_emaWxShCompUs,   static_cast<float>(static_cast<double>(tl_rtShCompQpc)   * g_qpcToUs), kXrayEmaAlpha);
         UpdateAtomicEma(g_emaWxReflUnbUs,  static_cast<float>(static_cast<double>(tl_rtReflUnbQpc)  * g_qpcToUs), kXrayEmaAlpha);
         UpdateAtomicEma(g_emaWxSbTryUs,    static_cast<float>(static_cast<double>(tl_rtSbTryQpc)    * g_qpcToUs), kXrayEmaAlpha);
@@ -17608,14 +17839,17 @@ static uint8_t HookHWBufferInit(void* self, const void* data) {
                 if (tl_spriteBatcher.IsStickySessionActive()) {
                     tl_spriteBatcher.EndStickyBatchSession();
                 }
-                const int64_t vbT0 = NowQpc();
+                const uint64_t vbCallIdx = g_xrayVbPoolCalls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                const bool sampleVbTiming = (vbCallIdx % 61u) == 0u;
+                const int64_t vbT0 = sampleVbTiming ? NowQpc() : 0;
                 const bool vbOk = g_vbPool.AcquireAndUpload(target, glUsage, size, data, false, bufId);
-                const int64_t vbT1 = NowQpc();
-                if (g_qpcToUs > 0.0) {
-                    const double vbUsD = (vbT1 > vbT0) ? (static_cast<double>(vbT1 - vbT0) * g_qpcToUs) : 0.0;
-                    const uint64_t vbUs = static_cast<uint64_t>(std::min(vbUsD, 60000000.0));
-                    if (vbUs > 0u) g_xrayVbPoolUs.fetch_add(vbUs, std::memory_order_relaxed);
-                    g_xrayVbPoolCalls.fetch_add(1u, std::memory_order_relaxed);
+                if (vbT0 != 0) {
+                    const int64_t vbT1 = NowQpc();
+                    if (g_qpcToUs > 0.0 && vbT1 > vbT0) {
+                        const double vbUsD = static_cast<double>(vbT1 - vbT0) * g_qpcToUs * 61.0;
+                        const uint64_t vbUs = static_cast<uint64_t>(std::min(vbUsD, 60000000.0));
+                        if (vbUs > 0u) g_xrayVbPoolUs.fetch_add(vbUs, std::memory_order_relaxed);
+                    }
                 }
                 if (vbOk) {
                     tl_spriteBatcher.OnBindBuffer(target, bufId);
@@ -22647,7 +22881,8 @@ DWORD WINAPI WorkerProc(LPVOID) {
                 auto fr = [](FR r) { return InterlockedCompareExchange64(&g_sbFlReason[static_cast<size_t>(r)], 0, 0); };
                 auto ufr = [](FR r) { return InterlockedCompareExchange64(&g_uiFlReason[static_cast<size_t>(r)], 0, 0); };
                 auto sc = [](StateFlushCause c) { return InterlockedCompareExchange64(&g_sbStateCause[static_cast<size_t>(c)], 0, 0); };
-                LogMsg("[PerfSnap] avg=%.0f 1%%L=%.0f p99=%.1fms | busy=%.2fms (lua=%.2f net=%.2f gc=%.2f world=%.2f[anim=%.2f(mt=%.2f inl=%.2f) ents=%u bones=%u] post=%.2f) | loop=(wLua=%.2f eWall=%.2f eUpd=%.2f ePost=%.2f cRnd=%.2f ui=%.2f snd=%.2f) | rt=%.2fms gpu=%.2fms swap=%.2fms | shDef=%u shCoal=%u shUnb=%u shReuse=%llu wx=(lm=%.2f shR=%.2f shU=%.2f sb=%.2f/%.2f unb=%.2f[%u p%u:%u]) | sbatch=%.1f%%(avg=%.1f fl:o=%lld p=%lld u4=%lld u3=%lld um=%lld uo=%lld st=%lld[bl=%lld dp=%lld cp=%lld sn=%lld po=%lld vp=%lld ti=%lld ot=%lld] tx=%lld fu=%lld end=%lld byp=%lld) | uibatch=%.1f%%(avg=%.1f %lld->%lld skp=%lld byp=%lld rb=%lld fl:p=%lld st=%lld tx=%lld u=%lld bp=%lld fu=%lld) | elastic(p=%u w=%u/%u gpu=%d btex=%u gdr=%llu)",
+                auto uisc = [](hs_ui_batch::UiStateFlushCause c) { return InterlockedCompareExchange64(&g_uiStateCause[static_cast<size_t>(c)], 0, 0); };
+                LogMsg("[PerfSnap] avg=%.0f 1%%L=%.0f p99=%.1fms | busy=%.2fms (lua=%.2f net=%.2f gc=%.2f world=%.2f[anim=%.2f(mt=%.2f inl=%.2f) ents=%u bones=%u] post=%.2f) | loop=(wLua=%.2f eWall=%.2f eUpd=%.2f ePost=%.2f cRnd=%.2f ui=%.2f snd=%.2f) | rt=%.2fms gpu=%.2fms swap=%.2fms | shDef=%u shCoal=%u shUnb=%u reused=%d shReuse=%llu wx=(lm=%.2f shBatF=%.2f shUnbF=%.2f shImm=%.2f sb=%.2f/%.2f unb=%.2f[%u p%u:%u]) | sbatch=%.1f%%(avg=%.1f fl:o=%lld p=%lld u4=%lld u3=%lld um=%lld uo=%lld st=%lld[bl=%lld dp=%lld cp=%lld sn=%lld po=%lld vp=%lld ti=%lld ot=%lld] tx=%lld fu=%lld end=%lld byp=%lld) | uibatch=%.1f%%(avg=%.1f %lld->%lld skp=%lld byp=%lld rb=%lld fl:p=%lld st=%lld[bl=%lld dp=%lld cp=%lld sc=%lld sn=%lld po=%lld ti=%lld ot=%lld] tx=%lld u=%lld bp=%lld fu=%lld) | strict=%d ver=%d en=%d prog=%u stencilDirectBypass=%lld canaryReject3=%lld otherReject=%lld prepareFallback=%lld originalDraw=%lld | elastic(p=%u w=%u/%u gpu=%d btex=%u gdr=%llu)",
                        avgFps, low1Fps, p99Ms,
                        static_cast<double>(g_emaFrameBusyUs.load(std::memory_order_relaxed)) * 0.001,
                        static_cast<double>(g_emaLuaUs.load(std::memory_order_relaxed)) * 0.001,
@@ -22673,11 +22908,13 @@ DWORD WINAPI WorkerProc(LPVOID) {
                        g_worldShadowDeferredBatches.load(std::memory_order_relaxed),
                        g_worldShadowCoalescedDraws.load(std::memory_order_relaxed),
                        g_lastWxShUnbCnt.load(std::memory_order_relaxed),
+                        g_worldShadowReusedCurrent.load(std::memory_order_relaxed) ? 1 : 0,
                        static_cast<unsigned long long>(g_worldShadowReuseSkips.load(std::memory_order_relaxed)),
                        static_cast<double>(g_emaWxLmUs.load(std::memory_order_relaxed)) * 0.001,
                        static_cast<double>(g_emaWxShReplayUs.load(std::memory_order_relaxed)) * 0.001,
                        static_cast<double>(g_emaWxShUnbUs.load(std::memory_order_relaxed)) * 0.001,
-                       static_cast<double>(g_emaWxSbTryUs.load(std::memory_order_relaxed)) * 0.001,
+                       static_cast<double>(g_emaWxShImmUs.load(std::memory_order_relaxed)) * 0.001,
+                        static_cast<double>(g_emaWxSbTryUs.load(std::memory_order_relaxed)) * 0.001,
                        static_cast<double>(g_emaWxSbFlushUs.load(std::memory_order_relaxed)) * 0.001,
                        static_cast<double>(g_emaWxUnbDrawUs.load(std::memory_order_relaxed)) * 0.001,
                        g_lastWxUnbDrawCnt.load(std::memory_order_relaxed),
@@ -22691,9 +22928,22 @@ DWORD WINAPI WorkerProc(LPVOID) {
                        sc(StateFlushCause::TexImg), sc(StateFlushCause::Other),
                        fr(FR::Tex), fr(FR::Full), fr(FR::End), fr(FR::Bypass),
                        uiPct, uiAvg, uiBat, uiFlu, uiSkp, uiByp, uiRb,
-                       ufr(FR::Prog), ufr(FR::State), ufr(FR::Tex),
+                                               ufr(FR::Prog), ufr(FR::State), uisc(hs_ui_batch::UiStateFlushCause::Blend),
+                        uisc(hs_ui_batch::UiStateFlushCause::Depth), uisc(hs_ui_batch::UiStateFlushCause::Cap),
+                        uisc(hs_ui_batch::UiStateFlushCause::Scissor), uisc(hs_ui_batch::UiStateFlushCause::Stencil),
+                        uisc(hs_ui_batch::UiStateFlushCause::PolyOff), uisc(hs_ui_batch::UiStateFlushCause::TexImg),
+                        uisc(hs_ui_batch::UiStateFlushCause::Other), ufr(FR::Tex),
                        ufr(FR::Uni3) + ufr(FR::Uni4) + ufr(FR::UniMat) + ufr(FR::UniOther),
                        ufr(FR::Bypass), ufr(FR::Full),
+                        g_sbStrictCurrent.load(std::memory_order_relaxed) ? 1 : 0,
+                        g_sbVerifiedCurrent.load(std::memory_order_relaxed) ? 1 : 0,
+                        g_sbEnabledCurrent.load(std::memory_order_relaxed) ? 1 : 0,
+                        g_sbProgramCurrent.load(std::memory_order_relaxed),
+                        static_cast<LONG64>(g_sbStencilBypassDraws.load(std::memory_order_relaxed)),
+                        InterlockedCompareExchange64(&g_sbCanaryReject3Draws, 0, 0),
+                        InterlockedCompareExchange64(&g_sbOtherRejectDraws, 0, 0),
+                        InterlockedCompareExchange64(&g_sbPrepareFallbackDraws, 0, 0),
+                        InterlockedCompareExchange64(&g_sbOriginalDrawCalls, 0, 0),
                        static_cast<unsigned>(g_elasticPressureLevel.load(std::memory_order_relaxed)),
                        static_cast<unsigned>(GetMtSkeletalPool().LastActiveWorkers()),
                        static_cast<unsigned>(GetMtSkeletalPool().NumShards()),
@@ -22773,12 +23023,18 @@ DWORD WINAPI WorkerProc(LPVOID) {
                     const uint64_t rfRsu = g_waterReflReuseFrames.load(std::memory_order_relaxed);
                     const double shRebPct = (shReb + shRsu) > 0ULL ? (100.0 * static_cast<double>(shReb) / static_cast<double>(shReb + shRsu)) : 0.0;
                     const double rfRebPct = (rfReb + rfRsu) > 0ULL ? (100.0 * static_cast<double>(rfReb) / static_cast<double>(rfReb + rfRsu)) : 0.0;
-                    LogMsg("[WORLD3D_XRAY] shRes=%u shComp=%.2fms shUnb=%.2fms(draws=%u,def=%u) shReb=%.1f%%(%llu/%llu) | reflUnb=%.2fms(draws=%u) reflReb=%.1f%%(%llu/%llu)",
+                    LogMsg("[WORLD3D_XRAY] shRes=%u shComp=%.2fms shBatF=%.2fms shUnbF=%.2fms shImm=%.2fms(draws=%u,def=%u,q=%u,mask=%.2fus,pass=%llu/%llu) shReb=%.1f%%(%llu/%llu) | reflUnb=%.2fms(draws=%u) reflReb=%.1f%%(%llu/%llu)",
                            g_worldShadowRes.load(std::memory_order_relaxed),
                            static_cast<double>(g_emaWxShCompUs.load(std::memory_order_relaxed)) * 0.001,
+                            static_cast<double>(g_emaWxShReplayUs.load(std::memory_order_relaxed)) * 0.001,
                            static_cast<double>(g_emaWxShUnbUs.load(std::memory_order_relaxed)) * 0.001,
+                           static_cast<double>(g_emaWxShImmUs.load(std::memory_order_relaxed)) * 0.001,
                            g_worldShadowUnbatchedDraws.load(std::memory_order_relaxed),
                            g_worldShadowDeferredUnbDraws.load(std::memory_order_relaxed),
+                            g_lastWxShUnbQueue.load(std::memory_order_relaxed),
+                            static_cast<double>(g_lastWxShMaskUs.load(std::memory_order_relaxed)) * 0.001,
+                            static_cast<unsigned long long>(g_lastWxShPassScans.load(std::memory_order_relaxed)),
+                            static_cast<unsigned long long>(g_lastWxShPassHits.load(std::memory_order_relaxed)),
                            shRebPct, static_cast<unsigned long long>(shReb), static_cast<unsigned long long>(shReb + shRsu),
                            static_cast<double>(g_emaWxReflUnbUs.load(std::memory_order_relaxed)) * 0.001,
                            g_waterReflDraws.load(std::memory_order_relaxed),
