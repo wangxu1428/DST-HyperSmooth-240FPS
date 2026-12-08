@@ -485,22 +485,122 @@ inline bool HasUnsafeFragmentDiscards(const std::vector<std::string>& tokens, co
     return discardCount != static_cast<size_t>(fogDiscard) + static_cast<size_t>(alphaDiscard);
 }
 
+inline bool IsKnownExcludedAnimMacro(const std::string& tok) {
+    return tok == "SKINNED" || tok == "FADE_OUT" || tok == "HAUNT" ||
+           tok == "HOLO" || tok == "UI_HOLO" || tok == "UI_CC" || tok == "BLOOM";
+}
+
+inline bool IsKnownFalseAnimPpExpr(const std::string& directive, const std::string& rest) {
+    const auto toks = ShaderTokens(rest);
+    if (toks.empty()) return false;
+    if (directive == "ifdef") {
+        return toks.size() == 1u && IsKnownExcludedAnimMacro(toks[0]);
+    }
+    if (directive != "if") return false;
+    size_t i = 0u;
+    while (i < toks.size()) {
+        if (toks[i] != "defined") return false;
+        ++i;
+        bool hasParen = false;
+        if (i < toks.size() && toks[i] == "(") {
+            hasParen = true;
+            ++i;
+        }
+        if (i >= toks.size() || !IsKnownExcludedAnimMacro(toks[i])) return false;
+        ++i;
+        if (hasParen) {
+            if (i >= toks.size() || toks[i] != ")") return false;
+            ++i;
+        }
+        if (i < toks.size()) {
+            if (i + 1u < toks.size() && toks[i] == "|" && toks[i + 1u] == "|") {
+                i += 2u;
+                if (i >= toks.size()) return false;
+            } else {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline std::string StripInactiveAnimPreprocessorBranches(const std::string& src) {
+    struct PpFrame {
+        bool parentActive;
+        bool active;
+    };
+    std::vector<PpFrame> stack;
+    std::string out;
+    out.reserve(src.size());
+    bool inBlockComment = false;
+    size_t pos = 0u;
+    while (pos < src.size()) {
+        size_t nl = src.find('\n', pos);
+        const size_t lineEnd = (nl == std::string::npos) ? src.size() : nl;
+        const std::string line = src.substr(pos, lineEnd - pos);
+        pos = (nl == std::string::npos) ? src.size() : (nl + 1u);
+
+        const bool curActive = stack.empty() ? true : stack.back().active;
+        size_t first = 0u;
+        while (first < line.size() && (line[first] == ' ' || line[first] == '\t' || line[first] == '\r')) ++first;
+        if (!inBlockComment && first < line.size() && line[first] == '#') {
+            size_t p = first + 1u;
+            while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+            const size_t kwStart = p;
+            while (p < line.size() && (std::isalnum(static_cast<unsigned char>(line[p])) || line[p] == '_')) ++p;
+            const std::string kw = line.substr(kwStart, p - kwStart);
+            const std::string rest = line.substr(p);
+            if (kw == "if" || kw == "ifdef") {
+                const bool knownFalse = IsKnownFalseAnimPpExpr(kw, rest);
+                stack.push_back({ curActive, curActive && !knownFalse });
+            } else if (kw == "ifndef") {
+                stack.push_back({ curActive, curActive });
+            } else if (kw == "else" || kw == "elif") {
+                if (!stack.empty()) {
+                    stack.back().active = stack.back().parentActive;
+                }
+            } else if (kw == "endif") {
+                if (!stack.empty()) stack.pop_back();
+            }
+            continue;
+        }
+        // Track multi-line block comments on non-directive lines so `#if` inside `/* ... */` is ignored.
+        for (size_t i = 0u; i < line.size(); ++i) {
+            const char c = line[i];
+            const char n = (i + 1u < line.size()) ? line[i + 1u] : '\0';
+            if (inBlockComment) {
+                if (c == '*' && n == '/') { inBlockComment = false; ++i; }
+            } else {
+                if (c == '/' && n == '/') break;
+                if (c == '/' && n == '*') { inBlockComment = true; ++i; }
+            }
+        }
+        if (curActive) {
+            out += line;
+            out.push_back('\n');
+        }
+    }
+    return out;
+}
+
 inline bool TransformAnimBatchShaderSource(const std::string& src, std::string& outSrc, const char*& outTag,
                                            bool allow16Slots = false, bool allowGpuDriven = false) {
     if (src.find("HS_BATCH_ACTIVE") != std::string::npos) {
         return false; // already transformed
-    }
-    const auto shaderTokens = ShaderTokens(src);
-    if (src.find("gl_FragColor") != std::string::npos &&
-        (HasUnsafeSamplerDeclarations(shaderTokens) ||
-         HasUnsafeFragmentDiscards(shaderTokens, CompactShaderTokens(src)))) {
-        return false; // custom texture inputs or unmodeled fragment discard are not batch-safe
     }
     if (HasDefineLine(src, "SKINNED") || HasDefineLine(src, "FADE_OUT") ||
         HasDefineLine(src, "HAUNT") || HasDefineLine(src, "HOLO") ||
         HasDefineLine(src, "UI_HOLO") || HasDefineLine(src, "UI_CC") ||
         HasDefineLine(src, "BLOOM")) {
         return false;
+    }
+    if (src.find("gl_FragColor") != std::string::npos) {
+        const std::string activeSrc = StripInactiveAnimPreprocessorBranches(src);
+        const auto shaderTokens = ShaderTokens(activeSrc);
+        if (HasUnsafeSamplerDeclarations(shaderTokens) ||
+            HasUnsafeFragmentDiscards(shaderTokens, CompactShaderTokens(activeSrc))) {
+            return false; // custom texture inputs or unmodeled fragment discard are not batch-safe
+        }
     }
 
     static constexpr const char* kGpuVersionHeader =

@@ -2535,6 +2535,55 @@ int main() {
         CHECK(!TransformAnimBatchShaderSource(unsafeSamplerList, dummyOut, tag));
         CHECK(!TransformAnimBatchShaderSource(unsafePrecisionSampler, dummyOut, tag));
         CHECK(!TransformAnimBatchShaderSource(unsafeDiscard, dummyOut, tag));
+        // Real DST anim.ps structure: #if defined( FADE_OUT ) around ALPHA_TEST + inactive FADE_OUT/HOLO/HAUNT discard branches.
+        const std::string realDstAnimPs =
+            "#if defined( GL_ES )\nprecision highp float;\n#endif\n"
+            "#if defined( TRIPLE_ATLAS )\nuniform sampler2D SAMPLER[6];\n#else\nuniform sampler2D SAMPLER[5];\n#endif\n"
+            "uniform mat4 COLOUR_XFORM;\nuniform vec3 FLOAT_PARAMS;\nuniform vec4 OCEAN_BLEND_PARAMS;\nuniform vec3 PARAMS;\n"
+            "#define ALPHA_TEST PARAMS.x\n#define LIGHT_OVERRIDE PARAMS.y\n#define BLOOM_TOGGLE PARAMS.z\n"
+            "varying vec3 PS_TEXCOORD;\nvarying vec3 PS_POS;\n"
+            "vec3 CalculateLightingContribution(){ return vec3(1.0); }\n"
+            "void main() {\n"
+            "    vec4 colour;\n"
+            "#if defined( TRIPLE_ATLAS )\n"
+            "    if( PS_TEXCOORD.z < 0.5 ) { colour.rgba = texture2D( SAMPLER[0], PS_TEXCOORD.xy ); }\n"
+            "    else { colour.rgba = texture2D( SAMPLER[1], PS_TEXCOORD.xy ); }\n"
+            "#else\n"
+            "    if( PS_TEXCOORD.z < 0.5 ) { colour.rgba = texture2D( SAMPLER[0], PS_TEXCOORD.xy ); }\n"
+            "    else { colour.rgba = texture2D( SAMPLER[1], PS_TEXCOORD.xy ); }\n"
+            "#endif\n"
+            "    if (BLOOM_TOGGLE == 1.0) { gl_FragColor.rgba = vec4(0, 0, 0, colour.a); return; }\n"
+            "    if(FLOAT_PARAMS.y > 0.0)\n    {\n        if(PS_POS.y < FLOAT_PARAMS.x)\n        {\n            discard;\n        }\n    }\n"
+            "#if defined ( FADE_OUT )\n"
+            "    if (colour.a >= ALPHA_TEST)\n"
+            "#else\n"
+            "    if (ALPHA_TEST > 0.0)\n    {\n        if (colour.a >= ALPHA_TEST)\n        {\n            gl_FragColor = colour.rgba;\n        }\n        else\n        {\n            discard;\n        }\n    }\n    else\n"
+            "#endif\n"
+            "    {\n"
+            "        gl_FragColor.rgba = colour.rgba * COLOUR_XFORM;\n"
+            "#if defined( FADE_OUT )\n"
+            "        #if defined( HOLO )\n"
+            "            if (PS_POS.y < 0.0) { discard; }\n"
+            "        #endif\n"
+            "#endif\n"
+            "        vec3 world_tint = vec3(1.0);\n"
+            "        gl_FragColor.rgb = mix(gl_FragColor.rgb, gl_FragColor.rgb * world_tint.rgb, OCEAN_BLEND_PARAMS.x);\n"
+            "        vec3 light = CalculateLightingContribution();\n"
+            "        gl_FragColor.rgb *= max( light.rgb, vec3( LIGHT_OVERRIDE, LIGHT_OVERRIDE, LIGHT_OVERRIDE ) );\n"
+            "    }\n"
+            "#if defined ( FADE_OUT )\n    else\n    {\n        discard;\n    }\n#endif\n"
+            "}\n";
+        std::string realPsOut;
+        CHECK(TransformAnimBatchShaderSource(realDstAnimPs, realPsOut, tag, true, true) && std::strcmp(tag, "ANIM_BATCH_FS") == 0);
+        CHECK(!TransformAnimBatchShaderSource(realPsOut, dummyOut, tag, true, true));
+        CHECK(realPsOut.find("#version 430 compatibility") != std::string::npos);
+        CHECK(realPsOut.find("HS_V_BTEX") != std::string::npos);
+        // Active extra discard inside real DST anim.ps must still be rejected fail-closed!
+        std::string realPsBadDiscard = realDstAnimPs;
+        const size_t posTint = realPsBadDiscard.find("vec3 world_tint");
+        CHECK(posTint != std::string::npos);
+        realPsBadDiscard.insert(posTint, "if (colour.r < 0.05) { discard; }\n");
+        CHECK(!TransformAnimBatchShaderSource(realPsBadDiscard, dummyOut, tag, true, true));
         // Verify HS_BATCH_ACTIVE decl is placed AFTER `#endif` of `#if defined( GL_ES )`!
         const size_t endifPos = psOut.find("#endif");
         const size_t declPos  = psOut.find("uniform float HS_BATCH_ACTIVE;");
