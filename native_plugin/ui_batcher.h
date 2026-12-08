@@ -229,67 +229,76 @@ struct UiBatchStats {
     int64_t flReason[static_cast<size_t>(hs_sprite_batch::FlushReason::Count)] = {};
 };
 
+// Compact only for conservative token-presence checks; shader text itself is never rewritten.
+inline std::string CompactUiShaderTokens(const std::string& src) {
+    std::string out;
+    out.reserve(src.size());
+    bool lineComment = false, blockComment = false;
+    for (size_t i = 0; i < src.size(); ++i) {
+        const char c = src[i];
+        const char n = (i + 1u < src.size()) ? src[i + 1u] : '\0';
+        if (lineComment) { if (c == '\n') lineComment = false; continue; }
+        if (blockComment) { if (c == '*' && n == '/') { blockComment = false; ++i; } continue; }
+        if (c == '/' && n == '/') { lineComment = true; ++i; continue; }
+        if (c == '/' && n == '*') { blockComment = true; ++i; continue; }
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') out.push_back(c);
+    }
+    return out;
+}
+
+inline bool UiShaderHas(const std::string& compactSrc, const char* tokenText) {
+    return compactSrc.find(CompactUiShaderTokens(tokenText)) != std::string::npos;
+}
+
 // Pure read-only classifier for DST's vanilla UI & Font GLSL shaders
 inline UiShaderTag ClassifyUiShaderSource(const std::string& src) noexcept {
-    // Vertex shaders
-    if (src.find("gl_Position") != std::string::npos) {
-        if (src.find("uniform mat4 MatrixPVW;") != std::string::npos &&
-            src.find("attribute vec3 POSITION;") != std::string::npos &&
-            src.find("attribute vec2 TEXCOORD0;") != std::string::npos &&
-            src.find("attribute vec4 DIFFUSE;") != std::string::npos &&
-            src.find("gl_Position = MatrixPVW * vec4( POSITION.xyz, 1.0 );") != std::string::npos &&
-            src.find("ALPHA_RANGE") == std::string::npos) {
-            return UiShaderTag::UiVs;
-        }
-        if (src.find("uniform mat4 MatrixP;") != std::string::npos &&
-            src.find("uniform mat4 MatrixV;") != std::string::npos &&
-            src.find("uniform mat4 MatrixW;") != std::string::npos &&
-            src.find("attribute vec3 POSITION;") != std::string::npos &&
-            src.find("attribute vec4 DIFFUSE;") != std::string::npos &&
-            src.find("attribute vec2 TEXCOORD0;") != std::string::npos &&
-            src.find("attribute vec4 TEXCOORD1;") != std::string::npos &&
-            src.find("mat4 mtxPVW = MatrixP * MatrixV * MatrixW;") != std::string::npos) {
-            return UiShaderTag::FontVs;
-        }
+    const std::string compact = CompactUiShaderTokens(src);
+    // Custom discard and additional sampler declarations can alter coverage/order semantics.
+    if (compact.find("discard;") != std::string::npos) return UiShaderTag::None;
+    size_t samplerCount = 0u, samplerPos = 0u;
+    while ((samplerPos = compact.find("sampler2D", samplerPos)) != std::string::npos) {
+        ++samplerCount;
+        samplerPos += 9u;
+    }
+    if (samplerCount > 1u) return UiShaderTag::None;
+    if (compact.find("gl_Position") != std::string::npos) {
+        if (UiShaderHas(compact, "uniform mat4 MatrixPVW;") &&
+            UiShaderHas(compact, "attribute vec3 POSITION;") &&
+            UiShaderHas(compact, "attribute vec2 TEXCOORD0;") &&
+            UiShaderHas(compact, "attribute vec4 DIFFUSE;") &&
+            UiShaderHas(compact, "gl_Position = MatrixPVW * vec4( POSITION.xyz, 1.0 );") &&
+            compact.find("ALPHA_RANGE") == std::string::npos) return UiShaderTag::UiVs;
+        if (UiShaderHas(compact, "uniform mat4 MatrixP;") &&
+            UiShaderHas(compact, "uniform mat4 MatrixV;") &&
+            UiShaderHas(compact, "uniform mat4 MatrixW;") &&
+            UiShaderHas(compact, "attribute vec3 POSITION;") &&
+            UiShaderHas(compact, "attribute vec4 DIFFUSE;") &&
+            UiShaderHas(compact, "attribute vec2 TEXCOORD0;") &&
+            UiShaderHas(compact, "attribute vec4 TEXCOORD1;") &&
+            UiShaderHas(compact, "mat4 mtxPVW = MatrixP * MatrixV * MatrixW;")) return UiShaderTag::FontVs;
         return UiShaderTag::None;
     }
-
-    // Fragment shaders
-    if (src.find("gl_FragColor") == std::string::npos ||
-        src.find("uniform sampler2D SAMPLER[1];") == std::string::npos) {
-        return UiShaderTag::None;
-    }
-    if (src.find("ALPHA_RANGE") != std::string::npos ||
-        src.find("LIGHTMAP") != std::string::npos ||
-        src.find("OCEAN_BLEND_PARAMS") != std::string::npos ||
-        src.find("POS2D_UV") != std::string::npos) {
-        return UiShaderTag::None;
-    }
-    if (src.find("float val = dot(pixel, PS_TEXCOORD1);") != std::string::npos &&
-        src.find("float glyph = val > 0.5 ? 2.0*val-1.0 : 0.0;") != std::string::npos) {
-        return UiShaderTag::FontPackedOutlineFs;
-    }
-    if (src.find("float glyph = dot(pixel, PS_TEXCOORD1);") != std::string::npos &&
-        src.find("gl_FragColor = vec4(glyph, glyph, glyph, glyph) * PS_COLOUR;") != std::string::npos) {
-        return UiShaderTag::FontPackedFs;
-    }
-    if (src.find("varying vec4 PS_TEXCOORD1;") != std::string::npos &&
-        src.find("gl_FragColor = texture2D( SAMPLER[0], PS_TEXCOORD ) * PS_COLOUR;") != std::string::npos &&
-        src.find("dot(") == std::string::npos) {
-        return UiShaderTag::FontBasicFs;
-    }
-    if (src.find("uniform mat4 COLOUR_XFORM;") != std::string::npos &&
-        src.find("colour.rgba = colour.rgba * COLOUR_XFORM;") != std::string::npos &&
-        src.find("colour.rgba *= PS_COLOUR.rgba;") != std::string::npos) {
-        return UiShaderTag::UiCTransformFs;
-    }
-    if (src.find("varying vec2 PS_TEXCOORD;") != std::string::npos &&
-        src.find("varying vec4 PS_COLOUR;") != std::string::npos &&
-        src.find("colour.rgba *= PS_COLOUR.rgba;") != std::string::npos &&
-        src.find("COLOUR_XFORM") == std::string::npos &&
-        src.find("PS_TEXCOORD1") == std::string::npos) {
-        return UiShaderTag::UiBasicFs;
-    }
+    if (compact.find("gl_FragColor") == std::string::npos ||
+        !UiShaderHas(compact, "uniform sampler2D SAMPLER[1];")) return UiShaderTag::None;
+    if (compact.find("ALPHA_RANGE") != std::string::npos ||
+        compact.find("LIGHTMAP") != std::string::npos ||
+        compact.find("OCEAN_BLEND_PARAMS") != std::string::npos ||
+        compact.find("POS2D_UV") != std::string::npos) return UiShaderTag::None;
+    if (UiShaderHas(compact, "float val = dot(pixel, PS_TEXCOORD1);") &&
+        UiShaderHas(compact, "float glyph = val > 0.5 ? 2.0*val-1.0 : 0.0;")) return UiShaderTag::FontPackedOutlineFs;
+    if (UiShaderHas(compact, "float glyph = dot(pixel, PS_TEXCOORD1);") &&
+        UiShaderHas(compact, "gl_FragColor = vec4(glyph, glyph, glyph, glyph) * PS_COLOUR;")) return UiShaderTag::FontPackedFs;
+    if (UiShaderHas(compact, "varying vec4 PS_TEXCOORD1;") &&
+        UiShaderHas(compact, "gl_FragColor = texture2D( SAMPLER[0], PS_TEXCOORD ) * PS_COLOUR;") &&
+        compact.find("dot(") == std::string::npos) return UiShaderTag::FontBasicFs;
+    if (UiShaderHas(compact, "uniform mat4 COLOUR_XFORM;") &&
+        UiShaderHas(compact, "colour.rgba = colour.rgba * COLOUR_XFORM;") &&
+        UiShaderHas(compact, "colour.rgba *= PS_COLOUR.rgba;")) return UiShaderTag::UiCTransformFs;
+    if (UiShaderHas(compact, "varying vec2 PS_TEXCOORD;") &&
+        UiShaderHas(compact, "varying vec4 PS_COLOUR;") &&
+        UiShaderHas(compact, "colour.rgba *= PS_COLOUR.rgba;") &&
+        compact.find("COLOUR_XFORM") == std::string::npos &&
+        compact.find("PS_TEXCOORD1") == std::string::npos) return UiShaderTag::UiBasicFs;
     return UiShaderTag::None;
 }
 

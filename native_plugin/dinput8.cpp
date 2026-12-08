@@ -981,6 +981,7 @@ std::atomic<uint64_t> g_pboTexBytes{0ULL};
 std::atomic<uint64_t> g_pboTexOverflows{0ULL};
 std::atomic<uint64_t> g_pboTexTimeouts{0ULL};
 std::atomic<uint64_t> g_pboTexSlotSkips{0ULL};
+std::atomic<bool>     g_optPboUploadDiag{false};
 std::atomic<uint64_t> g_glErrSkipped{0ULL};
 std::atomic<uint64_t> g_fboChkSkipped{0ULL};
 std::atomic<uint64_t> g_fboChkDriverCalls{0ULL};
@@ -1150,6 +1151,10 @@ std::atomic<uint32_t> g_lastPostProcUs{0};
 std::atomic<uint32_t> g_frameUnzUs{0};
 std::atomic<uint32_t> g_frameShaderUs{0};
 std::atomic<uint32_t> g_frameLuaUs{0};
+std::atomic<uint64_t> g_luaUpdateCallsTotal{0};
+std::atomic<uint64_t> g_luaUpdateUsTotal{0};
+std::atomic<DWORD> g_luaGcThreadId{0u};
+std::atomic<int64_t> g_lastHitchQpc{0};
 std::atomic<uint32_t> g_frameNetUs{0};
 std::atomic<uint32_t> g_frameGcUs{0};
 std::atomic<uint32_t> g_frameGcFull{0};
@@ -4308,10 +4313,12 @@ extern "C" void FastSmoothCollectGarbage(uint8_t* sim) {
     if (!sim || !g_luaGc || !g_setGcBudget) return;
     void* L = *reinterpret_cast<void**>(sim + 0xB0);
     if (!L) return;
+    const DWORD luaThreadId = g_luaGcThreadId.load(std::memory_order_acquire);
+    if (luaThreadId == 0u || luaThreadId != GetCurrentThreadId()) return;
 
     static thread_local int64_t tl_lastGcQpc = 0;
-    static thread_local int tl_gcDeferred = 0;
-    static thread_local int tl_heavyStreak = 0;
+    static thread_local int64_t tl_lastHardFullQpc = 0;
+    static thread_local int tl_liveFloorKB = -1;
     const int64_t nowQpc = NowQpc();
     float actualDt = 1.0f / 60.0f;
     if (tl_lastGcQpc != 0 && g_qpcInvFreq > 0.0) {
@@ -4337,29 +4344,23 @@ extern "C" void FastSmoothCollectGarbage(uint8_t* sim) {
         return next;
     };
 
-    // 1. Emergency-only STW safety floor ALWAYS executes first (never bypassed by deferral)
-    bool ranEmergencyFull = false;
+    // Incremental debt pacing: raise the per-step budget smoothly as allocations exceed the live floor.
     int memKB = g_luaGc(L, 3 /*LUA_GCCOUNT*/, 0);
     g_lastGcKb.store(memKB, std::memory_order_relaxed);
     int32_t* pThresh = reinterpret_cast<int32_t*>(sim + 0x24C);
-    if (*pThresh <= 0) {
-        *pThresh = computeFloor(memKB);
-    } else if (memKB > *pThresh) {
-        g_luaGc(L, 2 /*LUA_GCCOLLECT*/, 0);
-        int afterKB = g_luaGc(L, 3 /*LUA_GCCOUNT*/, 0);
-        *pThresh = computeFloor(afterKB);
-        g_lastGcKb.store(afterKB, std::memory_order_relaxed);
-        InterlockedIncrement64(&g_gcEmergencyFulls);
-        g_frameGcFull.store(1, std::memory_order_relaxed);
-        ranEmergencyFull = true;
-    }
+    if (*pThresh <= 0) *pThresh = computeFloor(memKB);
+    if (tl_liveFloorKB < 0) tl_liveFloorKB = memKB;
+    const int liveFloorKB = tl_liveFloorKB;
+    const int64_t debtKB = std::max<int64_t>(0, static_cast<int64_t>(memKB) - liveFloorKB);
 
-    // 2. Real-dt base budget (~8.5% frame-time, [0.30ms, 0.80ms])
     float budgetSec = actualDt * 0.085f;
     if (budgetSec < 0.00030f) budgetSec = 0.00030f;
     if (budgetSec > 0.00080f) budgetSec = 0.00080f;
+    const int64_t debtScaleKB = std::max<int64_t>(256, static_cast<int64_t>(gcMinKb));
+    const double debtRatio = static_cast<double>(debtKB) / static_cast<double>(debtKB + debtScaleKB);
+    budgetSec = static_cast<float>(static_cast<double>(budgetSec) * (1.0 + 1.5 * debtRatio));
+    if (budgetSec > 0.00120f) budgetSec = 0.00120f;
 
-    // 3. Heartbeat-Dodging (isolated ticks) + Swarm-Flat Micro-Slicing (sustained FPS dips)
     const LONG curFps = g_currentFps.load(std::memory_order_relaxed);
     const int64_t frameStart = g_frameStartQpc.load(std::memory_order_acquire);
     if (frameStart > 0 && nowQpc >= frameStart) {
@@ -4367,65 +4368,68 @@ extern "C" void FastSmoothCollectGarbage(uint8_t* sim) {
         const double workUs = static_cast<double>(nowQpc - frameStart) * g_qpcToUs;
         const uint32_t frameLuaUs = g_frameLuaUs.load(std::memory_order_relaxed);
         if (workUs > targetUs * 0.55 || frameLuaUs >= 2500u) {
-            const int maxDefer = std::max(1, g_tierGcMaxDefer.load(std::memory_order_relaxed));
-            if (tl_heavyStreak == 0 && tl_gcDeferred < maxDefer) {
-                // Isolated heavy 30Hz/60Hz SimTick frame inside smooth 240Hz -> defer once to idle frame!
-                ++tl_heavyStreak;
-                ++tl_gcDeferred;
-                InterlockedIncrement64(&g_gcDeferredCount);
-                const uint32_t earlyUs = ranEmergencyFull
-                    ? static_cast<uint32_t>(std::clamp(static_cast<double>(NowQpc() - nowQpc) * g_qpcToUs, 0.0, 60000000.0))
-                    : 0u;
-                g_lastGcUs.store(earlyUs, std::memory_order_relaxed);
-                if (earlyUs > 0) g_frameGcUs.fetch_add(earlyUs, std::memory_order_relaxed);
-                return;
-            }
-            // Sustained busy / Boss Swarm dip (e.g. 240->150 FPS): NEVER sawtooth defer->0.90ms!
-            // Run a flat, ultra-smooth micro-slice every frame so frame-time stays level.
-            if (tl_heavyStreak < 16) ++tl_heavyStreak;
-            tl_gcDeferred = 0;
             const float busyShort = g_tierGcBusyCapShortSec.load(std::memory_order_relaxed);
-            float flatCapSec = (actualDt <= 0.018f) ? std::min(busyShort, 0.00045f) : 0.00055f;
+            const float flatCapSec = (actualDt <= 0.018f) ? std::min(busyShort, 0.00045f) : 0.00055f;
             if (budgetSec > flatCapSec) budgetSec = flatCapSec;
         } else {
-            tl_heavyStreak = 0;
             const double slackUs = targetUs - workUs;
-            if (tl_gcDeferred == 0 && slackUs > 500.0) {
-                // Fit cleanly inside remaining idle slack BEFORE the Frame Pacer sleeps
+            if (slackUs > 500.0) {
                 const double maxSlackSec = (slackUs - 350.0) * 1e-6 * 0.70;
-                if (maxSlackSec < static_cast<double>(budgetSec)) {
+                if (maxSlackSec < static_cast<double>(budgetSec))
                     budgetSec = static_cast<float>(std::max(0.00030, maxSlackSec));
-                }
             }
-            tl_gcDeferred = 0;
         }
-    } else {
-        tl_heavyStreak = 0;
-        tl_gcDeferred = 0;
     }
 
-    // 4. Execute Klei's wall-clock time-budgeted incremental GC step;
-    //    when a full incremental cycle completes (ret == 1), relax *pThresh downward to live set!
+    // Hard OOM guard only at 4 GiB and at most once per minute. Normal pressure always uses LUA_GCSTEP.
+    constexpr int kGcHardLimitKB = 4 * 1024 * 1024;
+    const bool hardFullDue = memKB >= kGcHardLimitKB &&
+        (tl_lastHardFullQpc == 0 || g_qpcFreq <= 0 || nowQpc - tl_lastHardFullQpc >= g_qpcFreq * 60);
+    const int beforeStepKB = memKB;
+    const int64_t stepT0 = NowQpc();
     g_setGcBudget(budgetSec);
-    int cycleDone = g_luaGc(L, 5 /*LUA_GCSTEP*/, 0);
-    if (cycleDone == 1) {
-        int liveKB = g_luaGc(L, 3 /*LUA_GCCOUNT*/, 0);
-        g_lastGcKb.store(liveKB, std::memory_order_relaxed);
-        int relaxed = computeFloor(liveKB);
-        if (relaxed < *pThresh) {
-            *pThresh = relaxed;
-        }
+    const int cycleDone = g_luaGc(L, 5 /*LUA_GCSTEP*/, 0);
+    const int64_t stepT1 = NowQpc();
+    const int afterStepKB = g_luaGc(L, 3 /*LUA_GCCOUNT*/, 0);
+    const uint32_t stepUs = static_cast<uint32_t>(std::clamp(
+        static_cast<double>(stepT1 - stepT0) * g_qpcToUs, 0.0, 60000000.0));
+    const int64_t stepReclaimedKB = static_cast<int64_t>(beforeStepKB) - afterStepKB;
+    int fullUs = 0;
+    int64_t fullReclaimedKB = 0;
+    bool ranEmergencyFull = false;
+    if (hardFullDue) {
+        const int beforeFullKB = afterStepKB;
+        const int64_t fullT0 = NowQpc();
+        g_luaGc(L, 2 /*LUA_GCCOLLECT*/, 0);
+        const int64_t fullT1 = NowQpc();
+        const int afterFullKB = g_luaGc(L, 3 /*LUA_GCCOUNT*/, 0);
+        fullUs = static_cast<int>(std::clamp(static_cast<double>(fullT1 - fullT0) * g_qpcToUs, 0.0, 60000000.0));
+        fullReclaimedKB = static_cast<int64_t>(beforeFullKB) - afterFullKB;
+        memKB = afterFullKB;
+        tl_liveFloorKB = afterFullKB;
+        *pThresh = computeFloor(afterFullKB);
+        tl_lastHardFullQpc = fullT1;
+        InterlockedIncrement64(&g_gcEmergencyFulls);
+        g_frameGcFull.store(1, std::memory_order_relaxed);
+        ranEmergencyFull = true;
+    } else if (cycleDone == 1) {
+        tl_liveFloorKB = afterStepKB;
+        *pThresh = computeFloor(afterStepKB);
     }
-    const uint32_t gcUs = static_cast<uint32_t>(
-        std::clamp(static_cast<double>(NowQpc() - nowQpc) * g_qpcToUs, 0.0, 60000000.0));
+    g_lastGcKb.store(memKB, std::memory_order_relaxed);
+    const uint32_t gcUs = stepUs + static_cast<uint32_t>(fullUs);
+    const bool stepOverBudget = stepUs > static_cast<uint32_t>(budgetSec * 1e6f * 1.5f);
+    const bool fullOverBudget = fullUs > 4000;
     g_lastGcUs.store(gcUs, std::memory_order_relaxed);
     g_frameGcUs.fetch_add(gcUs, std::memory_order_relaxed);
     static std::atomic<uint32_t> s_gcSpikeLogs{0u};
-    if (gcUs >= 4000u && s_gcSpikeLogs.load(std::memory_order_relaxed) < 10u &&
-        s_gcSpikeLogs.fetch_add(1u, std::memory_order_relaxed) < 10u) {
-        LogMsg("[DIAG][GC_SPIKE] gc=%.2fms | memKB=%d thresh=%d budgetUs=%.0f done=%d full=%d",
-               static_cast<double>(gcUs) * 0.001, g_lastGcKb.load(std::memory_order_relaxed),
-               *pThresh, static_cast<double>(budgetSec) * 1e6, cycleDone, ranEmergencyFull ? 1 : 0);
+    if ((stepOverBudget || fullOverBudget || hardFullDue) &&
+        s_gcSpikeLogs.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+        LogMsg("[DIAG][GC_STEP] step=%.2fms reclaimed=%lldKB done=%d debt=%lldKB budgetUs=%.0f stepOver=%d(finalizer_or_uninterruptible); full=%.2fms reclaimed=%lldKB fullOver=%d hard=%d memKB=%d floorKB=%d",
+               static_cast<double>(stepUs) * 0.001, static_cast<long long>(stepReclaimedKB), cycleDone,
+               static_cast<long long>(debtKB), static_cast<double>(budgetSec) * 1e6, stepOverBudget ? 1 : 0,
+               static_cast<double>(fullUs) * 0.001, static_cast<long long>(fullReclaimedKB), fullOverBudget ? 1 : 0,
+               ranEmergencyFull ? 1 : 0, memKB, *pThresh);
     }
 }
 
@@ -5290,6 +5294,7 @@ extern "C" void HookFrameLimiterWait(FrameLimiterObj* fl, uint8_t /*bSleep*/) {
                 }
 
                 if (frameUs > 11000.0) {
+                    g_lastHitchQpc.store(nowQpc, std::memory_order_relaxed);
                     // Tear-free Micro-Spike (>11ms) & Severe-Stall (>=500ms) capture (0 MainThread I/O; WorkerProc logs max 1x/10s)
                     const bool isSevere = (frameUs >= 500000.0);
                     AcquireSRWLockExclusive(&g_hitchLock);
@@ -8373,6 +8378,7 @@ struct ShaderSourceRecord {
     std::string                 baseSafeSource;
     std::string                 preCcCompatSource;
     std::string                 currentSource;
+    int8_t                      baseSafeCompileState = -1; // -1=not attempted, 0=failed, 1=compiled
 };
 static thread_local std::unordered_map<uint32_t, ShaderSourceRecord> tl_shaderSources;
 static thread_local std::unordered_map<uint32_t, std::vector<uint32_t>> tl_progAttachedShaders;
@@ -14295,6 +14301,22 @@ static void WINAPI HookGlPolygonOffset(float factor, float units) {
 }
 
 
+static void RecordPboPathDiag(bool usedPbo, uint32_t internalformat, int32_t width, int32_t height,
+                              uint64_t bytes, uint32_t elapsedUs) noexcept {
+    if (!g_optPboUploadDiag.load(std::memory_order_relaxed)) return;
+    static thread_local uint32_t tl_count = 0u;
+    static std::atomic<uint32_t> s_logs{0u};
+    ++tl_count;
+    if ((tl_count & 31u) != 0u && elapsedUs < 2000u) return;
+    if (s_logs.fetch_add(1u, std::memory_order_relaxed) >= 64u) return;
+    const int64_t lastHitch = g_lastHitchQpc.load(std::memory_order_relaxed);
+    const double hitchAgoMs = (lastHitch > 0 && g_qpcToUs > 0.0)
+        ? static_cast<double>(NowQpc() - lastHitch) * g_qpcToUs * 0.001 : -1.0;
+    LogMsg("[DIAG][PBO_PATH] path=%s bytes=%llu size=%dx%d fmt=0x%X us=%u tid=%lu hitchAgoMs=%.1f",
+           usedPbo ? "pbo" : "sync_fallback", static_cast<unsigned long long>(bytes), width, height,
+           internalformat, elapsedUs, static_cast<unsigned long>(GetCurrentThreadId()), hitchAgoMs);
+}
+
 static void RecordPboUploadDiag(uint32_t internalformat, int32_t width, int32_t height, uint64_t bytes) noexcept {
     static std::atomic<uint32_t> s_pboTopLogs{0u};
     if (s_pboTopLogs.load(std::memory_order_relaxed) >= 3u) return;
@@ -14463,6 +14485,8 @@ static void WINAPI HookGlTexImage2D(uint32_t target, int32_t level, int32_t inte
         internalformat = 0x1908;
     }
     const int64_t glT0 = tl_inAsyncTexJob ? NowQpc() : 0;
+    const bool pboDiag = g_optPboUploadDiag.load(std::memory_order_relaxed);
+    const int64_t diagT0 = pboDiag ? NowQpc() : 0;
     bool usedPbo = false;
     if (isNat && pixels != nullptr && tl_unpackStateValid) {
         SyncPboTexRing();
@@ -14471,11 +14495,18 @@ static void WINAPI HookGlTexImage2D(uint32_t target, int32_t level, int32_t inte
             hs_pbo_tex::UnpackState{tl_boundUnpackPbo, tl_unpackRowLength, tl_unpackSkipRows,
                                     tl_unpackSkipPixels, tl_unpackAlignment});
     }
+    const uint64_t approxBytes = (width > 0 && height > 0)
+        ? static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL : 0ULL;
     if (!usedPbo) {
         g_origGlTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
-    } else if (width > 0 && height > 0) {
-        const uint64_t approxBytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
+    } else {
         RecordPboUploadDiag(static_cast<uint32_t>(internalformat), width, height, approxBytes);
+    }
+    if (diagT0 != 0) {
+        const int64_t diagT1 = NowQpc();
+        const uint32_t elapsedUs = diagT1 > diagT0
+            ? static_cast<uint32_t>(std::clamp(static_cast<double>(diagT1 - diagT0) * g_qpcToUs, 0.0, 60000000.0)) : 0u;
+        RecordPboPathDiag(usedPbo, static_cast<uint32_t>(internalformat), width, height, approxBytes, elapsedUs);
     }
     if (glT0 != 0) {
         const int64_t glT1 = NowQpc();
@@ -14504,6 +14535,8 @@ static void WINAPI HookGlCompressedTexImage2D(uint32_t target, int32_t level, ui
     }
     if (g_origGlCompressedTexImage2D) {
         const int64_t glT0 = tl_inAsyncTexJob ? NowQpc() : 0;
+        const bool pboDiag = g_optPboUploadDiag.load(std::memory_order_relaxed);
+        const int64_t diagT0 = pboDiag ? NowQpc() : 0;
         bool usedPbo = false;
         if (data != nullptr && imageSize > 0 && tl_unpackStateValid &&
             g_nativeGlActive.load(std::memory_order_acquire)) {
@@ -14517,6 +14550,13 @@ static void WINAPI HookGlCompressedTexImage2D(uint32_t target, int32_t level, ui
             g_origGlCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data);
         } else {
             RecordPboUploadDiag(internalformat, width, height, static_cast<uint64_t>(imageSize));
+        }
+        if (diagT0 != 0) {
+            const int64_t diagT1 = NowQpc();
+            const uint32_t elapsedUs = diagT1 > diagT0
+                ? static_cast<uint32_t>(std::clamp(static_cast<double>(diagT1 - diagT0) * g_qpcToUs, 0.0, 60000000.0)) : 0u;
+            RecordPboPathDiag(usedPbo, internalformat, width, height,
+                              static_cast<uint64_t>(std::max(imageSize, 0)), elapsedUs);
         }
         if (glT0 != 0) {
             const int64_t glT1 = NowQpc();
@@ -14624,12 +14664,33 @@ static void EraseProgSlotLocked(void* ctx, uint32_t program) {
     }
 }
 
-static uint32_t RevertProgramShaders(uint32_t program, bool toRawOriginal, const char* reason) {
+static uint32_t RevertProgramShaders(uint32_t program, bool toRawOriginal, const char* reason,
+                                     uint32_t reasonMask = 0u) {
     if (program == 0u || !g_origGlShaderSource || !g_fnGlCompileShader) return 0u;
     auto attIt = tl_progAttachedShaders.find(program);
     if (attIt == tl_progAttachedShaders.end() || attIt->second.empty()) return 0u;
-
     uint32_t reverted = 0u;
+    uint32_t baseSafeTried = 0u;
+    uint32_t baseSafeFailed = 0u;
+    char attachedDetails[640]{};
+    size_t detailPos = 0u;
+    for (uint32_t sh : attIt->second) {
+        auto sit = tl_shaderSources.find(sh);
+        if (sit == tl_shaderSources.end()) continue;
+        int32_t stage = 0, compiled = -1;
+        if (g_fnGlGetShaderiv) {
+            g_fnGlGetShaderiv(sh, 0x8B4Fu /*GL_SHADER_TYPE*/, &stage);
+            g_fnGlGetShaderiv(sh, 0x8B81u /*GL_COMPILE_STATUS*/, &compiled);
+        }
+        const ShaderSourceRecord& rec = sit->second;
+        const int n = snprintf(attachedDetails + detailPos, sizeof(attachedDetails) - detailPos,
+                               "%s%u:stage=0x%X:bRole=%u:hRole=%u:ver=%d:inj=%d:baseSafeSrc=%d:curComp=%d",
+                               detailPos ? ";" : "", sh, static_cast<uint32_t>(stage),
+                               static_cast<unsigned>(rec.batchRole), static_cast<unsigned>(rec.hd2dRole),
+                               rec.versionNum, rec.injectedStage ? 1 : 0, rec.baseSafeSource.empty() ? 0 : 1, compiled);
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(attachedDetails) - detailPos) break;
+        detailPos += static_cast<size_t>(n);
+    }
     for (uint32_t sh : attIt->second) {
         auto sit = tl_shaderSources.find(sh);
         if (sit == tl_shaderSources.end()) continue;
@@ -14646,6 +14707,11 @@ static uint32_t RevertProgramShaders(uint32_t program, bool toRawOriginal, const
         if (g_fnGlGetShaderiv) {
             int32_t compiled = 1;
             g_fnGlGetShaderiv(sh, 0x8B81u /*GL_COMPILE_STATUS*/, &compiled);
+            if (!toRawOriginal) {
+                ++baseSafeTried;
+                rec.baseSafeCompileState = compiled ? 1 : 0;
+                if (!compiled) ++baseSafeFailed;
+            }
             if (!compiled && !toRawOriginal && !rec.rawOriginalSource.empty()) {
                 const char* rawPtr = rec.rawOriginalSource.c_str();
                 const int32_t rawLen = static_cast<int32_t>(rec.rawOriginalSource.size());
@@ -14706,20 +14772,22 @@ static uint32_t RevertProgramShaders(uint32_t program, bool toRawOriginal, const
         ++tl_sbProgsGen;
         ++tl_worldProgsGen;
         g_hd2dProgLayoutGen.fetch_add(1u, std::memory_order_release);
-        LogMsg("[WARN][GL] Program %u %s -> reverted %u shader(s) cleanly (%s)",
-               program, reason ? reason : "guard", reverted, toRawOriginal ? "rawOriginal" : "baseSafe");
+        LogMsg("[WARN][GL] Program %u %s -> reverted %u shader(s) cleanly (%s mask=0x%X baseSafeCompile=%s failed=%u/%u attached=[%.500s])",
+               program, reason ? reason : "guard", reverted, toRawOriginal ? "rawOriginal" : "baseSafe", reasonMask,
+               baseSafeTried == 0u ? "not-tried" : (baseSafeFailed == 0u ? "ok" : "failed"),
+               baseSafeFailed, baseSafeTried, attachedDetails);
     }
     return reverted;
 }
 
-static bool ProgramNeedsPrelinkPairRevert(uint32_t program) noexcept {
+static uint32_t ProgramPrelinkPairReasonMask(uint32_t program, bool& anyInjected) noexcept {
+    anyInjected = false;
     auto attIt = tl_progAttachedShaders.find(program);
-    if (attIt == tl_progAttachedShaders.end() || attIt->second.empty()) return false;
+    if (attIt == tl_progAttachedShaders.end() || attIt->second.empty()) return 0u;
     bool hasBatchAnimVs = false, hasBatchAnimFs = false;
     bool hasBatchBloomVs = false, hasBatchBloomFs = false;
     bool hasHd2dAnimVs = false, hasHd2dAnimFs = false;
     bool hasHd2dBloomVs = false, hasHd2dBloomFs = false;
-    bool anyInjected = false;
     int firstEffVer = 0;
     bool versionMismatch = false;
     for (uint32_t sh : attIt->second) {
@@ -14745,12 +14813,20 @@ static bool ProgramNeedsPrelinkPairRevert(uint32_t program) noexcept {
         if (firstEffVer == 0) firstEffVer = effVer;
         else if (effVer != firstEffVer) versionMismatch = true;
     }
-    if (!anyInjected) return false;
-    return (hasBatchAnimVs != hasBatchAnimFs) ||
-           (hasBatchBloomVs != hasBatchBloomFs) ||
-           (hasHd2dAnimVs != hasHd2dAnimFs) ||
-           (hasHd2dBloomVs != hasHd2dBloomFs) ||
-           versionMismatch;
+    uint32_t mask = 0u;
+    if (hasBatchAnimVs != hasBatchAnimFs) mask |= hasBatchAnimVs ? (1u << 1) : (1u << 0);
+    if (hasBatchBloomVs != hasBatchBloomFs) mask |= hasBatchBloomVs ? (1u << 3) : (1u << 2);
+    if (hasHd2dAnimVs != hasHd2dAnimFs) mask |= hasHd2dAnimVs ? (1u << 5) : (1u << 4);
+    if (hasHd2dBloomVs != hasHd2dBloomFs) mask |= hasHd2dBloomVs ? (1u << 7) : (1u << 6);
+    if (versionMismatch) mask |= (1u << 8);
+    return mask;
+}
+
+static bool ProgramNeedsPrelinkPairRevert(uint32_t program, uint32_t* outReasonMask = nullptr) noexcept {
+    bool anyInjected = false;
+    const uint32_t mask = ProgramPrelinkPairReasonMask(program, anyInjected);
+    if (outReasonMask) *outReasonMask = mask;
+    return anyInjected && mask != 0u;
 }
 
 static bool TryPromoteColourCubeProgramToTexelFetch(uint32_t program) {
@@ -14940,8 +15016,9 @@ static void WINAPI HookGlLinkProgram(uint32_t program) {
     if (tl_uiBatcher.HasPending()) SyncUiBatcher();
     tl_uiBatcher.OnDeleteOrLinkProgram(program);
     tl_glCache.OnDeleteOrLinkProgram(program);
-    if (ProgramNeedsPrelinkPairRevert(program)) {
-        RevertProgramShaders(program, false, "prelink_pair_or_version_mismatch");
+    uint32_t prelinkReasonMask = 0u;
+    if (ProgramNeedsPrelinkPairRevert(program, &prelinkReasonMask)) {
+        RevertProgramShaders(program, false, "prelink_pair_or_version_mismatch", prelinkReasonMask);
     }
     TryPromoteColourCubeProgramToTexelFetch(program);
     if (program != 0u && g_fnGlBindAttribLocation &&
@@ -16698,6 +16775,9 @@ static uint64_t HookClientLuaUpdate(void* sim, uint32_t a2, uint32_t a3) {
     static std::atomic<uint32_t> s_luaHookProbes{0u};
     static thread_local int64_t  tl_lastLuaProbeQpc = 0;
     MainWorkPhaseScope phaseScope(1u);
+    const DWORD currentTid = GetCurrentThreadId();
+    DWORD noLuaThread = 0u;
+    g_luaGcThreadId.compare_exchange_strong(noLuaThread, currentTid, std::memory_order_release);
     const int64_t t0 = NowQpc();
     struct LuaHookGuard {
         void* L = nullptr;
@@ -16735,7 +16815,11 @@ static uint64_t HookClientLuaUpdate(void* sim, uint32_t a2, uint32_t a3) {
     if (t1 > t0 && g_qpcToUs > 0.0) {
         const double usD = static_cast<double>(t1 - t0) * g_qpcToUs;
         const uint32_t us = static_cast<uint32_t>(std::min(usD, 2000000.0));
-        if (us > 0) g_frameLuaUs.fetch_add(us, std::memory_order_relaxed);
+        if (us > 0) {
+            g_frameLuaUs.fetch_add(us, std::memory_order_relaxed);
+            g_luaUpdateUsTotal.fetch_add(us, std::memory_order_relaxed);
+            g_luaUpdateCallsTotal.fetch_add(1u, std::memory_order_relaxed);
+        }
         if (us >= 5000u && g_inGameplay.load(std::memory_order_relaxed) != 0 &&
             s_luaSpikeLogs.load(std::memory_order_relaxed) < 8u &&
             s_luaSpikeLogs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
@@ -16919,25 +17003,34 @@ static void PrepareLuaAndNetTelemetryHooks(std::vector<PendingCodePatch>& patche
     static PluginRx_t  s_origRpc4Rx    = nullptr;
 
     struct NetSubHooks {
-        static void RecordSlowPkt(uint32_t us, void* pkt, bool isRpc) noexcept {
-            const uint32_t prev = g_frameSlowPktUs.load(std::memory_order_relaxed);
-            if (us <= prev) return;
+        static void RecordSlowPkt(uint32_t us, void* pkt, bool isRpc,
+                                  uint64_t luaCalls, uint64_t luaUs) noexcept {
             uint32_t bytes = 0;
-            uint8_t  pktId = 0;
+            uint8_t pktId = 0;
             if (pkt) {
                 const auto* raw = static_cast<const uint8_t*>(pkt);
                 bytes = *reinterpret_cast<const uint32_t*>(raw + 0x28);
                 const uint8_t* data = *reinterpret_cast<const uint8_t* const*>(raw + 0x30);
                 if (data && bytes >= 1u) {
                     pktId = data[0];
-                    if (pktId == 0x1Bu && bytes >= 10u) pktId = data[9]; // skip ID_TIMESTAMP
+                    if (pktId == 0x1Bu && bytes >= 10u) pktId = data[9]; // ID_TIMESTAMP envelope
                 }
             }
-            const uint32_t meta = (isRpc ? 0x80000000u : 0u) |
-                                  (static_cast<uint32_t>(pktId) << 23) |
-                                  (bytes & 0x7FFFFFu);
-            g_frameSlowPktUs.store(us, std::memory_order_relaxed);
-            g_frameSlowPktMeta.store(meta, std::memory_order_relaxed);
+            const uint32_t prev = g_frameSlowPktUs.load(std::memory_order_relaxed);
+            if (us > prev) {
+                const uint32_t meta = (isRpc ? 0x80000000u : 0u) |
+                                      (static_cast<uint32_t>(pktId) << 23) |
+                                      (bytes & 0x7FFFFFu);
+                g_frameSlowPktUs.store(us, std::memory_order_relaxed);
+                g_frameSlowPktMeta.store(meta, std::memory_order_relaxed);
+            }
+            static std::atomic<uint32_t> s_rm3SlowLogs{0u};
+            if (!isRpc && us >= 10000u && s_rm3SlowLogs.fetch_add(1u, std::memory_order_relaxed) < 32u) {
+                LogMsg("[DIAG][RM3_RX] us=%u opcode=0x%02X bytes=%u luaCalls=%llu luaUs=%llu frame=%u tid=%lu result-context=sync",
+                       us, pktId, bytes, static_cast<unsigned long long>(luaCalls),
+                       static_cast<unsigned long long>(luaUs), g_frameSeq.load(std::memory_order_relaxed),
+                       static_cast<unsigned long>(GetCurrentThreadId()));
+            }
         }
         static void HookRm3Update(void* self) {
             if (!s_origRm3Update) return;
@@ -16951,14 +17044,18 @@ static void PrepareLuaAndNetTelemetryHooks(std::vector<PendingCodePatch>& patche
         }
         static int32_t HookRm3Rx(void* self, void* pkt) {
             if (!s_origRm3Rx) return 1;
+            const uint64_t luaCallsBefore = g_luaUpdateCallsTotal.load(std::memory_order_relaxed);
+            const uint64_t luaUsBefore = g_luaUpdateUsTotal.load(std::memory_order_relaxed);
             const int64_t t0 = NowQpc();
             const int32_t rc = s_origRm3Rx(self, pkt);
             const int64_t t1 = NowQpc();
+            const uint64_t luaCallsAfter = g_luaUpdateCallsTotal.load(std::memory_order_relaxed);
+            const uint64_t luaUsAfter = g_luaUpdateUsTotal.load(std::memory_order_relaxed);
             if (t1 > t0 && g_qpcToUs > 0.0) {
                 const uint32_t us = static_cast<uint32_t>(std::min(static_cast<double>(t1 - t0) * g_qpcToUs, 2000000.0));
                 if (us > 0) {
                     g_frameRmRxUs.fetch_add(us, std::memory_order_relaxed);
-                    RecordSlowPkt(us, pkt, false);
+                    RecordSlowPkt(us, pkt, false, luaCallsAfter - luaCallsBefore, luaUsAfter - luaUsBefore);
                 }
             }
             g_frameRmRxCnt.fetch_add(1, std::memory_order_relaxed);
@@ -16973,7 +17070,7 @@ static void PrepareLuaAndNetTelemetryHooks(std::vector<PendingCodePatch>& patche
                 const uint32_t us = static_cast<uint32_t>(std::min(static_cast<double>(t1 - t0) * g_qpcToUs, 2000000.0));
                 if (us > 0) {
                     g_frameRpcRxUs.fetch_add(us, std::memory_order_relaxed);
-                    RecordSlowPkt(us, pkt, true);
+                    RecordSlowPkt(us, pkt, true, 0ULL, 0ULL);
                 }
             }
             g_frameRpcRxCnt.fetch_add(1, std::memory_order_relaxed);
@@ -21810,11 +21907,12 @@ void EnsureDefaultIni() {
         "render_backend=auto\n"
         "dxgi_flip_present=off\n"
         "enable_vb_pool=1\n"
-        "enable_sprite_batch=0\n"
+        "enable_sprite_batch=1\n"
         "enable_pbo_tex_ring=1\n"
+        "pbo_upload_diag=0\n"
         "enable_klei_fastpath=1\n"
         "enable_ime_shield=1\n"
-        "ini_schema=2978\n"
+        "ini_schema=2979\n"
         "hardware_tier=auto\n"
         "\n"
         "[VISUAL]\n"
@@ -22034,7 +22132,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
     bool optFastSpatial = ReadIniInt(L"OPTIMIZE", L"fast_spatial_query", 1) != 0;
     bool optTexTimeSlice = ReadIniInt(L"OPTIMIZE", L"timeslice_tex_upload", 1) != 0;
     const int iniSchema = ReadIniInt(L"OPTIMIZE", L"ini_schema", 0);
-    if (iniSchema < 2978) {
+    if (iniSchema < 2979) {
         if (iniSchema == 2976) {
             // Pure Edition used ini_schema=2976 and forced hd2d_world_shaders=0; restore Studio Edition default without forcing 0.
             WritePrivateProfileStringW(L"VISUAL", L"hd2d_world_shaders", L"1", g_iniPath.c_str());
@@ -22043,11 +22141,11 @@ DWORD WINAPI WorkerProc(LPVOID) {
         WritePrivateProfileStringW(L"OPTIMIZE", L"gl_uniform_cache", L"1", g_iniPath.c_str());
         WritePrivateProfileStringW(L"OPTIMIZE", L"dxgi_flip_present", L"off", g_iniPath.c_str());
         WritePrivateProfileStringW(L"OPTIMIZE", L"enable_vb_pool", L"1", g_iniPath.c_str());
-        WritePrivateProfileStringW(L"OPTIMIZE", L"enable_sprite_batch", L"0", g_iniPath.c_str());
+        WritePrivateProfileStringW(L"OPTIMIZE", L"enable_sprite_batch", L"1", g_iniPath.c_str());
         WritePrivateProfileStringW(L"OPTIMIZE", L"enable_pbo_tex_ring", L"1", g_iniPath.c_str());
         WritePrivateProfileStringW(L"OPTIMIZE", L"enable_klei_fastpath", L"1", g_iniPath.c_str());
-        WritePrivateProfileStringW(L"OPTIMIZE", L"ini_schema", L"2978", g_iniPath.c_str());
-        LogMsg("[COMPAT] Migrated hypersmooth_plugin.ini (schema %d -> 2978) to Round-1 verified defaults (cache/vb/pbo/fastpath=1, flip=off, batch=0).", iniSchema);
+        WritePrivateProfileStringW(L"OPTIMIZE", L"ini_schema", L"2979", g_iniPath.c_str());
+        LogMsg("[COMPAT] Migrated hypersmooth_plugin.ini (schema %d -> 2979) to verified defaults (cache/vb/pbo/fastpath/batch=1, flip=off).", iniSchema);
     }
     bool optGlStateCache = ReadIniInt(L"OPTIMIZE", L"gl_state_cache", 1) != 0;
     bool optGlUniformCache = ReadIniInt(L"OPTIMIZE", L"gl_uniform_cache", 1) != 0;
@@ -22060,8 +22158,9 @@ DWORD WINAPI WorkerProc(LPVOID) {
     wchar_t optDxgiFlipBuf[32] = L"off";
     GetPrivateProfileStringW(L"OPTIMIZE", L"dxgi_flip_present", L"off", optDxgiFlipBuf, 32, g_iniPath.c_str());
     bool optVbPool = ReadIniInt(L"OPTIMIZE", L"enable_vb_pool", 1) != 0;
-    bool optSpriteBatch = ReadIniInt(L"OPTIMIZE", L"enable_sprite_batch", 0) != 0;
+    bool optSpriteBatch = ReadIniInt(L"OPTIMIZE", L"enable_sprite_batch", 1) != 0;
     bool optPboTexRing  = ReadIniInt(L"OPTIMIZE", L"enable_pbo_tex_ring", 1) != 0;
+    g_optPboUploadDiag.store(ReadIniInt(L"OPTIMIZE", L"pbo_upload_diag", 0) != 0, std::memory_order_relaxed);
     g_optPboTexRing.store(optPboTexRing, std::memory_order_release);
     bool optKleiFastPath = ReadIniInt(L"OPTIMIZE", L"enable_klei_fastpath", 1) != 0;
     g_optKleiFastPath.store(optKleiFastPath, std::memory_order_release);

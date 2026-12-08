@@ -155,6 +155,8 @@ struct CanopyOccluder {
     float isTree = 0.0f; // 1.0 = tree canopy (Komorebi dapple), 0.0 = solid shelter/tent
 };
 
+inline constexpr float kShadowWindQuantStep = 0.10f;
+
 struct ShadowConfig {
     float dirWx             = -0.707f;
     float dirWz             = -0.707f;
@@ -176,6 +178,7 @@ struct ShadowConfig {
     float minHeight         = 0.0f;  // [0, 1.5] world-unit sprite height cutoff (0 = all standing sprites)
     uint32_t maxHdRes       = kShadowMaxHdRes; // Hard-locked at 2048x2048 even at clarity_grade >= 3
     uint32_t temporalStride = 1u;    // Opt-in temporal shadow reuse cadence (1=every frame, 2=every 2nd, 3=every 3rd; zero FBO realloc!)
+    bool  allowTemporalReuse = true; // Temporal cadence is independent from quality degradation policy
     bool  fastEntityReceive1Tap = false; // Opt-in 1-tap fast entity shadow receive (HS_RECV_BOUNDS.w = 0.65f)
     bool  fastComposite5Tap     = false; // Adaptive 5-tap (visC + 4 outer probes) composite when GPU load > 5.0ms
     bool  allowSilentQualityDegrade = false; // Must be explicitly enabled for 1-tap receive or sub-2048 targets
@@ -2499,7 +2502,9 @@ private:
         out.minHeight         = std::isfinite(cfg.minHeight) ? cfg.minHeight : 0.0f;
         out.pointStretchScale = std::isfinite(cfg.pointStretchScale)
             ? std::clamp(cfg.pointStretchScale, 0.50f, 1.80f) : 1.0f;
-        out.windTime          = std::isfinite(cfg.windTime) ? cfg.windTime : 0.0f;
+        out.windTime          = (std::isfinite(cfg.windTime) && std::isfinite(cfg.swayAmp) &&
+                                cfg.swayAmp > 1e-4f)
+            ? std::floor(cfg.windTime / kShadowWindQuantStep) * kShadowWindQuantStep : 0.0f;
         out.swayAmp           = cfg.swayAmp;
         out.skipNightmare     = cfg.skipNightmare;
         out.needShadowHeight  = cfg.needShadowHeight;
@@ -2516,7 +2521,8 @@ private:
     }
 
     bool CanReuseCachedShadowMap(const ShadowConfig& cfg, float camX, float camZ) const noexcept {
-        const uint32_t stride = !cfg.allowSilentQualityDegrade || cfg.temporalStride <= 1u
+        const bool temporalAllowed = cfg.allowTemporalReuse || cfg.allowSilentQualityDegrade;
+        const uint32_t stride = !temporalAllowed || cfg.temporalStride <= 1u
             ? 1u : std::min(cfg.temporalStride, 12u);
         if (stride <= 1u) return false;
         if (!ready_ || !hasPrevMap_ || !hasCachedSnapshot_) return false;
@@ -2564,7 +2570,11 @@ private:
         if (cfg.needShadowHeight && !cachedSnapshot_.needShadowHeight) return false;
         if (std::fabs(ptScale - cachedSnapshot_.pointStretchScale) >= 0.02f) return false;
         if (!std::isfinite(cfg.swayAmp) || !std::isfinite(cfg.windTime) ||
-            cfg.swayAmp != cachedSnapshot_.swayAmp || cfg.windTime != cachedSnapshot_.windTime) return false;
+            std::fabs(cfg.swayAmp - cachedSnapshot_.swayAmp) > 1e-4f) return false;
+        if (cfg.swayAmp > 1e-4f) {
+            const float windBucket = std::floor(cfg.windTime / kShadowWindQuantStep) * kShadowWindQuantStep;
+            if (windBucket != cachedSnapshot_.windTime) return false;
+        }
 
         // 5. Active point-light guards using effective dominance-weighted shadow strength
         PointShadowLight curPts[kMaxPointShadowLights]{};

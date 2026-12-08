@@ -46,22 +46,30 @@ if (-not (Test-Path $miObj)) {
     if ($LASTEXITCODE -ne 0) { throw "Failed compiling mimalloc static.c" }
 }
 
-Write-Host "[3/3] Compiling & linking dinput8.dll (DST HyperSmooth Client Native Engine v2.9.7-beta1)..."
+Write-Host '[3/3] Compiling and linking dinput8.dll (DST HyperSmooth Client Native Engine v2.9.7-beta1)...'
 $mainObj = "$obj\dinput8.o"
-& $zig c++ -target $target -std=c++20 -O3 -march=x86_64 -DNDEBUG `
-    -Wall -Wextra -Wno-unused-parameter `
-    "-I$np" "-I$ld" "-I$mi\include" `
-    -fno-exceptions -fno-rtti `
-    -c "$np\dinput8.cpp" -o $mainObj
+$mainArgs = @(
+    "c++", "-target", $target, "-std=c++20", "-O3", "-march=x86_64", "-DNDEBUG",
+    "-Wall", "-Wextra", "-Wno-unused-parameter",
+    "-I$np", "-I$ld", "-I$mi\include",
+    "-fno-exceptions", "-fno-rtti", "-gcodeview",
+    "-c", "$np\dinput8.cpp", "-o", $mainObj
+)
+& $zig @mainArgs
 if ($LASTEXITCODE -ne 0) { throw "Failed compiling dinput8.cpp" }
 
 $outDll = "$np\dinput8.dll"
-& $zig c++ -target $target -shared -O3 -s `
-    -o $outDll `
-    $mainObj $miObj "$obj\ld_utils.o" "$obj\ld_cpu.o" "$obj\ld_adler32.o" "$obj\ld_decomp.o" "$obj\ld_zdecomp.o" "$obj\ld_comp.o" "$obj\ld_zcomp.o" `
-    "$np\dinput8.def" `
-    -lwinmm -lshell32 -lole32 -ladvapi32 -lbcrypt -lpsapi
+$outPdb = "$np\dinput8.pdb"
+$linkArgs = @(
+    "c++", "-target", $target, "-shared", "-O3", "-gcodeview",
+    "-o", $outDll,
+    $mainObj, $miObj, "$obj\ld_utils.o", "$obj\ld_cpu.o", "$obj\ld_adler32.o", "$obj\ld_decomp.o", "$obj\ld_zdecomp.o", "$obj\ld_comp.o", "$obj\ld_zcomp.o",
+    "$np\dinput8.def",
+    "-lwinmm", "-lshell32", "-lole32", "-ladvapi32", "-lbcrypt", "-lpsapi"
+)
+& $zig @linkArgs
 if ($LASTEXITCODE -ne 0) { throw "Failed linking dinput8.dll" }
 
 $info = Get-Item $outDll
-Write-Host "SUCCESS: Built $($info.FullName) ($($info.Length) bytes)"
+$pdbInfo = Get-Item $outPdb -ErrorAction Stop
+Write-Host ('SUCCESS: Built ' + $info.FullName + ' (' + $info.Length + ' bytes); matched PDB ' + $pdbInfo.FullName + ' (' + $pdbInfo.Length + ' bytes)')

@@ -7193,12 +7193,19 @@ static bool TestPhase3LiveGpuSuite() {
 
         auto renderComposite = [&](hs_world_shadow::GlShadowOps useOps, bool testReuse,
                                    uint32_t& outDraws, uint32_t& outCoal, bool& outReused, bool& outTeleportFresh,
-                                   std::vector<uint8_t>& outFrame2, std::vector<uint8_t>& outReuseImg) -> bool {
+                                   bool& outWindOk, std::vector<uint8_t>& outFrame2, std::vector<uint8_t>& outReuseImg) -> bool {
             hs_world_shadow::WorldShadowEngine ws;
             ws.SetOps(useOps, true);
             hs_world_shadow::ShadowConfig c = cfg;
             c.temporalStride = testReuse ? 2u : 1u;
-            c.allowSilentQualityDegrade = testReuse;
+            c.allowSilentQualityDegrade = false;
+            c.allowTemporalReuse = testReuse;
+
+            auto writeProbeShadow = [&]() -> bool {
+                if (!ws.RecordBatchedShadowGpu(vbo, ibo, ssbo, 6u, 0, 0u, nullptr, fbo)) return false;
+                ws.FlushDeferredBatchedShadows(c, saved, glc);
+                return true;
+            };
 
             // Frame 1: record 6 GPU batches (4 contiguous baseVertex=0 + 2 distinct baseVertex=16, 20)
             ws.OnGroundOrOceanDraw(fbo, vp); ws.OnMatrixPV(pv);
@@ -7233,6 +7240,40 @@ static bool TestPhase3LiveGpuSuite() {
             pReadPix(0, 0, 256, 256, 0x1908u, 0x1401u, outFrame2.data());
             if (testReuse) {
                 outReuseImg = outFrame2;
+                c.temporalStride = 4u;
+                c.allowTemporalReuse = false;
+                ws.OnGroundOrOceanDraw(fbo, vp); ws.OnMatrixPV(pv);
+                if (!ws.OnBeforeFirstStandingEntity(c, saved, glc)) return false;
+                const bool temporalDisabledFresh = ws.BeganWriteThisFrame();
+                if (!writeProbeShadow()) return false;
+                ws.OnEndFrame();
+
+                c.allowTemporalReuse = true;
+                c.windTime = 0.09f; // Same 0.10s phase bucket as the cached 0.0s sample.
+                ws.OnGroundOrOceanDraw(fbo, vp); ws.OnMatrixPV(pv);
+                if (!ws.OnBeforeFirstStandingEntity(c, saved, glc)) return false;
+                ws.OnEndFrame();
+                const bool windMicroReuse = ws.LastFrameReused();
+
+                c.windTime = 0.11f; // Crosses the quantized phase bucket and must rebuild.
+                ws.OnGroundOrOceanDraw(fbo, vp); ws.OnMatrixPV(pv);
+                if (!ws.OnBeforeFirstStandingEntity(c, saved, glc)) return false;
+                const bool windBucketFresh = ws.BeganWriteThisFrame();
+                if (!writeProbeShadow()) return false;
+                ws.OnEndFrame();
+
+                c.windTime = 0.12f;
+                c.swayAmp += 0.20f; // Amplitude changes independently of the current phase bucket.
+                ws.OnGroundOrOceanDraw(fbo, vp); ws.OnMatrixPV(pv);
+                if (!ws.OnBeforeFirstStandingEntity(c, saved, glc)) return false;
+                const bool swayFresh = ws.BeganWriteThisFrame();
+                if (!writeProbeShadow()) return false;
+                ws.OnEndFrame();
+                outWindOk = temporalDisabledFresh && windMicroReuse && windBucketFresh && swayFresh;
+                printf("    Temporal reuse probes: disabledFresh=%d microReuse=%d bucketFresh=%d swayFresh=%d\n",
+                       temporalDisabledFresh ? 1 : 0, windMicroReuse ? 1 : 0,
+                       windBucketFresh ? 1 : 0, swayFresh ? 1 : 0);
+
                 c.temporalStride = 3u;
                 c.luaCamRightX = 0.0f; c.luaCamRightZ = 1.0f;
                 ws.OnGroundOrOceanDraw(fbo, vp); ws.OnMatrixPV(pv);
@@ -7254,10 +7295,10 @@ static bool TestPhase3LiveGpuSuite() {
         hs_world_shadow::GlShadowOps opsNoMd = wops;
         opsNoMd.glMultiDrawElementsBaseVertex = nullptr;
         uint32_t drawsRef = 0u, coalRef = 0u, drawsMd = 0u, coalMd = 0u;
-        bool reusedRef = false, teleRef = false, reusedMd = false, teleMd = false;
+        bool reusedRef = false, teleRef = false, reusedMd = false, teleMd = false, windReuseOk = false;
         std::vector<uint8_t> imgRef, imgMd, imgReuse, dummyReuse;
-        const bool cRunOk = renderComposite(opsNoMd, false, drawsRef, coalRef, reusedRef, teleRef, imgRef, dummyReuse) &&
-                            renderComposite(wops,    true,  drawsMd,  coalMd,  reusedMd,  teleMd,  imgMd,  imgReuse);
+        const bool cRunOk = renderComposite(opsNoMd, false, drawsRef, coalRef, reusedRef, teleRef, windReuseOk, imgRef, dummyReuse) &&
+                            renderComposite(wops,    true,  drawsMd,  coalMd,  reusedMd,  teleMd, windReuseOk, imgMd,  imgReuse);
         int coalMaxDiff = 255;
         if (cRunOk) {
             coalMaxDiff = 0;
@@ -7271,9 +7312,9 @@ static bool TestPhase3LiveGpuSuite() {
         const uint32_t errC = pGetErr();
         const bool mdExpect = (drawsMd == 1u && coalMd == 5u);
         partCOk = cRunOk && (drawsRef == 3u && coalRef == 3u) && mdExpect &&
-                  reusedMd && teleMd && (coalMaxDiff == 0) && (errC == 0u);
-        printf("  Part C WorldShadow Coalesce+Reuse Live RTX: ref(drw=%u coal=%u) md(drw=%u coal=%u) reused=%d teleFresh=%d maxDiff=%d err=0x%X -> %s\n",
-               drawsRef, coalRef, drawsMd, coalMd, reusedMd ? 1 : 0, teleMd ? 1 : 0,
+                  reusedMd && teleMd && windReuseOk && (coalMaxDiff == 0) && (errC == 0u);
+        printf("  Part C WorldShadow Coalesce+Reuse Live RTX: ref(drw=%u coal=%u) md(drw=%u coal=%u) reused=%d wind=%d teleFresh=%d maxDiff=%d err=0x%X -> %s\n",
+               drawsRef, coalRef, drawsMd, coalMd, reusedMd ? 1 : 0, windReuseOk ? 1 : 0, teleMd ? 1 : 0,
                coalMaxDiff, errC, partCOk ? "PASS" : "FAIL");
     }
 

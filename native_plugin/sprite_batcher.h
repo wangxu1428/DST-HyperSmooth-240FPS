@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -421,10 +422,79 @@ inline bool HasDefineLine(const std::string& src, const char* macro) {
            src.find(p3) != std::string::npos;
 }
 
+inline std::vector<std::string> ShaderTokens(const std::string& src) {
+    std::vector<std::string> out;
+    bool lineComment = false, blockComment = false;
+    for (size_t i = 0u; i < src.size();) {
+        const char c = src[i], n = (i + 1u < src.size()) ? src[i + 1u] : '\0';
+        if (lineComment) { if (c == '\n') lineComment = false; ++i; continue; }
+        if (blockComment) {
+            if (c == '*' && n == '/') { blockComment = false; i += 2u; }
+            else ++i;
+            continue;
+        }
+        if (c == '/' && n == '/') { lineComment = true; i += 2u; continue; }
+        if (c == '/' && n == '*') { blockComment = true; i += 2u; continue; }
+        if (std::isspace(static_cast<unsigned char>(c))) { ++i; continue; }
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
+            const size_t begin = i++;
+            while (i < src.size() && (std::isalnum(static_cast<unsigned char>(src[i])) || src[i] == '_')) ++i;
+            out.emplace_back(src.substr(begin, i - begin));
+        } else {
+            out.emplace_back(1u, c);
+            ++i;
+        }
+    }
+    return out;
+}
+
+inline std::string CompactShaderTokens(const std::string& src) {
+    const auto tokens = ShaderTokens(src);
+    std::string out;
+    out.reserve(src.size());
+    for (const auto& token : tokens) out += token;
+    return out;
+}
+
+inline bool HasUnsafeSamplerDeclarations(const std::vector<std::string>& tokens) {
+    std::string firstSampler;
+    for (size_t i = 0u; i + 2u < tokens.size(); ++i) {
+        if (tokens[i] != "uniform") continue;
+        size_t type = i + 1u;
+        if (tokens[type] == "lowp" || tokens[type] == "mediump" || tokens[type] == "highp") ++type;
+        if (type + 1u >= tokens.size() || tokens[type] != "sampler2D") continue;
+        const std::string& samplerName = tokens[type + 1u];
+        if (firstSampler.empty()) firstSampler = samplerName;
+        else if (samplerName != firstSampler) return true;
+        for (size_t j = type + 2u; j < tokens.size() && tokens[j] != ";"; ++j) {
+            if (tokens[j] == ",") {
+                if (j + 1u >= tokens.size() || tokens[j + 1u] == ";" ||
+                    tokens[j + 1u] != firstSampler) return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline bool HasUnsafeFragmentDiscards(const std::vector<std::string>& tokens, const std::string& compact) {
+    size_t discardCount = 0u;
+    for (const auto& token : tokens) if (token == "discard") ++discardCount;
+    if (discardCount == 0u) return false;
+    const bool fogDiscard = compact.find("if(FLOAT_PARAMS.y>0.0){if(PS_POS.y<FLOAT_PARAMS.x){discard;}}") != std::string::npos;
+    const bool alphaDiscard = compact.find("if(ALPHA_TEST>0.0){if(colour.a>=ALPHA_TEST){gl_FragColor=colour.rgba;}else{discard;}}else{") != std::string::npos;
+    return discardCount != static_cast<size_t>(fogDiscard) + static_cast<size_t>(alphaDiscard);
+}
+
 inline bool TransformAnimBatchShaderSource(const std::string& src, std::string& outSrc, const char*& outTag,
                                            bool allow16Slots = false, bool allowGpuDriven = false) {
     if (src.find("HS_BATCH_ACTIVE") != std::string::npos) {
         return false; // already transformed
+    }
+    const auto shaderTokens = ShaderTokens(src);
+    if (src.find("gl_FragColor") != std::string::npos &&
+        (HasUnsafeSamplerDeclarations(shaderTokens) ||
+         HasUnsafeFragmentDiscards(shaderTokens, CompactShaderTokens(src)))) {
+        return false; // custom texture inputs or unmodeled fragment discard are not batch-safe
     }
     if (HasDefineLine(src, "SKINNED") || HasDefineLine(src, "FADE_OUT") ||
         HasDefineLine(src, "HAUNT") || HasDefineLine(src, "HOLO") ||

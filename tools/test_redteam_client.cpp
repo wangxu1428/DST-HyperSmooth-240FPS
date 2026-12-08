@@ -129,7 +129,7 @@ int main() {
     {
         using namespace hs_world_shadow;
         CHECK(std::strstr(kShadowBatchFs, "clamp(h/7.5") != nullptr);
-        CHECK(std::strstr(kShadowBatchFs16, "step(0.06,cov)") != nullptr);
+        CHECK(std::strstr(kShadowBatchFs16, "smoothstep(0.04,0.18,cov)") != nullptr);
         CHECK(std::strstr(kShadowBatchVs, "refXZ=isBB?anch:pUp") != nullptr);
         CHECK(std::strstr(kShadowBatchVs, "splay=") == nullptr);
         CHECK(std::strstr(kShadowBatchVs, "upCos") != nullptr);
@@ -2512,6 +2512,29 @@ int main() {
         CHECK(!TransformAnimBatchShaderSource(vsOut, dummyOut, tag)); // idempotent
         CHECK(TransformAnimBatchShaderSource(kAnimPs, psOut, tag) && std::strcmp(tag, "ANIM_BATCH_FS") == 0);
         CHECK(!TransformAnimBatchShaderSource(psOut, dummyOut, tag)); // idempotent
+        // Harmless Mod formatting variants: precision qualifiers, comments, blank lines and reordered uniforms.
+        std::string modVs = std::string("precision highp float;\n// mod note\n\n") + kAnimVs;
+        const size_t matP = modVs.find("uniform mat4 MatrixP;");
+        const size_t matV = modVs.find("uniform mat4 MatrixV;");
+        CHECK(matP != std::string::npos && matV != std::string::npos && matP < matV);
+        const std::string declP = "uniform mat4 MatrixP;", declV = "uniform mat4 MatrixV;";
+        modVs.replace(matV, declV.size(), declP);
+        modVs.replace(matP, declP.size(), declV);
+        std::string modVsOut;
+        CHECK(TransformAnimBatchShaderSource(modVs, modVsOut, tag));
+        CHECK(!TransformAnimBatchShaderSource(modVsOut, dummyOut, tag));
+        std::string modPs = std::string("// harmless extension and sample notes: uniform sampler2D FAKE; discard;\n#extension GL_OES_standard_derivatives : enable\n") + kAnimPs;
+        std::string modPsOut;
+        CHECK(TransformAnimBatchShaderSource(modPs, modPsOut, tag));
+        CHECK(!TransformAnimBatchShaderSource(modPsOut, dummyOut, tag));
+        std::string unsafeSampler = std::string(kAnimPs) + "\nuniform sampler2D MOD_EXTRA;\n";
+        std::string unsafeSamplerList = std::string(kAnimPs) + "\nuniform sampler2D SAMPLER[6], MOD_EXTRA;\n";
+        std::string unsafePrecisionSampler = std::string(kAnimPs) + "\nuniform highp sampler2D MOD_EXTRA;\n";
+        std::string unsafeDiscard = std::string(kAnimPs) + "\nvoid mod_hook(){ discard /*custom*/ ; }\n";
+        CHECK(!TransformAnimBatchShaderSource(unsafeSampler, dummyOut, tag));
+        CHECK(!TransformAnimBatchShaderSource(unsafeSamplerList, dummyOut, tag));
+        CHECK(!TransformAnimBatchShaderSource(unsafePrecisionSampler, dummyOut, tag));
+        CHECK(!TransformAnimBatchShaderSource(unsafeDiscard, dummyOut, tag));
         // Verify HS_BATCH_ACTIVE decl is placed AFTER `#endif` of `#if defined( GL_ES )`!
         const size_t endifPos = psOut.find("#endif");
         const size_t declPos  = psOut.find("uniform float HS_BATCH_ACTIVE;");
@@ -3148,6 +3171,22 @@ int main() {
         CHECK(MatchUiProgKind(UiShaderTag::UiVs,   UiShaderTag::UiCTransformFs)      == UiProgKind::UiCTransform);
         CHECK(MatchUiProgKind(UiShaderTag::FontVs, UiShaderTag::FontPackedOutlineFs) == UiProgKind::FontPackedOutline);
         CHECK(MatchUiProgKind(UiShaderTag::UiVs,   UiShaderTag::FontPackedOutlineFs) == UiProgKind::None);
+        std::string modUiVs = std::string("// mod UI variant\n") + kUiVs;
+        const std::string oldPos = "gl_Position = MatrixPVW * vec4( POSITION.xyz, 1.0 );";
+        const std::string spacedPos = "gl_Position=MatrixPVW*vec4(POSITION.xyz,1.0);";
+        const size_t posAt = modUiVs.find(oldPos);
+        CHECK(posAt != std::string::npos);
+        modUiVs.replace(posAt, oldPos.size(), spacedPos);
+        CHECK(ClassifyUiShaderSource(modUiVs) == UiShaderTag::UiVs);
+        std::string modUiFs = std::string("// benign comment with discard;\n") + kUiBasicFs;
+        const size_t samplerAt = modUiFs.find("uniform sampler2D SAMPLER[1];");
+        CHECK(samplerAt != std::string::npos);
+        const std::string samplerDecl = "uniform sampler2D SAMPLER[1];";
+        modUiFs.erase(samplerAt, samplerDecl.size());
+        modUiFs += "\n" + samplerDecl + "\n";
+        CHECK(ClassifyUiShaderSource(modUiFs) == UiShaderTag::UiBasicFs);
+        CHECK(ClassifyUiShaderSource(std::string(kUiBasicFs) + "\nvoid mod_hook(){ discard; }\n") == UiShaderTag::None);
+        CHECK(ClassifyUiShaderSource(std::string(kUiBasicFs) + "\nuniform sampler2D MOD_EXTRA;\n") == UiShaderTag::None);
 
         // Live GPU FBO test: interleave 3 distinct programs (UI + FontPackedOutline + UiCTransform)
         // across 3 distinct textures into 1 single draw call and verify pixel-exact RGBA readback!

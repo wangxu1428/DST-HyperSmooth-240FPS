@@ -1284,15 +1284,26 @@ AddSimPostInit(function()
     -- =========================================================================
     do
         local class_hooks = {}
+        local fake_query_calls = 0
+        local fake_tick10 = 10
+        local ordinary_prints = 0
         local fakeG10 = {
             pcall = G.pcall, rawget = G.rawget, rawset = G.rawset,
             getmetatable = G.getmetatable, type = G.type, pairs = G.pairs, ipairs = G.ipairs, next = G.next,
             math = G.math, string = G.string, table = G.table,
-            tonumber = G.tonumber, tostring = G.tostring, print = G.print, error = G.error, debug = G.debug,
+            tonumber = G.tonumber, tostring = G.tostring, print = function() ordinary_prints = ordinary_prints + 1 end, error = G.error, debug = G.debug,
+            select = G.select,
+            AllRecipes = {},
+            IsRecipeValid = function() return true end,
+            ShouldHintRecipe = function() return false end,
+            CanPrototypeRecipe = function() return true end,
+            TheInventory = { CheckOwnership = function() return true end },
+            PREFAB_SKINS = {},
             TheSim = {
+                QueryServer = function(_, target, port) fake_query_calls = fake_query_calls + 1; return target, port end,
                 GetPersistentString = function(_, _, cb) cb(false, "") end,
                 SetPersistentString = function() end,
-                GetTick = function() return 10 end,
+                GetTick = function() return fake_tick10 end,
                 GetTickTime = function() return 1/30 end,
                 GetPosition = function() return 0, 0 end,
             },
@@ -1524,6 +1535,98 @@ AddSimPostInit(function()
             "2nd Open did not retry ApplyFilters after 1st failure!")
         assert(cm_r2._hs_deferred_refresh == false and cm_r2._hs_deferred_rebuild == false,
             "2nd Open did not clear deferred flags after success!")
+
+        -- TEST 38: generation memo, per-query inventory freshness, progressive Open,
+        --         fixed dead-endpoint shield, anim aggregation and UI counters.
+        local recipe = { name = "rec_cache", product = "hat", level = "SCIENCE", ingredients = { { type = "log", amount = 1 } } }
+        fakeG10.AllRecipes.rec_cache = recipe
+        local material_count, knows_recipe, knows_calls = 1, true, 0
+        local builder = {
+            IsFreeBuildMode = function() return false end,
+            GetTechTrees = function() return {} end,
+            GetTechTreesNoTemp = function() return {} end,
+            GetAllRecipeCraftingLimits = function() return {} end,
+            KnowsRecipe = function() knows_calls = knows_calls + 1; return knows_recipe end,
+            CanLearn = function() return true end,
+            IsBuildBuffered = function() return false end,
+            HasIngredients = function() return material_count >= 1 end,
+        }
+        local event_handlers = {}
+        local inv_for_cache = { Has = function() return material_count >= 1, material_count end }
+        local cache_owner = {
+            isplayer = true,
+            replica = { builder = builder, inventory = inv_for_cache },
+            ListenForEvent = function(_, event, fn) event_handlers[event] = fn end,
+        }
+        local cache_hud = {
+            owner = cache_owner, valid_recipes = {}, _hs_rebuild_gen = 7,
+            _hs_deferred_full_rebuild = true, _hs_sweep_idx = 1,
+            IsCraftingOpen = function() return true end,
+            GetRecipeState = function(self, name) return self.valid_recipes[name] end,
+            PopulateRecipeDetailPanel = function() end,
+            RebuildRecipes = function() error("Open must not synchronously rebuild all recipes") end,
+            Open = function() return true end,
+            craftingmenu = { recipe_grid = { RefreshView = function() end } },
+        }
+        class_hooks["widgets/redux/craftingmenu_hud"](cache_hud)
+        cache_hud:GetRecipeState("rec_cache")
+        local misses_after_first = fakeG10.HS_CRAFT_STATS.craft_eval_cache_misses
+        cache_hud:GetRecipeState("rec_cache")
+        assert(fakeG10.HS_CRAFT_STATS.craft_eval_cache_hits > 0 and knows_calls == 2,
+            "Test 38a: recipe memo should hit without repeating pure KnowsRecipe calls")
+        assert(misses_after_first > 0, "Test 38a: first recipe check must populate generation memo")
+        material_count = 0
+        cache_hud:GetRecipeState("rec_cache")
+        assert(cache_hud.valid_recipes.rec_cache.meta.can_build == false,
+            "Test 38b: inventory changes must refresh can_build across frames")
+        local prev_misses = fakeG10.HS_CRAFT_STATS.craft_eval_cache_misses
+        knows_recipe = false
+        assert(type(event_handlers.techtreechange) == "function", "Test 38a: tech invalidation listener missing")
+        event_handlers.techtreechange()
+        cache_hud:GetRecipeState("rec_cache")
+        assert(fakeG10.HS_CRAFT_STATS.craft_eval_cache_misses > prev_misses,
+            "Test 38a: tech generation change must invalidate pure recipe memo")
+        cache_hud:Open()
+        assert(cache_hud._hs_deferred_full_rebuild and cache_hud._hs_sweep_idx ~= nil,
+            "Test 38c: Open must retain progressive rebuild instead of blocking full rebuild")
+
+        local blocked_before = fakeG10.HS_CRAFT_STATS.craft_curl_blocked
+        local allowed_before = fakeG10.HS_CRAFT_STATS.craft_curl_allowed
+        fakeG10.TheSim:QueryServer("127.0.0.1:28910")
+        fakeG10.TheSim:QueryServer("example.com", 28910)
+        assert(fakeG10.HS_CRAFT_STATS.craft_curl_blocked == blocked_before + 1
+            and fakeG10.HS_CRAFT_STATS.craft_curl_allowed == allowed_before + 1
+            and fake_query_calls == 1,
+            "Test 38d: block only fixed dead URL and allow normal QueryServer target")
+        local anim_count_1 = fakeG10.HS_RecordAnimBuildIssue("workshop-123", "missing_build", "test mod")
+        local anim_count_2 = fakeG10.HS_RecordAnimBuildIssue("workshop-123", "missing_build", "test mod")
+        assert(anim_count_1 == 1 and anim_count_2 == 2
+            and fakeG10.HS_ANIM_BUILD_DIAGNOSTICS["workshop-123|missing_build"].count == 2,
+            "Test 38d: missing anim build diagnostics must aggregate by mod/build")
+        fakeG10.print("Could not find anim build missing_build")
+        fakeG10.print("ordinary Lua error remains visible")
+        assert(fakeG10.HS_ANIM_BUILD_DIAGNOSTICS["unknown|missing_build"].count == 1
+            and ordinary_prints >= 2,
+            "Test 38d: targeted anim build warning aggregation must preserve ordinary print calls")
+        local merged_refresh_calls = 0
+        local merge_hud = { IsCraftingOpen = function() return true end }
+        local merge_cm = {
+            crafting_hud = merge_hud,
+            UpdateFilterButtons = function() return false end,
+            Refresh = function() merged_refresh_calls = merged_refresh_calls + 1 end,
+        }
+        class_hooks["widgets/redux/craftingmenu_widget"](merge_cm)
+        local deferred_before_merge = fakeG10.HS_CRAFT_STATS.craft_ui_deferred
+        merge_cm:Refresh(false)
+        merge_cm:Refresh(false)
+        assert(merged_refresh_calls == 1 and fakeG10.HS_CRAFT_STATS.craft_ui_deferred == deferred_before_merge + 1,
+            "Test 38d: same-tick UI rebuild requests must merge into one refresh")
+        fake_tick10 = fake_tick10 + 1
+        merge_cm:Refresh(false)
+        assert(merged_refresh_calls == 2, "Test 38d: UI refresh budget must reset on next Klei tick")
+        assert(fakeG10.HS_CRAFT_STATS.craft_widget_refreshes > 0,
+            "Test 38d: progressive view should expose widget refresh counter")
+        print("[CLIENT_V24_TEST] 38. P1 Recipe Generation Memo + Live Inventory + Progressive Open + Mod Shields PASS")
 
         print(string.format("[CLIENT_V24_TEST] 10. CraftingMenu Zero-Stall PASS (600/600 vanilla O(slots) + early-exit mod memo exact parity, Has %d->%d, hidden UI deferred 3->0 & Open error-retry verified)",
             vanilla_calls, mod_has_calls))

@@ -726,6 +726,12 @@ local latency_stats = {
     craft_rebuilds    = 0,
     craft_has_saved   = 0,
     craft_ui_deferred = 0,
+    craft_eval_cache_hits = 0,
+    craft_eval_cache_misses = 0,
+    craft_widget_refreshes = 0,
+    craft_anim_diag = 0,
+    craft_curl_blocked = 0,
+    craft_curl_allowed = 0,
     followtext_240    = 0,
     host_fastdumps    = 0,
     map_skip          = 0,
@@ -9128,6 +9134,130 @@ if HS_CFG.REDUCE_240HZ_CHURN then
         end
     end
 
+    rawset(GLOBAL, "HS_CRAFT_STATS", latency_stats)
+
+    -- Anim build failures emitted by the engine are aggregated only when a caller
+    -- reports a concrete missing build; FMOD errors originate below Lua and cannot
+    -- be reliably rate-limited by print hooks.
+    local anim_diag = { rows = {}, last_notice = {} }
+    rawset(GLOBAL, "HS_RecordAnimBuildIssue", function(mod_id, build, source)
+        local mod = type(mod_id) == "string" and mod_id or "unknown"
+        local key = mod .. "|" .. tostring(build)
+        local row = anim_diag.rows[key]
+        if row == nil then
+            row = { mod_id = mod, build = tostring(build), source = tostring(source or "unknown"), count = 0 }
+            anim_diag.rows[key] = row
+        end
+        row.count = row.count + 1
+        latency_stats.craft_anim_diag = latency_stats.craft_anim_diag + 1
+        local now = _os_clock ~= nil and _os_clock() or 0
+        if now - (anim_diag.last_notice[key] or -60) >= 60 then
+            anim_diag.last_notice[key] = now
+            if type(GLOBAL.print) == "function" then
+                GLOBAL.print(string.format("[HyperSmooth AnimBuild] mod=%s build=%s count=%d source=%s",
+                    row.mod_id, row.build, row.count, row.source))
+            end
+        end
+        return row.count
+    end)
+    rawset(GLOBAL, "HS_ANIM_BUILD_DIAGNOSTICS", anim_diag.rows)
+    do
+        local original_print = rawget(GLOBAL, "print")
+        local dbg = rawget(GLOBAL, "debug")
+        if type(original_print) == "function" and type(dbg) == "table" and type(dbg.getinfo) == "function"
+            and not rawget(GLOBAL, "_HS_ANIM_PRINT_GUARDED") then
+            rawset(GLOBAL, "_HS_ANIM_PRINT_GUARDED", true)
+            rawset(GLOBAL, "print", function(...)
+                local first = _select ~= nil and _select(1, ...) or nil
+                if type(first) == "string" and string.find(first, "Could not find anim build", 1, true) then
+                    local build = string.match(first, "Could not find anim build%s+['\"]?([^'\"%s]+)") or "unknown"
+                    local ok_info, info = pcall(dbg.getinfo, 2, "S")
+                    local source = ok_info and type(info) == "table" and info.source or "unknown"
+                    local mod_id = type(source) == "string" and string.match(source, "(workshop%-%d+)") or "unknown"
+                    rawget(GLOBAL, "HS_RecordAnimBuildIssue")(mod_id, build, source)
+                    return
+                end
+                return original_print(...)
+            end)
+        end
+    end
+
+    -- Block only the known dead local endpoint; legal remote QueryServer calls pass through.
+    do
+        local sim = rawget(GLOBAL, "TheSim")
+        if sim ~= nil and type(sim.QueryServer) == "function" and not sim._hs_queryserver_guarded then
+            local original_query = sim.QueryServer
+            local function is_known_dead_target(...)
+                local argc = _select ~= nil and _select("#", ...) or 0
+                for i = 1, argc do
+                    local arg = tostring(_select(i, ...))
+                    if string.find(arg, "127.0.0.1:28910", 1, true) then return true end
+                    if arg == "127.0.0.1" and (tostring(_select(i + 1, ...)) == "28910") then return true end
+                end
+                return false
+            end
+            local ok_wrap = pcall(function()
+                sim.QueryServer = function(self, ...)
+                    if is_known_dead_target(...) then
+                        latency_stats.craft_curl_blocked = latency_stats.craft_curl_blocked + 1
+                        if type(GLOBAL.print) == "function" and latency_stats.craft_curl_blocked % 20 == 1 then
+                            GLOBAL.print("[HyperSmooth QueryGuard] blocked known dead endpoint 127.0.0.1:28910")
+                        end
+                        return nil
+                    end
+                    latency_stats.craft_curl_allowed = latency_stats.craft_curl_allowed + 1
+                    return original_query(self, ...)
+                end
+                sim._hs_queryserver_guarded = true
+            end)
+            if not ok_wrap then
+                -- Engine userdata can reject instance replacement; do not patch metatables globally.
+            end
+        end
+    end
+
+    local function HsBindRecipeInvalidation(hud)
+        local owner = hud ~= nil and hud.owner or nil
+        if owner == nil or type(owner.ListenForEvent) ~= "function" then
+            return
+        end
+        if hud._hs_recipe_invalidation_owner == owner then
+            return
+        elseif hud._hs_recipe_invalidation_owner ~= nil then
+            hud._hs_tech_version = (hud._hs_tech_version or 0) + 1
+            hud._hs_skin_version = (hud._hs_skin_version or 0) + 1
+            hud._hs_rebuild_gen = (hud._hs_rebuild_gen or 0) + 1
+            hud._hs_recipe_eval_memo = nil
+            hud._hs_sweep_keys = nil
+            hud._hs_sweep_idx = 1
+            if hud._hs_recipes_initialized then
+                hud._hs_deferred_full_rebuild = true
+            end
+        end
+        hud._hs_recipe_invalidation_owner = owner
+        local function invalidate_recipe_cache(kind)
+            if kind == "tech" then
+                hud._hs_tech_version = (hud._hs_tech_version or 0) + 1
+            else
+                hud._hs_skin_version = (hud._hs_skin_version or 0) + 1
+            end
+            hud._hs_rebuild_gen = (hud._hs_rebuild_gen or 0) + 1
+            hud._hs_sweep_keys = nil
+            hud._hs_sweep_idx = 1
+            if hud._hs_recipes_initialized and type(hud.valid_recipes) == "table" then
+                hud._hs_deferred_full_rebuild = true
+            end
+        end
+        local function invalidate_tech() invalidate_recipe_cache("tech") end
+        local function invalidate_skin() invalidate_recipe_cache("skin") end
+        for _, event in ipairs({ "techtreechange", "onactivateskill", "onrespecskill", "prototyperactivated", "prototyperdeactivated" }) do
+            pcall(owner.ListenForEvent, owner, event, invalidate_tech)
+        end
+        for _, event in ipairs({ "skinchange", "setskin", "onloadskin", "ms_playerjoined", "ms_playerleft", "equip", "unequip" }) do
+            pcall(owner.ListenForEvent, owner, event, invalidate_skin)
+        end
+    end
+
     local function HsCreateRebuildContext(owner)
         local builder = owner ~= nil and owner.replica ~= nil and owner.replica.builder or nil
         if builder == nil or type(builder.GetTechTrees) ~= "function" then
@@ -9151,28 +9281,53 @@ if HS_CFG.REDUCE_240HZ_CHURN then
             return
         end
         local builder = ctx.builder
-        local has_unlocked_skin = false
-        local needs_unlocked_skin = recipe.unlocks_from_skin ~= nil
-        if needs_unlocked_skin and hud.owner ~= nil and hud.owner.isplayer then
-            local prefab_skins_tbl = rawget(GLOBAL, "PREFAB_SKINS")
-            local prefabskins = prefab_skins_tbl ~= nil and prefab_skins_tbl[recipe.product] or nil
-            local the_inv = rawget(GLOBAL, "TheInventory")
-            if prefabskins ~= nil and the_inv ~= nil then
-                for _, skin in ipairs(prefabskins) do
-                    if the_inv:CheckOwnership(skin) then
-                        has_unlocked_skin = true
-                        break
+        HsBindRecipeInvalidation(hud)
+        hud._hs_recipe_eval_memo = hud._hs_recipe_eval_memo or {}
+        local memo = hud._hs_recipe_eval_memo[recipe.name]
+        local tech_version = hud._hs_tech_version or 0
+        local skin_version = hud._hs_skin_version or 0
+        local gen_key = gen or hud._hs_rebuild_gen or 0
+        if memo ~= nil and memo.gen == gen_key and memo.tech == tech_version and memo.skin == skin_version then
+            latency_stats.craft_eval_cache_hits = latency_stats.craft_eval_cache_hits + 1
+        else
+            latency_stats.craft_eval_cache_misses = latency_stats.craft_eval_cache_misses + 1
+            memo = { gen = gen_key, tech = tech_version, skin = skin_version }
+            local has_unlocked_skin = false
+            local needs_unlocked_skin = recipe.unlocks_from_skin ~= nil
+            if needs_unlocked_skin and hud.owner ~= nil and hud.owner.isplayer then
+                local prefab_skins_tbl = rawget(GLOBAL, "PREFAB_SKINS")
+                local prefabskins = prefab_skins_tbl ~= nil and prefab_skins_tbl[recipe.product] or nil
+                local the_inv = rawget(GLOBAL, "TheInventory")
+                if prefabskins ~= nil and the_inv ~= nil then
+                    for _, skin in ipairs(prefabskins) do
+                        if the_inv:CheckOwnership(skin) then
+                            has_unlocked_skin = true
+                            break
+                        end
                     end
                 end
             end
+            memo.needs_unlocked_skin = needs_unlocked_skin
+            memo.has_unlocked_skin = has_unlocked_skin
+            memo.knows_recipe = builder:KnowsRecipe(recipe, nil, ctx.cached_tech_trees)
+            memo.knows_recipe_temp = builder:KnowsRecipe(recipe, true, ctx.cached_tech_trees_temp)
+            memo.can_learn = builder:CanLearn(recipe.name)
+            memo.should_hint_recipe = ctx.cached_should_hint_trees[recipe.level]
+            if memo.should_hint_recipe == nil then
+                local fn_hint = rawget(GLOBAL, "ShouldHintRecipe")
+                memo.should_hint_recipe = type(fn_hint) == "function" and fn_hint(recipe.level, ctx.tech_trees) or false
+                ctx.cached_should_hint_trees[recipe.level] = memo.should_hint_recipe
+            end
+            local fn_proto = rawget(GLOBAL, "CanPrototypeRecipe")
+            memo.can_prototype = type(fn_proto) == "function" and fn_proto(recipe.level, ctx.tech_trees) or false
+            memo.can_prototype_no_temp = type(fn_proto) == "function" and fn_proto(recipe.level, ctx.tech_trees_no_temp) or false
+            hud._hs_recipe_eval_memo[recipe.name] = memo
         end
-        local knows_recipe = builder:KnowsRecipe(recipe, nil, ctx.cached_tech_trees)
-        local should_hint_recipe = ctx.cached_should_hint_trees[recipe.level]
-        if should_hint_recipe == nil then
-            local fn_hint = rawget(GLOBAL, "ShouldHintRecipe")
-            should_hint_recipe = type(fn_hint) == "function" and fn_hint(recipe.level, ctx.tech_trees) or false
-            ctx.cached_should_hint_trees[recipe.level] = should_hint_recipe
-        end
+        local has_unlocked_skin = memo.has_unlocked_skin
+        local needs_unlocked_skin = memo.needs_unlocked_skin
+        local knows_recipe = memo.knows_recipe
+        local should_hint_recipe = memo.should_hint_recipe
+        local fn_proto = rawget(GLOBAL, "CanPrototypeRecipe")
 
         if hud.valid_recipes[recipe.name] == nil then
             hud.valid_recipes[recipe.name] = { recipe = recipe, meta = {} }
@@ -9188,8 +9343,7 @@ if HS_CFG.REDUCE_240HZ_CHURN then
             meta.can_build = false
             meta.build_state = "hide"
         elseif knows_recipe or should_hint_recipe or recipe.force_hint or recipe.always_allow_buffered_placer or ctx.freecrafting then
-            local is_build_tag_restricted = not builder:CanLearn(recipe.name)
-            local fn_proto = rawget(GLOBAL, "CanPrototypeRecipe")
+            local is_build_tag_restricted = not memo.can_learn
             if builder:IsBuildBuffered(recipe.name) and not is_build_tag_restricted then
                 meta.can_build = true
                 meta.build_state = "buffered"
@@ -9201,13 +9355,13 @@ if HS_CFG.REDUCE_240HZ_CHURN then
                 meta.build_state = "hide"
             elseif knows_recipe then
                 meta.can_build = builder:HasIngredients(recipe)
-                if not recipe.nounlock and not builder:KnowsRecipe(recipe, true, ctx.cached_tech_trees_temp)
-                    and type(fn_proto) == "function" and fn_proto(recipe.level, ctx.tech_trees_no_temp) then
+                if not recipe.nounlock and not memo.knows_recipe_temp
+                    and memo.can_prototype_no_temp then
                     meta.build_state = "prototype"
                 else
                     meta.build_state = meta.can_build and "has_ingredients" or "no_ingredients"
                 end
-            elseif type(fn_proto) == "function" and fn_proto(recipe.level, ctx.tech_trees) then
+            elseif memo.can_prototype then
                 meta.can_build = builder:HasIngredients(recipe)
                 meta.build_state = recipe.nounlock and (meta.can_build and "has_ingredients" or "no_ingredients") or "prototype"
             elseif recipe.force_hint then
@@ -9352,14 +9506,14 @@ if HS_CFG.REDUCE_240HZ_CHURN then
     end
 
     local function HsEnsureSingleRecipeFresh(hud, recipe_name)
-        if not hud._hs_deferred_full_rebuild or recipe_name == nil then
+        if recipe_name == nil then
+            return
+        end
+        local is_open = type(hud.IsCraftingOpen) == "function" and hud:IsCraftingOpen()
+        if not hud._hs_deferred_full_rebuild and not is_open then
             return
         end
         local gen = hud._hs_rebuild_gen or 0
-        local entry = hud.valid_recipes and hud.valid_recipes[recipe_name] or nil
-        if entry ~= nil and entry._hs_gen == gen then
-            return
-        end
         local all_recipes = rawget(GLOBAL, "AllRecipes")
         local r = type(all_recipes) == "table" and all_recipes[recipe_name] or nil
         local owner = hud.owner
@@ -9430,9 +9584,8 @@ if HS_CFG.REDUCE_240HZ_CHURN then
             local orig_OnUpdate = hud.OnUpdate
             hud.OnUpdate = function(self, dt, ...)
                 orig_OnUpdate(self, dt, ...)
-                if self._hs_deferred_full_rebuild and self._hs_sweep_idx ~= nil
-                    and type(self.IsCraftingOpen) == "function" and not self:IsCraftingOpen() then
-                    local ok_s, done = HsEvalPinnedAndSlice(self, 0.0008, 24)
+                if self._hs_deferred_full_rebuild and self._hs_sweep_idx ~= nil then
+                    local ok_s, done = HsEvalPinnedAndSlice(self, 0.0005, 12)
                     if not ok_s then
                         self._hs_deferred_full_rebuild = false
                         self._hs_sweep_idx = nil
@@ -9442,12 +9595,11 @@ if HS_CFG.REDUCE_240HZ_CHURN then
                     elseif done then
                         if self.pinbar ~= nil and type(self.pinbar.Refresh) == "function" then
                             pcall(self.pinbar.Refresh, self.pinbar)
+                            latency_stats.craft_widget_refreshes = latency_stats.craft_widget_refreshes + 1
                         end
-                        if self.craftingmenu ~= nil and type(self.craftingmenu.UpdateFilterButtons) == "function" then
-                            local ok_u, rebuild_details = pcall(self.craftingmenu.UpdateFilterButtons, self.craftingmenu)
-                            if ok_u and rebuild_details then
-                                self.craftingmenu._hs_deferred_rebuild = true
-                            end
+                        if self.craftingmenu ~= nil then
+                            self.craftingmenu._hs_deferred_refresh = true
+                            self.craftingmenu._hs_deferred_rebuild = true
                         end
                     end
                 end
@@ -9484,16 +9636,21 @@ if HS_CFG.REDUCE_240HZ_CHURN then
         if type(hud.Open) == "function" then
             local orig_Open = hud.Open
             hud.Open = function(self, search, ...)
-                if self._hs_deferred_full_rebuild then
-                    self._hs_force_full_rebuild = true
-                    pcall(self.RebuildRecipes, self)
-                    self._hs_force_full_rebuild = false
-                    if self.craftingmenu ~= nil then
-                        self.craftingmenu._hs_deferred_refresh = true
-                        self.craftingmenu._hs_deferred_rebuild = true
-                    end
-                end
                 local cm = self.craftingmenu
+                if self._hs_deferred_full_rebuild then
+                    if cm ~= nil then
+                        cm._hs_deferred_refresh = true
+                        cm._hs_deferred_rebuild = false
+                        local grid = cm.recipe_grid
+                        if grid ~= nil and type(grid.RefreshView) == "function" then
+                            local ok_view = pcall(grid.RefreshView, grid)
+                            if ok_view then
+                                latency_stats.craft_widget_refreshes = latency_stats.craft_widget_refreshes + 1
+                            end
+                        end
+                    end
+                    return orig_Open(self, search, ...)
+                end
                 if cm ~= nil and cm._hs_deferred_refresh then
                     local need_rebuild = cm._hs_deferred_rebuild
                     local ok_ref = pcall(function()
@@ -9524,6 +9681,20 @@ if HS_CFG.REDUCE_240HZ_CHURN then
         end
         local orig_Refresh = cm.Refresh
         cm.Refresh = function(self, tech_tree_changed, ...)
+            local is_open = self.crafting_hud ~= nil
+                and type(self.crafting_hud.IsCraftingOpen) == "function"
+                and self.crafting_hud:IsCraftingOpen()
+            local sim = rawget(GLOBAL, "TheSim")
+            local tick = is_open and sim ~= nil and type(sim.GetTick) == "function" and sim:GetTick() or nil
+            if is_open and not tech_tree_changed and tick ~= nil then
+                if self._hs_last_refresh_tick == tick then
+                    self._hs_refresh_dirty = true
+                    latency_stats.craft_ui_deferred = latency_stats.craft_ui_deferred + 1
+                    return
+                end
+                self._hs_last_refresh_tick = tick
+                self._hs_refresh_dirty = false
+            end
             if self.crafting_hud ~= nil
                 and type(self.crafting_hud.IsCraftingOpen) == "function"
                 and not self.crafting_hud:IsCraftingOpen()
@@ -9544,6 +9715,7 @@ if HS_CFG.REDUCE_240HZ_CHURN then
             end
             self._hs_deferred_refresh = false
             self._hs_deferred_rebuild = false
+            latency_stats.craft_widget_refreshes = latency_stats.craft_widget_refreshes + 1
             return orig_Refresh(self, tech_tree_changed, ...)
         end
     end)
