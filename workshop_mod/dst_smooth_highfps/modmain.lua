@@ -3,7 +3,13 @@ local TheSim = GLOBAL.TheSim
 local TheInput = GLOBAL.TheInput
 local KnownModIndex = GLOBAL.KnownModIndex
 local Text = GLOBAL.require("widgets/text")
-local TEMPLATES = GLOBAL.require("widgets/redux/templates")
+local TEMPLATES = nil
+local function GetOptionsTemplates()
+    if TEMPLATES == nil then
+        TEMPLATES = GLOBAL.require("widgets/redux/templates")
+    end
+    return TEMPLATES
+end
 local pcall = GLOBAL.pcall
 local rawget = GLOBAL.rawget
 local rawset = GLOBAL.rawset
@@ -295,7 +301,7 @@ HS_CFG.clip_cursor = false
 HS_CFG.hardware_tier = 1 -- 0=low, 1=balanced, 2=unleashed
 HS_CFG.clarity_grade = 0 -- 0=vanilla, 1=clarity(1080p), 2=ultra_hd(1x compute), 3=blu_ray(2x virtual-4K compute)
 HS_CFG.clarity_strength = 1.00 -- [0.20, 1.50] compute clarity engine intensity multiplier
-HS_CFG.foliage_cache = { accum = 999.0, last_cnt = 0 }
+HS_CFG.foliage_cache = { accum = 999.0, last_cnt = 0, args_staging = {} }
 HS_CFG.FOLIAGE_CANT_TAGS = {
     "FX", "DECOR", "INLIMBO", "NOCLICK", "structure", "wall",
     "player", "character", "chest", "heavy", "locomotor",
@@ -2265,7 +2271,7 @@ local function RefreshAllShadowCreatureExclusions()
     end
 end
 
-local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
+local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl, tune_override)
     local st = studio_light_state
     local world = rawget(GLOBAL, "TheWorld")
     local wstate = world and world.state or nil
@@ -2426,7 +2432,7 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
     -- Multi-Light Energy-Weighted Near-Field Point-Light Solver (4Hz FindEntities cache + 240Hz live eval!)
     -- M2/M3: Tracks Top-3 near-field point lights with physical height H_L, source size S_L, RGB tint & smooth fade.
     -- Also feeds M3 ANIM multi-light warm fire side-lighting/rim and rainy GROUND GGX campfire streaks even if shadow_density == 0.
-    local tn_cur = GetActiveVisTune()
+    local tn_cur = tune_override or GetActiveVisTune()
     local fl_cur = GetActiveVisualFlags()
     local has_pl_ex = (type(rawget(GLOBAL, "HyperSmooth_SetPointLightsEx")) == "function")
     local sl_cur = ClampTuneValue("surface_light", tn_cur.surface_light)
@@ -2462,17 +2468,24 @@ local function ComputeWorldLightingState(allow_night_light, dt_step, smooth_lvl)
         nlc.accum = has_dt and (nlc.accum + dt_step) or 999.0
         if px and pz and sim and sim.FindEntities and (nlc.accum >= 0.25 or type(nlc.ents) ~= "table") then
             nlc.accum = 0.0
-            local cached = {}
             local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 32, nil, HS_CFG.GI_LIGHT_CANT_TAGS)
             if ok_f and type(ents) == "table" then
+                local cached = nlc.ents
+                if type(cached) ~= "table" then
+                    cached = {}
+                    nlc.ents = cached
+                else
+                    for i = #cached, 1, -1 do cached[i] = nil end
+                end
+                local cached_count = 0
                 for i = 1, #ents do
                     local e = ents[i]
                     if e and e.Light and e.Transform then
-                        cached[#cached + 1] = e
+                        cached_count = cached_count + 1
+                        cached[cached_count] = e
                     end
                 end
             end
-            nlc.ents = cached
         end
         local sum_wx, sum_wz, sum_w, sum_dist_w = 0.0, 0.0, 0.0, 0.0
         if px and pz and type(nlc.ents) == "table" then
@@ -3009,9 +3022,9 @@ rawset(GLOBAL, "HyperSmooth_InvalidateStaticBridgeCache", InvalidateStaticBridge
 rawset(GLOBAL, "HyperSmooth_GetStaticSetterStats", function()
     return static_setter_pushed, static_setter_skipped, static_bridge_gen
 end)
-local function PushHd2dEnvToNative(dt_step, precomputed_lst)
+local function PushHd2dEnvToNative(dt_step, precomputed_lst, tune_override)
     local fl = GetActiveVisualFlags()
-    local tn = GetActiveVisTune()
+    local tn = tune_override or GetActiveVisTune()
     local is_van = (current_visual_preset == 0)
     local skip_van_visual_sync = is_van and (dt_step ~= nil) and hs_native_van_synced
     if (not is_van) or dt_step == nil then
@@ -3382,41 +3395,40 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                 if fc.accum >= 0.40 then
                     fc.accum = 0.08 -- Stagger phase off canopy & point-light scans so FindEntities never stack!
                     local sim = rawget(GLOBAL, "TheSim")
-                    local args = fc.args_buf or {}
-                    fc.args_buf = args
+                    local args = fc.args_staging or {}
                     local cnt = 0
+                    local ok_f, ents = false, nil
                     if sim and sim.FindEntities then
-                        local ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 48, nil, HS_CFG.FOLIAGE_CANT_TAGS, HS_CFG.FOLIAGE_ONEOF_TAGS)
-                        if ok_f and type(ents) == "table" then
-                            for i = 1, #ents do
-                                local e = ents[i]
-                                if e and e ~= player and e.Transform and e.HasTag and (not e.IsValid or e:IsValid()) then
-                                    -- Belt-and-suspenders rigid exclusion: structures/walls/players/chests/mobs/farm crops NEVER shear!
-                                    -- Farm plants bake a grounded soil01 mound (y=0..0.24m) into the same AnimState and already play
-                                    -- their own native looping breeze clip; vertex-shearing them detaches soil01 from the tilled tile.
-                                    local rigid = e:HasTag("structure") or e:HasTag("wall") or e:HasTag("player")
-                                        or e:HasTag("character") or e:HasTag("chest") or e:HasTag("heavy")
-                                        or e:HasTag("locomotor") or e:HasTag("boat") or e:HasTag("INLIMBO") or e:HasTag("NOCLICK")
-                                        or e:HasTag("farm_plant") or e:HasTag("plantedsoil")
-                                    if not rigid then
-                                        local cls = 0
-                                        if e:HasTag("tree") and not e:HasTag("stump") and not e:HasTag("burnt") then
-                                            cls = 2 -- TallTree: rigid trunk 0..1.35m + heavy canopy breeze
-                                        elseif e:HasTag("sapling") or e:HasTag("bush") then
-                                            cls = 3 -- WoodyBrush: stiff woody micro-tremor (zero rubbery twig stretch!)
-                                        elseif e:HasTag("plant") or e:HasTag("flower")
-                                            or e:HasTag("reeds") or e:HasTag("grass")
-                                            or e:HasTag("lichen") then
-                                            cls = 1 -- SoftBrush: supple grass/flower breeze + wide smooth parting
-                                        end
-                                        if cls > 0 then
+                        ok_f, ents = pcall(sim.FindEntities, sim, px, 0, pz, 48, nil, HS_CFG.FOLIAGE_CANT_TAGS, HS_CFG.FOLIAGE_ONEOF_TAGS)
+                    end
+                    if ok_f and type(ents) == "table" then
+                        for i = 1, #ents do
+                            local e = ents[i]
+                            if e and e ~= player and e.Transform and e.HasTag and (not e.IsValid or e:IsValid()) then
+                                -- Farm plants bake a grounded soil01 mound and must keep their native breeze clip.
+                                local rigid = e:HasTag("farm_plant") or e:HasTag("plantedsoil")
+                                if not rigid then
+                                    local cls = 0
+                                    if e:HasTag("tree") and not e:HasTag("stump") and not e:HasTag("burnt") then
+                                        cls = 2
+                                    elseif e:HasTag("sapling") or e:HasTag("bush") then
+                                        cls = 3
+                                    elseif e:HasTag("plant") or e:HasTag("flower")
+                                        or e:HasTag("reeds") or e:HasTag("grass") or e:HasTag("lichen") then
+                                        cls = 1
+                                    end
+                                    if cls > 0 then
+                                        -- Defensive check for wrapped FindEntities implementations that ignore cant-tags.
+                                        local cant_match = e:HasTag("FX") or e:HasTag("DECOR") or e:HasTag("INLIMBO") or e:HasTag("NOCLICK")
+                                            or e:HasTag("structure") or e:HasTag("wall") or e:HasTag("player") or e:HasTag("character")
+                                            or e:HasTag("chest") or e:HasTag("heavy") or e:HasTag("locomotor") or e:HasTag("monster")
+                                            or e:HasTag("animal") or e:HasTag("bird") or e:HasTag("insect") or e:HasTag("epic") or e:HasTag("boat")
+                                        if not cant_match then
                                             local ok_ep, ex, _, ez = pcall(e.Transform.GetWorldPosition, e.Transform)
                                             if ok_ep and type(ex) == "number" and type(ez) == "number" then
                                                 cnt = cnt + 1
                                                 local base = (cnt - 1) * 3
-                                                args[base + 1] = ex
-                                                args[base + 2] = ez
-                                                args[base + 3] = cls
+                                                args[base + 1], args[base + 2], args[base + 3] = ex, ez, cls
                                                 if cnt >= 512 then break end
                                             end
                                         end
@@ -3424,13 +3436,15 @@ local function PushHd2dEnvToNative(dt_step, precomputed_lst)
                                 end
                             end
                         end
-                    end
-                    fc.last_cnt = cnt
-                    local unpack_fn = rawget(GLOBAL, "unpack")
-                    if cnt > 0 and type(unpack_fn) == "function" then
-                        pcall(fnFa, cnt, unpack_fn(args, 1, cnt * 3))
-                    else
-                        pcall(fnFa, 0)
+                        local old_args = fc.args_buf or {}
+                        fc.args_buf, fc.args_staging = args, old_args
+                        fc.last_cnt = cnt
+                        local unpack_fn = rawget(GLOBAL, "unpack")
+                        if cnt > 0 and type(unpack_fn) == "function" then
+                            pcall(fnFa, cnt, unpack_fn(args, 1, cnt * 3))
+                        else
+                            pcall(fnFa, 0)
+                        end
                     end
                 end
             end
@@ -3495,7 +3509,7 @@ local function IsGpuClarityActive()
     return false
 end
 
-local function ApplyVisualPostProcess()
+local function ApplyVisualPostProcess(precomputed_lst)
     local pp = rawget(GLOBAL, "PostProcessor")
     local ppe = rawget(GLOBAL, "PostProcessorEffects")
     local uv = rawget(GLOBAL, "UniformVariables")
@@ -3520,7 +3534,7 @@ local function ApplyVisualPostProcess()
     local is_van = (current_visual_preset == 0)
 
     local allow_nl = (tn.shadow_night or 0) > 0.5
-    local lst = ComputeWorldLightingState(allow_nl, nil, ClampTuneValue("shadow_smooth", tn.shadow_smooth))
+    local lst = precomputed_lst or ComputeWorldLightingState(allow_nl, nil, ClampTuneValue("shadow_smooth", tn.shadow_smooth))
     SyncBloomSamplerResolution(pp)
     RefreshAllShadowCreatureExclusions()
 
@@ -3722,9 +3736,9 @@ local function TickVisualStudioDynamic(dt_step)
     local allow_nl = (tn.shadow_night or 0) > 0.5
     local smooth_lvl = ClampTuneValue("shadow_smooth", tn.shadow_smooth)
     -- Single continuous 240Hz dt-driven lighting update shared by C++ shaders, PostFX, and HS_EXT_V1 plugins
-    local lst = ComputeWorldLightingState(allow_nl, has_dt and dt_step or nil, smooth_lvl)
+    local lst = ComputeWorldLightingState(allow_nl, has_dt and dt_step or nil, smooth_lvl, tn)
 
-    PushHd2dEnvToNative(dt_step, lst)
+    PushHd2dEnvToNative(dt_step, lst, tn)
     if type(HS_ExtRuntime) == "table" and type(HS_ExtRuntime.Tick) == "function" then
         HS_ExtRuntime.Tick(dt_step, lst)
     end
@@ -3967,8 +3981,11 @@ SyncToNativePlugin = function(save_persist)
     if type(fnClar) == "function" then
         pcall(fnClar, eff_cg, eff_cg >= 2, eff_cs)
     end
-    PushHd2dEnvToNative(0)
-    ApplyVisualPostProcess()
+    local sync_tune = GetActiveVisTune()
+    local sync_lst = ComputeWorldLightingState((sync_tune.shadow_night or 0) > 0.5, nil,
+        ClampTuneValue("shadow_smooth", sync_tune.shadow_smooth))
+    PushHd2dEnvToNative(0, sync_lst)
+    ApplyVisualPostProcess(sync_lst)
     ApplyHudVisibility()
     if type(HS_PanelNotifySync) == "function" then
         HS_PanelNotifySync()
@@ -6926,6 +6943,35 @@ if HS_CFG.KEEP_SHARD_ASSETS and TheSim and getmetatable then
 
         local old_LoadPrefabs = idx.LoadPrefabs
         local old_UnloadPrefabs = idx.UnloadPrefabs
+        local shard_prefab_telemetry = { Load = { hits = 0, skips = 0, calls = 0, seconds = 0, last_log = nil },
+            Unload = { hits = 0, skips = 0, calls = 0, seconds = 0, last_log = nil } }
+        local function ShardPrefabNow()
+            local fn = rawget(GLOBAL, "GetTimeRealSeconds")
+            if type(fn) == "function" then
+                local ok, value = pcall(fn)
+                if ok and type(value) == "number" then return value end
+            end
+            return type(_os_clock) == "function" and _os_clock() or nil
+        end
+        local function RecordShardPrefabTelemetry(kind, hit_count, skip_count, started)
+            local stats = shard_prefab_telemetry[kind]
+            local finished = ShardPrefabNow()
+            stats.hits = stats.hits + hit_count
+            stats.skips = stats.skips + skip_count
+            stats.calls = stats.calls + 1
+            if started ~= nil and finished ~= nil and finished >= started then
+                stats.seconds = stats.seconds + finished - started
+            end
+            if finished ~= nil and (stats.last_log == nil or finished - stats.last_log >= 2) then
+                stats.last_log = finished
+                local printer = rawget(GLOBAL, "print")
+                if type(printer) == "function" then
+                    printer(string.format("[HyperSmooth ShardPrefabs] %s hitCount=%d skipCount=%d calls=%d elapsed=%.4fs",
+                        kind, stats.hits, stats.skips, stats.calls, stats.seconds))
+                end
+                stats.hits, stats.skips, stats.calls, stats.seconds = 0, 0, 0, 0
+            end
+        end
 
         local function IsPureMultiplayerClient(s)
             if not s or s.one_player_mode then
@@ -6987,15 +7033,23 @@ if HS_CFG.KEEP_SHARD_ASSETS and TheSim and getmetatable then
         idx.LoadPrefabs = function(sim, prefabs, ...)
             local s = GLOBAL.Settings
             if IsPureMultiplayerClient(s) and s.current_asset_set == "BACKEND" and type(prefabs) == "table" then
+                local started = ShardPrefabNow()
+                local hit_count = 0
+                local skip_count = 0
                 -- 1) World layer (forest / cave): skip completely if already hot in RAM!
                 if #prefabs == 1 and VANILLA_WORLDS[prefabs[1]] then
                     local w = prefabs[1]
                     s._hakimi_kept_worlds = (type(s._hakimi_kept_worlds) == "table") and s._hakimi_kept_worlds or {}
                     if s._hakimi_kept_worlds[w] then
+                        hit_count = 1
+                        RecordShardPrefabTelemetry("Load", hit_count, skip_count, started)
                         return
                     end
                     s._hakimi_kept_worlds[w] = true
-                    return old_LoadPrefabs(sim, prefabs, ...)
+                    skip_count = #prefabs
+                    local ret = old_LoadPrefabs(sim, prefabs, ...)
+                    RecordShardPrefabTelemetry("Load", hit_count, skip_count, started)
+                    return ret
                 end
                 -- 2) Active character prefabs (gamelogic.lua:L426): filter out already-kept chars!
                 if type(s._hakimi_kept_chars) == "table" and next(s._hakimi_kept_chars) ~= nil and #prefabs > 0 then
@@ -7003,7 +7057,7 @@ if HS_CFG.KEEP_SHARD_ASSETS and TheSim and getmetatable then
                     for i = 1, #prefabs do
                         if s._hakimi_kept_chars[prefabs[i]] then
                             any_kept = true
-                            break
+                            hit_count = hit_count + 1
                         end
                     end
                     if any_kept then
@@ -7014,7 +7068,9 @@ if HS_CFG.KEEP_SHARD_ASSETS and TheSim and getmetatable then
                                 remaining[#remaining + 1] = p
                             end
                         end
+                        skip_count = #remaining
                         if #remaining == 0 then
+                            RecordShardPrefabTelemetry("Load", hit_count, skip_count, started)
                             return
                         end
                         local ret = old_LoadPrefabs(sim, remaining, ...)
@@ -7027,9 +7083,14 @@ if HS_CFG.KEEP_SHARD_ASSETS and TheSim and getmetatable then
                                 end
                             end
                         end
+                        RecordShardPrefabTelemetry("Load", hit_count, skip_count, started)
                         return ret
                     end
                 end
+                skip_count = #prefabs
+                local ret = old_LoadPrefabs(sim, prefabs, ...)
+                RecordShardPrefabTelemetry("Load", hit_count, skip_count, started)
+                return ret
             end
             return old_LoadPrefabs(sim, prefabs, ...)
         end
@@ -7050,9 +7111,11 @@ if HS_CFG.KEEP_SHARD_ASSETS and TheSim and getmetatable then
                 end
                 -- B) BACKEND -> BACKEND shard migration (Forest <-> Caves):
                 if IsPureMultiplayerClient(s) and s.current_asset_set == "BACKEND" and s.last_asset_set == "BACKEND" then
+                    local started = ShardPrefabNow()
                     if #prefabs == 1 and VANILLA_WORLDS[prefabs[1]] then
                         s._hakimi_kept_worlds = (type(s._hakimi_kept_worlds) == "table") and s._hakimi_kept_worlds or {}
                         s._hakimi_kept_worlds[prefabs[1]] = true
+                        RecordShardPrefabTelemetry("Unload", 1, 0, started)
                         return
                     end
                     if s.loaded_characters ~= nil and prefabs == s.loaded_characters then
@@ -7060,8 +7123,12 @@ if HS_CFG.KEEP_SHARD_ASSETS and TheSim and getmetatable then
                         for i = 1, #prefabs do
                             s._hakimi_kept_chars[prefabs[i]] = true
                         end
+                        RecordShardPrefabTelemetry("Unload", #prefabs, 0, started)
                         return
                     end
+                    local ret = old_UnloadPrefabs(sim, prefabs, ...)
+                    RecordShardPrefabTelemetry("Unload", 0, #prefabs, started)
+                    return ret
                 end
             end
             return old_UnloadPrefabs(sim, prefabs, ...)
@@ -9010,12 +9077,18 @@ if HS_CFG.REDUCE_240HZ_CHURN then
         return counts
     end
 
-    local function HsInstallCraftHasFastPath(owner, inv_rep)
+    local function HsInstallCraftHasFastPath(owner, inv_rep, fast_memo)
         local inv_cmp = owner.components ~= nil and owner.components.inventory or nil
         local orig_rep_has = inv_rep.Has
         local orig_cmp_has = inv_cmp ~= nil and inv_cmp.Has or nil
 
-        local counts = TryBuildCraftingSnapshot(owner, inv_rep)
+        local counts = fast_memo ~= nil and fast_memo.snapshot or nil
+        if counts == nil then
+            counts = TryBuildCraftingSnapshot(owner, inv_rep)
+            if fast_memo ~= nil then fast_memo.snapshot = counts or false end
+        elseif counts == false then
+            counts = nil
+        end
         if counts ~= nil then
             local fast_has = function(self_inv, prefab, amount, checkallcontainers)
                 if checkallcontainers then
@@ -9035,7 +9108,8 @@ if HS_CFG.REDUCE_240HZ_CHURN then
         else
             -- Third-party mod wrapped Has() (e.g. Craft From Nearby Chests):
             -- use mathematically exact per-rebuild memoization calling the mod's own Has()!
-            local memo = {}
+            local memo = fast_memo ~= nil and fast_memo.has_memo or {}
+            if fast_memo ~= nil then fast_memo.has_memo = memo end
             local function make_memo(orig_fn)
                 return function(self_inv, prefab, amount, checkallcontainers)
                     if checkallcontainers and prefab ~= nil and type(amount) == "number" then
@@ -9280,6 +9354,7 @@ if HS_CFG.REDUCE_240HZ_CHURN then
             hud._hs_skin_version = (hud._hs_skin_version or 0) + 1
             hud._hs_rebuild_gen = (hud._hs_rebuild_gen or 0) + 1
             hud._hs_recipe_eval_memo = nil
+            hud._hs_recipe_job = nil
             hud._hs_sweep_keys = nil
             hud._hs_sweep_idx = 1
             if hud._hs_recipes_initialized then
@@ -9294,6 +9369,7 @@ if HS_CFG.REDUCE_240HZ_CHURN then
                 hud._hs_skin_version = (hud._hs_skin_version or 0) + 1
             end
             hud._hs_rebuild_gen = (hud._hs_rebuild_gen or 0) + 1
+            hud._hs_recipe_job = nil
             hud._hs_sweep_keys = nil
             hud._hs_sweep_idx = 1
             if hud._hs_recipes_initialized and type(hud.valid_recipes) == "table" then
@@ -9305,7 +9381,8 @@ if HS_CFG.REDUCE_240HZ_CHURN then
         for _, event in ipairs({ "techtreechange", "onactivateskill", "onrespecskill", "prototyperactivated", "prototyperdeactivated" }) do
             pcall(owner.ListenForEvent, owner, event, invalidate_tech)
         end
-        for _, event in ipairs({ "skinchange", "setskin", "onloadskin", "ms_playerjoined", "ms_playerleft", "equip", "unequip" }) do
+        for _, event in ipairs({ "skinchange", "setskin", "onloadskin", "ms_playerjoined", "ms_playerleft", "equip", "unequip",
+            "itemget", "itemlose", "stacksizechange", "inventorydirty" }) do
             pcall(owner.ListenForEvent, owner, event, invalidate_skin)
         end
     end
@@ -9465,6 +9542,20 @@ if HS_CFG.REDUCE_240HZ_CHURN then
         return list
     end
 
+    local function HsGetRecipeJob(hud, owner, all_recipes, gen)
+        local job = hud._hs_recipe_job
+        if job == nil or job.gen ~= gen then
+            local ctx = HsCreateRebuildContext(owner)
+            if ctx == nil then return nil end
+            local keys = {}
+            job = { gen = gen, ctx = ctx, pinned = HsCollectPinnedRecipeNames(hud), keys = keys,
+                fast_memo = {}, recipe_iter = next, recipe_state = all_recipes, recipe_key = nil, keys_ready = false }
+            hud._hs_recipe_job = job
+            hud._hs_sweep_keys = keys
+        end
+        return job
+    end
+
     local function HsEvalPinnedAndSlice(hud, budget_sec, max_fallback_cnt)
         local owner = hud.owner
         local inv_rep = owner ~= nil and owner.replica ~= nil and owner.replica.inventory or nil
@@ -9472,10 +9563,13 @@ if HS_CFG.REDUCE_240HZ_CHURN then
         if inv_rep == nil or type(inv_rep.Has) ~= "function" or type(all_recipes) ~= "table" then
             return false, true
         end
-        local ctx = HsCreateRebuildContext(owner)
-        if ctx == nil then
+        HsBindRecipeInvalidation(hud)
+        local gen = hud._hs_rebuild_gen or 1
+        local job = HsGetRecipeJob(hud, owner, all_recipes, gen)
+        if job == nil then
             return false, true
         end
+        local ctx = job.ctx
         local fn_clock = rawget(GLOBAL, "GetTimeRealSeconds")
         local clock_scale = 1.0
         if type(fn_clock) ~= "function" then
@@ -9488,13 +9582,35 @@ if HS_CFG.REDUCE_240HZ_CHURN then
             clock_scale = 1.0
         end
         local start_t = fn_clock ~= nil and fn_clock() or nil
+        if not job.keys_ready then
+            local scanned = 0
+            while scanned < 64 do
+                if start_t ~= nil and ((fn_clock() - start_t) * clock_scale) >= budget_sec then
+                    break
+                end
+                local key, recipe = job.recipe_iter(job.recipe_state, job.recipe_key)
+                if key == nil then
+                    job.keys_ready = true
+                    job.recipe_iter, job.recipe_state, job.recipe_key = nil, nil, nil
+                    break
+                end
+                job.recipe_key = key
+                scanned = scanned + 1
+                if type(recipe) == "table" and recipe.name ~= nil then
+                    job.keys[#job.keys + 1] = recipe.name
+                end
+            end
+            if not job.keys_ready then
+                return true, false
+            end
+        end
         local max_cnt = math.min(max_fallback_cnt or 8, 8)
-        local restore_has = HsInstallCraftHasFastPath(owner, inv_rep)
+        local restore_has = HsInstallCraftHasFastPath(owner, inv_rep, job.fast_memo)
         local done = false
         local ok, err = pcall(function()
-            local gen = hud._hs_rebuild_gen or 1
+            local gen = job.gen
             local cnt = 0
-            local pinned = HsCollectPinnedRecipeNames(hud)
+            local pinned = job.pinned
             for i = 1, #pinned do
                 if cnt >= max_cnt then
                     break
@@ -9512,16 +9628,7 @@ if HS_CFG.REDUCE_240HZ_CHURN then
                     end
                 end
             end
-            local keys = hud._hs_sweep_keys
-            if keys == nil then
-                keys = {}
-                for _, r in pairs(all_recipes) do
-                    if type(r) == "table" and r.name ~= nil then
-                        keys[#keys + 1] = r.name
-                    end
-                end
-                hud._hs_sweep_keys = keys
-            end
+            local keys = job.keys
             local idx = hud._hs_sweep_idx or 1
             local n_keys = #keys
             while idx <= n_keys do
@@ -9565,16 +9672,34 @@ if HS_CFG.REDUCE_240HZ_CHURN then
         if not hud._hs_deferred_full_rebuild and not is_open then
             return
         end
+        HsBindRecipeInvalidation(hud)
         local gen = hud._hs_rebuild_gen or 0
+        local entry = hud.valid_recipes and hud.valid_recipes[recipe_name] or nil
+        if entry ~= nil and entry._hs_gen == gen then
+            latency_stats.craft_eval_cache_hits = latency_stats.craft_eval_cache_hits + 1
+            local meta = entry.meta
+            local builder = hud.owner ~= nil and hud.owner.replica ~= nil and hud.owner.replica.builder or nil
+            local recipe = rawget(GLOBAL, "AllRecipes")
+            recipe = type(recipe) == "table" and recipe[recipe_name] or nil
+            if meta ~= nil and builder ~= nil and recipe ~= nil
+                and (meta.build_state == "has_ingredients" or meta.build_state == "no_ingredients" or meta.build_state == "prototype") then
+                meta.can_build = builder:HasIngredients(recipe)
+                if meta.build_state ~= "prototype" then
+                    meta.build_state = meta.can_build and "has_ingredients" or "no_ingredients"
+                end
+            end
+            return
+        end
         local all_recipes = rawget(GLOBAL, "AllRecipes")
         local r = type(all_recipes) == "table" and all_recipes[recipe_name] or nil
         local owner = hud.owner
         local inv_rep = owner ~= nil and owner.replica ~= nil and owner.replica.inventory or nil
-        local ctx = HsCreateRebuildContext(owner)
+        local job = type(all_recipes) == "table" and HsGetRecipeJob(hud, owner, all_recipes, gen) or nil
+        local ctx = job ~= nil and job.ctx or nil
         if r == nil or inv_rep == nil or type(inv_rep.Has) ~= "function" or ctx == nil then
             return
         end
-        local restore_has = HsInstallCraftHasFastPath(owner, inv_rep)
+        local restore_has = HsInstallCraftHasFastPath(owner, inv_rep, job.fast_memo)
         pcall(HsEvalSingleRecipe, hud, r, ctx, gen)
         restore_has()
     end
@@ -9599,7 +9724,7 @@ if HS_CFG.REDUCE_240HZ_CHURN then
                 self._hs_rebuild_gen = (self._hs_rebuild_gen or 0) + 1
                 self._hs_sweep_idx = 1
                 self._hs_deferred_full_rebuild = true
-                local ok_s, done = HsEvalPinnedAndSlice(self, 0.0006, 20)
+                local ok_s, done = HsEvalPinnedAndSlice(self, 0.0005, 1)
                 if ok_s then
                     if not done then
                         latency_stats.craft_ui_deferred = latency_stats.craft_ui_deferred + 1
@@ -9636,8 +9761,9 @@ if HS_CFG.REDUCE_240HZ_CHURN then
             local orig_OnUpdate = hud.OnUpdate
             hud.OnUpdate = function(self, dt, ...)
                 orig_OnUpdate(self, dt, ...)
-                if self._hs_deferred_full_rebuild and self._hs_sweep_idx ~= nil then
-                    local ok_s, done = HsEvalPinnedAndSlice(self, 0.0005, 12)
+                if self._hs_deferred_full_rebuild and self._hs_sweep_idx ~= nil
+                    and type(self.IsCraftingOpen) == "function" and not self:IsCraftingOpen() then
+                    local ok_s, done = HsEvalPinnedAndSlice(self, 0.0005, 1)
                     if not ok_s then
                         self._hs_deferred_full_rebuild = false
                         self._hs_sweep_idx = nil
@@ -9678,6 +9804,10 @@ if HS_CFG.REDUCE_240HZ_CHURN then
             local pb = hud.pinbar
             local orig_RefreshPinned = pb.RefreshPinnedRecipes
             pb.RefreshPinnedRecipes = function(pb_self, ...)
+                local job = hud._hs_recipe_job
+                if job ~= nil then
+                    job.pinned = HsCollectPinnedRecipeNames(hud)
+                end
                 if hud._hs_deferred_full_rebuild then
                     HsEvalPinnedAndSlice(hud, 0.0005, 16)
                 end
@@ -9933,8 +10063,9 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
 
     -- 5. Add only the 2 truly new visual toggles into right-column empty rows 6 & 7 (below Dynamic Tree Shadows)
     local function CreateNativeGraphicsSpinner(labeltext, spinnerdata, tooltip_text)
-        local w = TEMPLATES.LabelSpinner(labeltext, spinnerdata, 200, 220, 36, 5, nil, nil, -50, nil, nil, tooltip_text)
-        w.bg = w:AddChild(TEMPLATES.ListItemBackground(200 + 220 + 5 + 15, 36 + 5))
+        local templates = GetOptionsTemplates()
+        local w = templates.LabelSpinner(labeltext, spinnerdata, 200, 220, 36, 5, nil, nil, -50, nil, nil, tooltip_text)
+        w.bg = w:AddChild(templates.ListItemBackground(200 + 220 + 5 + 15, 36 + 5))
         w.bg:SetPosition(-40, 0)
         w.bg:MoveToBack()
         return w.spinner
@@ -13125,6 +13256,14 @@ local function InstallOptionsScreenLazyControls()
     end
 end
 
+if type(AddGamePostInit) == "function" then
+    AddGamePostInit(function()
+        pcall(InstallOptionsScreenLazyControls)
+    end)
+else
+    pcall(InstallOptionsScreenLazyControls)
+end
+
 -- Track 2C: Smart IME Shield + Focus Modifier Self-Heal
 -- Tracks active TextEdit widgets & HUD gameplay state so C++ detaches IME during WASD gameplay
 -- (preventing fullscreen CJK IME key swallowing) and restores IME cleanly in chat/console/menus.
@@ -13287,7 +13426,6 @@ end
 
 if type(AddGamePostInit) == "function" then
     AddGamePostInit(function()
-        pcall(InstallOptionsScreenLazyControls)
         pcall(InstallStatsTransitionGuard)
     end)
 end

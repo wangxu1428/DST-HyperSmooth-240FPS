@@ -128,6 +128,8 @@ struct ThreadState {
     bool     scValid         = false;
     int32_t  sc[4]           = {};
     int8_t   caps[kNumCaps] = { -1, -1, -1, -1, -1, -1 };
+    uint64_t clearEpoch = 0;
+    uint64_t fboEpoch = 0;
     uint32_t boundTex2D[kMaxTexUnits] = {
         kInvalidId, kInvalidId, kInvalidId, kInvalidId,
         kInvalidId, kInvalidId, kInvalidId, kInvalidId,
@@ -252,6 +254,7 @@ struct ThreadState {
     void OnMakeCurrent(void* ctx) {
         Reset();
         curContext = ctx;
+        NotifyFramebufferBoundary();
     }
 
     // Returns true if the real GL call MUST be invoked; false if redundant (skipped).
@@ -774,6 +777,61 @@ struct ThreadState {
         std::memcpy(s.words, data, byteLen);
         return true;
     }
+
+    struct LogicStateView {
+        bool stencilKnown = false, stencilEnabled = false;
+        uint32_t stencilFunc = kInvalidId, stencilFuncMask = 0u, stencilWriteMask = 0u;
+        int32_t stencilRef = 0;
+        uint32_t stencilOpFail = kInvalidId, stencilOpZfail = kInvalidId, stencilOpZpass = kInvalidId;
+        bool colorMaskKnown = false;
+        uint8_t colorMask = 0u;
+        bool depthTestKnown = false, depthTest = false, depthWriteKnown = false, depthWrite = false;
+        uint32_t depthFunc = kInvalidId;
+        bool blendEnabledKnown = false, blendEnabled = false, blendFuncKnown = false;
+        uint32_t blendSrc = kInvalidId, blendDst = kInvalidId, blendEquation = kInvalidId;
+        bool scissorEnabledKnown = false, scissorEnabled = false, scissorBoxKnown = false;
+        int32_t scissorBox[4]{};
+        bool viewportKnown = false;
+        int32_t viewportBox[4]{};
+        uint32_t program = kInvalidId;
+        uint64_t clearEpoch = 0u, fboEpoch = 0u;
+
+        bool IsComplete() const noexcept {
+            return stencilKnown && colorMaskKnown && depthTestKnown && depthWriteKnown &&
+                   depthFunc != kInvalidId && blendEnabledKnown && blendFuncKnown &&
+                   scissorEnabledKnown && (!scissorEnabled || scissorBoxKnown) &&
+                   viewportKnown && program != kInvalidId;
+        }
+    };
+
+    LogicStateView ReadLogicState() const noexcept {
+        LogicStateView v{};
+        v.stencilEnabled = caps[4] == 1;
+        v.stencilKnown = caps[4] >= 0 && (!v.stencilEnabled ||
+            (stencilFuncValid && stencilWriteMaskValid && stencilOpValid));
+        if (stencilFuncValid) { v.stencilFunc = stencilFunc; v.stencilRef = stencilRef; v.stencilFuncMask = stencilFuncMask; }
+        if (stencilWriteMaskValid) v.stencilWriteMask = stencilWriteMask;
+        if (stencilOpValid) { v.stencilOpFail = stencilOpFail; v.stencilOpZfail = stencilOpZfail; v.stencilOpZpass = stencilOpZpass; }
+        v.colorMaskKnown = colorMask >= 0;
+        v.colorMask = v.colorMaskKnown ? static_cast<uint8_t>(colorMask) : 0u;
+        v.depthTestKnown = caps[1] >= 0; v.depthTest = caps[1] == 1;
+        v.depthWriteKnown = depthMask >= 0; v.depthWrite = depthMask == 1;
+        v.depthFunc = depthFunc;
+        v.blendEnabledKnown = caps[0] >= 0; v.blendEnabled = caps[0] == 1;
+        v.blendFuncKnown = blendSrc != kInvalidId && blendDst != kInvalidId && blendEq != kInvalidId;
+        v.blendSrc = blendSrc; v.blendDst = blendDst; v.blendEquation = blendEq;
+        v.scissorEnabledKnown = caps[3] >= 0; v.scissorEnabled = caps[3] == 1;
+        v.scissorBoxKnown = scValid;
+        if (scValid) for (int i = 0; i < 4; ++i) v.scissorBox[i] = sc[i];
+        v.viewportKnown = vpValid;
+        if (vpValid) for (int i = 0; i < 4; ++i) v.viewportBox[i] = vp[i];
+        v.program = curProgram; v.clearEpoch = clearEpoch; v.fboEpoch = fboEpoch;
+        return v;
+    }
+
+    void NotifyClearBoundary() noexcept { ++clearEpoch; }
+    void NotifyFramebufferBoundary() noexcept { ++fboEpoch; }
+    void NotifyUnknownStateBoundary() noexcept { ++fboEpoch; }
 
     void InvalidateUniform(uint32_t program, int32_t loc) {
         if (loc < 0 || loc >= static_cast<int32_t>(kMaxUniLocs)) return;

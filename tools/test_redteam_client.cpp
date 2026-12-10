@@ -6047,7 +6047,7 @@ int main() {
             CHECK(ring.TryUploadCompressedTexImage2D(mockComp, 0x0DE1u, 0, 0x83F3u, 64, 64, 0,
                                                      static_cast<int32_t>(dxt1.size()), dxt1.data()));
             CHECK(ring.IsActive());
-            CHECK(ring.ActiveSlotBytes() == hs_pbo_tex::kTightSlotBytes);
+            CHECK(ring.ActiveSlotBytes() == hs_pbo_tex::kUltraTightSlotBytes);
             CHECK(mp.boundUnpack == 0u); // MUST unbind PBO after upload!
             CHECK(mp.lastUploadBound == mp.allocBufId);
             CHECK(mp.lastUploadOff == 0u);
@@ -6080,7 +6080,7 @@ int main() {
 
             for (uint32_t s = 1u; s < hs_pbo_tex::kFramesInFlight; ++s) {
                 CHECK(ring.TryUploadCompressedTexImage2D(mockComp, 0x0DE1u, 0, 0x83F3u, 64, 64, 0, 512, dxt1.data()));
-                CHECK(mp.lastUploadOff == static_cast<size_t>(s) * hs_pbo_tex::kTightSlotBytes);
+                CHECK(mp.lastUploadOff == static_cast<size_t>(s) * hs_pbo_tex::kUltraTightSlotBytes);
                 ring.OnEndFrame();
             }
             CHECK(mp.fenceCreateCount == hs_pbo_tex::kFramesInFlight);
@@ -6106,7 +6106,7 @@ int main() {
             ring.ReleaseGpu(true);
             CHECK(!ring.IsActive());
             CHECK(mp.unmapCount == 1u);
-            CHECK(mp.deleteBufCount == 3u); // 2 failed attempts (96MB, 24MB) + 1 active 12MB buffer
+            CHECK(mp.deleteBufCount == 4u); // 3 failed attempts (96MB, 48MB, 24MB) + 1 active 12MB buffer
             CHECK(mp.fenceDeleteCount == mp.fenceCreateCount);
             s_mp = nullptr;
         }
@@ -6697,14 +6697,14 @@ int main() {
 
             hs_pbo_tex::PersistentPboTexRing ring;
             ring.SetOps(ops);
-            ring.SetSlotBytes(hs_pbo_tex::kTightSlotBytes); // 2 MB x 6 = 12 MB
+            ring.SetSlotBytes(hs_pbo_tex::kTightSlotBytes); // 4 MB x 6 = 24 MB
             ring.SetEnabled(true);
 
             auto mockComp = [&](uint32_t, int32_t, uint32_t, int32_t, int32_t, int32_t, int32_t, const void* ptr) {
                 p6.lastOff = reinterpret_cast<uintptr_t>(ptr);
             };
             std::vector<uint8_t> blk1M(1024u * 1024u, 0x33u);
-            std::vector<uint8_t> blk15M(1536u * 1024u, 0x77u);
+            std::vector<uint8_t> blk25M(2560u * 1024u, 0x77u);
 
             // Fill and fence all 6 slots (fences 0..5 correspond to slots 0..5)
             for (uint32_t s = 0u; s < hs_pbo_tex::kFramesInFlight; ++s) {
@@ -6723,17 +6723,17 @@ int main() {
             const std::vector<uint8_t> slot1Guard(p6.storage.begin() + hs_pbo_tex::kTightSlotBytes,
                                                   p6.storage.begin() + hs_pbo_tex::kTightSlotBytes + 4096);
             CHECK(ring.TryUploadCompressedTexImage2D(mockComp, 0x0DE1u, 0, 0x83F3u, 512, 512, 0,
-                                                     static_cast<int32_t>(blk15M.size()), blk15M.data()));
+                                                     static_cast<int32_t>(blk25M.size()), blk25M.data()));
             CHECK(p6.lastOff == 2u * hs_pbo_tex::kTightSlotBytes);
             CHECK(ring.SlotSkips() == 1u);
             CHECK(p6.maxFlags == 0u && p6.maxTimeout == 0ULL);
             CHECK(std::equal(slot0Guard.begin(), slot0Guard.end(), p6.storage.begin()));
             CHECK(std::equal(slot1Guard.begin(), slot1Guard.end(), p6.storage.begin() + hs_pbo_tex::kTightSlotBytes));
 
-            // Mid-frame spill: slot 2 has 1.5MB used (only 0.5MB free); uploading another 1.5MB MUST fence slot 2 FIRST
+            // Mid-frame spill: slot 2 has 2.5MB used (only 1.5MB free); uploading another 2.5MB MUST fence slot 2 FIRST
             // and spill into free slot 3 (fenceCreate 6 -> 7, SlotSkips 1 -> 2)!
             CHECK(ring.TryUploadCompressedTexImage2D(mockComp, 0x0DE1u, 0, 0x83F3u, 512, 512, 0,
-                                                     static_cast<int32_t>(blk15M.size()), blk15M.data()));
+                                                     static_cast<int32_t>(blk25M.size()), blk25M.data()));
             CHECK(p6.fenceCreate == 7u); // old touched slot 2 fenced BEFORE leaving it!
             CHECK(p6.lastOff == 3u * hs_pbo_tex::kTightSlotBytes);
             CHECK(ring.SlotSkips() == 2u);
@@ -8475,12 +8475,12 @@ int main() {
             CHECK(fnPeek.find("0x0219u") != std::string::npos);
             CHECK(cppSrc.find("g_mouseMoveCoalesced") == std::string::npos);
 
-            // (c) FastSmoothCollectGarbage clamps 0.00080f, handles curFps == 0 via 6000.0, and logs [DIAG][GC_SPIKE]
+            // (c) FastSmoothCollectGarbage clamps 0.00080f, handles curFps == 0 via 6000.0, and logs [DIAG][GC_STEP]
             const std::string fnGc = sliceFunc("extern \"C\" void FastSmoothCollectGarbage(", "void PrepareSmoothLuaGcHook(");
             CHECK(fnGc.find("0.00080f") != std::string::npos);
             CHECK(fnGc.find("0.00160f") == std::string::npos);
             CHECK(fnGc.find("6000.0") != std::string::npos);
-            CHECK(fnGc.find("[DIAG][GC_SPIKE]") != std::string::npos);
+            CHECK(fnGc.find("[DIAG][GC_STEP]") != std::string::npos);
 
             // (d) [DIAG][LUA_SPIKE], [DIAG][STENCIL_SRC], and [SB_XRAY] vb=(...) telemetry present
             const std::string fnLuaUpd = sliceFunc("static uint64_t HookClientLuaUpdate(", "static void SampleClientNetTelemetry(");
@@ -10077,8 +10077,47 @@ int main() {
         writesStencil.writeMask = 0xFFu;
         writesStencil.opZpass = 0x1E01u;
         CHECK(readOnly.IsReadOnly() && !writesStencil.IsReadOnly());
+        // [50] Full stencil state matrix: every comparison/op field changes the key.
+        StencilStateKey matrixBase{};
+        matrixBase.enabled=true; matrixBase.writeMask=0xFFu; matrixBase.opZpass=0x1E01u;
+        StencilStateKey matrixVariant=matrixBase;
+        matrixVariant.func=0x0202u; CHECK(matrixVariant != matrixBase);
+        matrixVariant=matrixBase; matrixVariant.ref=3; CHECK(matrixVariant != matrixBase);
+        matrixVariant=matrixBase; matrixVariant.funcMask=0x0Fu; CHECK(matrixVariant != matrixBase);
+        matrixVariant=matrixBase; matrixVariant.opFail=0x1E01u; CHECK(matrixVariant != matrixBase);
+        matrixVariant=matrixBase; matrixVariant.opZfail=0x1E01u; CHECK(matrixVariant != matrixBase);
+        matrixVariant=matrixBase; matrixVariant.opZpass=0x1E00u; CHECK(matrixVariant != matrixBase);
+        StencilWriteBatchKey colorMasked{}; colorMasked.stencil=matrixBase; colorMasked.colorMask=0u;
+        CHECK(!colorMasked.stencil.IsReadOnly()); // cm=0 does not disable stencil writes.
+        auto colorMaskChanged=StencilWriteBatchKey{}; colorMaskChanged.stencil=matrixBase; colorMaskChanged.colorMask=0xFu;
+        CHECK(colorMasked != colorMaskChanged);
+        StencilStateKey zeroWriteMask=matrixBase; zeroWriteMask.writeMask=0u;
+        CHECK(zeroWriteMask.IsReadOnly());
+        StencilStateKey keepOnly=matrixBase; keepOnly.opFail=keepOnly.opZfail=keepOnly.opZpass=0x1E00u;
+        CHECK(keepOnly.IsReadOnly());
+        struct StencilControllerMock { uint32_t flushes=0; } scm{};
+        StencilWriteBatchController stencilCtl;
+        stencilCtl.SetFlushCallback([](void* p) { ++static_cast<StencilControllerMock*>(p)->flushes; }, &scm);
+        stencilCtl.SetCanaryVerified(true);
+        StencilWriteBatchKey sk{}; sk.known=true; sk.uniformsKnown=true;
+        sk.stencil=matrixBase; sk.blendEnabled=false; sk.fboEpoch=1; sk.clearEpoch=1;
+        CHECK(stencilCtl.BeginDraw(sk,true)==StencilWriteMode::WritableQueued);
+        CHECK(stencilCtl.BeginDraw(sk,true)==StencilWriteMode::WritableQueued); // same ref/state coalesces
+        CHECK(stencilCtl.QueuedDraws()==2u);
+        auto changedStencilKey=sk; changedStencilKey.stencil.ref++;
+        CHECK(stencilCtl.BeginDraw(changedStencilKey,true)==StencilWriteMode::WritableDirect);
+        CHECK(scm.flushes==1u); // different ref flushes and fails closed
+        CHECK(stencilCtl.BeginDraw(sk,true)==StencilWriteMode::WritableQueued);
+        ++sk.clearEpoch;
+        CHECK(stencilCtl.BeginDraw(sk,true)==StencilWriteMode::WritableDirect);
+        CHECK(scm.flushes==2u); // clear boundary
+        sk.clearEpoch=2; CHECK(stencilCtl.BeginDraw(sk,true)==StencilWriteMode::WritableQueued);
+        ++sk.fboEpoch;
+        CHECK(stencilCtl.BeginDraw(sk,true)==StencilWriteMode::WritableDirect);
+        CHECK(scm.flushes==3u); // FBO boundary
 
-        struct BatchMock { uint32_t next = 1u, draws = 0u; };
+
+        struct BatchMock { uint32_t next = 1u, draws = 0u; int32_t arrSize = 0, elemSize = 0; };
         static BatchMock* sbMock = nullptr;
         BatchMock bm{}; sbMock = &bm;
         GlBatchOps sops{};
@@ -10086,9 +10125,16 @@ int main() {
         sops.glGenBuffers = [](int32_t n, uint32_t* p) WINAPI { for (int32_t i=0;i<n;++i) p[i]=sbMock->next++; };
         sops.glDeleteBuffers = [](int32_t, const uint32_t*) WINAPI {};
         sops.glBindBuffer = [](uint32_t, uint32_t) WINAPI {};
-        sops.glBufferData = [](uint32_t, ptrdiff_t, const void*, uint32_t) WINAPI {};
+        sops.glBufferData = [](uint32_t target, ptrdiff_t sz, const void*, uint32_t) WINAPI {
+            if (target == kGlArrayBuffer) sbMock->arrSize = static_cast<int32_t>(sz);
+            else if (target == kGlElementArrayBuffer) sbMock->elemSize = static_cast<int32_t>(sz);
+        };
         sops.glBufferSubData = [](uint32_t, ptrdiff_t, ptrdiff_t, const void*) WINAPI {};
-        sops.glGetBufferParameteriv = [](uint32_t, uint32_t, int32_t* p) WINAPI { if (p) *p=1<<20; };
+        sops.glGetBufferParameteriv = [](uint32_t target, uint32_t pname, int32_t* p) WINAPI {
+            if (!p) return;
+            if (pname == 0x8764u) *p = (target == kGlArrayBuffer) ? sbMock->arrSize : sbMock->elemSize;
+            else *p = 0;
+        };
         sops.glActiveTexture = [](uint32_t) WINAPI {};
         sops.glBindTexture = [](uint32_t, uint32_t) WINAPI {};
         sops.glUniform1f = [](int32_t, float) WINAPI {};
@@ -10195,6 +10241,7 @@ int main() {
         };
         cops.glGetUniformLocation=[](uint32_t,const char*) WINAPI -> int32_t { return -1; };
         cops.glGetUniformfv=[](uint32_t,int32_t,float* p) WINAPI { if(p)std::memset(p,0,16*sizeof(float)); };
+        cops.glGetUniformiv=[](uint32_t,int32_t,int32_t* p) WINAPI { if(p)*p=0; };
         cops.glIsEnabled=[](uint32_t) WINAPI -> uint8_t { return 0; };
         cops.glActiveTexture=[](uint32_t) WINAPI {};
         cops.glBindTexture=[](uint32_t,uint32_t) WINAPI {};
@@ -10213,15 +10260,34 @@ int main() {
         cops.glGetVertexAttribPointerv=[](uint32_t,uint32_t,void** p) WINAPI { if(p)*p=nullptr; };
         sb.SetOps(cops); sb.SetGpuDrivenPreferred(false);
         CHECK(sb.VerifyStandardAnimCanary(10u,prog));
-        CHECK(prog.canaryAttempted && prog.canaryVerifiedStandardAnim && !prog.canaryFailed && prog.canaryMaxDiff==0u && prog.canaryProfileMask==1u);
+        CHECK(prog.canaryAttempted && prog.canaryVerifiedStandardAnim && !prog.canaryFailed && prog.canaryFailStage==hs_sprite_batch::kCanaryOk && prog.canaryMaxDiff==0u && prog.canaryProfileMask==1u);
         CHECK(c.stateCalls>0 && c.reads==2u);
         c={}; cm=&c; c.mode=1;
         CHECK(!sb.VerifyStandardAnimCanary(10u,prog));
-        CHECK(prog.canaryAttempted && !prog.canaryVerifiedStandardAnim && prog.canaryFailed && prog.canaryMaxDiff==30u);
+        CHECK(prog.canaryAttempted && !prog.canaryVerifiedStandardAnim && prog.canaryFailed && prog.canaryFailStage==hs_sprite_batch::kCanaryPixelMismatch && prog.canaryMaxDiff==30u);
         c={}; cm=&c; c.mode=2;
         CHECK(!sb.VerifyStandardAnimCanary(10u,prog));
-        CHECK(prog.canaryAttempted && !prog.canaryVerifiedStandardAnim && prog.canaryFailed && prog.canaryMaxDiff==0u);
+        CHECK(prog.canaryAttempted && !prog.canaryVerifiedStandardAnim && prog.canaryFailed && prog.canaryFailStage==hs_sprite_batch::kCanaryAllZeroPixels && prog.canaryMaxDiff==0u);
         CHECK(c.stateCalls>0 && c.reads==2u);
+        // Bloom pass canary: locBatchCMult/locBatchCAdd are -1, alpha-only output passes!
+        {
+            auto bloomProg = prog;
+            bloomProg.isBloomPass = true;
+            bloomProg.locBatchCMult = -1;
+            bloomProg.locBatchCAdd = -1;
+            bloomProg.locColourXform = -1;
+            c={}; cm=&c;
+            CHECK(sb.VerifyStandardAnimCanary(11u,bloomProg));
+            CHECK(bloomProg.canaryVerifiedStandardAnim && bloomProg.canaryFailStage==hs_sprite_batch::kCanaryOk);
+        }
+        // Missing proc diagnostic stage check
+        {
+            auto missOps = cops; missOps.glUseProgram = nullptr;
+            sb.SetOps(missOps);
+            CHECK(!sb.VerifyStandardAnimCanary(10u,prog));
+            CHECK(prog.canaryFailStage == hs_sprite_batch::kCanaryMissingProc);
+            sb.SetOps(cops);
+        }
         c={}; cm=&c;
         CHECK(sb.VerifyStandardAnimCanary(10u,prog) && prog.canaryVerifiedStandardAnim);
         sb.OnStencilState(readOnly,true);
@@ -10258,7 +10324,7 @@ int main() {
             uops.glEnableVertexAttribArray=[](uint32_t){}; uops.glDisableVertexAttribArray=[](uint32_t){};
             uops.glDrawElements=[](uint32_t,int32_t,uint32_t,const void*){++um->draws;};
             uops.glGetIntegerv=[](uint32_t pname,int32_t* p){if(p&&pname==0x8872u)*p=32;};
-            uops.glGetBufferParameteriv=[](uint32_t, uint32_t, int32_t* p){if(p)*p=1024*1024;};
+            uops.glGetBufferParameteriv=[](uint32_t target, uint32_t pname, int32_t* p){if(p)*p=(pname==hs_sprite_batch::kGlBufferSize)?static_cast<int32_t>((target==hs_ui_batch::kGlArrayBuffer?um->vb:um->ib).size()):0;};
             UiBatcher ub; ub.SetOps(uops); ub.SetEnabled(true);
             UiProgInfo inf{}; inf.kind=UiProgKind::UiBasic; inf.eligible=true; inf.locPos=0; inf.locUv=1; inf.locDiffuse=2; inf.locMatrixPVW=10; inf.locSampler0=11;
             ub.OnUseProgram(51u,&inf); ub.OnActiveTexture(0x84C0u); ub.OnBindTexture(0x0DE1u,101u);

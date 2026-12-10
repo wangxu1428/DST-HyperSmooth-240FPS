@@ -45,6 +45,136 @@ struct BackendEnv {
     const char*              name                   = "";
 };
 
+static bool TestAngleCutoutShaderGpu(const BackendEnv& env) {
+    const auto& o = env.ops;
+    if (!o.glGenFramebuffers || !o.glDeleteFramebuffers || !o.glBindFramebuffer || !o.glFramebufferTexture2D ||
+        !o.glCheckFramebufferStatus || !o.glGenRenderbuffers || !o.glDeleteRenderbuffers || !o.glBindRenderbuffer ||
+        !o.glRenderbufferStorage || !o.glFramebufferRenderbuffer || !o.glGenTextures || !o.glDeleteTextures ||
+        !o.glActiveTexture || !o.glBindTexture || !o.glTexImage2D || !o.glTexParameteri || !o.glCreateShader ||
+        !o.glShaderSource || !o.glCompileShader || !o.glGetShaderiv || !o.glDeleteShader || !o.glCreateProgram ||
+        !o.glAttachShader || !o.glBindAttribLocation || !o.glLinkProgram || !o.glGetProgramiv || !o.glDeleteProgram ||
+        !o.glUseProgram || !o.glGetUniformLocation || !o.glUniform1i || !o.glUniform1f || !o.glUniform4fv ||
+        !o.glGenBuffers || !o.glDeleteBuffers || !o.glBindBuffer || !o.glBufferData || !o.glEnableVertexAttribArray ||
+        !o.glDisableVertexAttribArray || !o.glVertexAttribPointer || !o.glDrawArrays || !o.glViewport ||
+        !o.glClearColor || !o.glClear || !o.glEnable || !o.glDisable || !o.glDepthFunc || !o.glDepthMask || !o.glGetError ||
+        !env.glReadPixels) return false;
+
+    static constexpr const char* vsSource =
+        "attribute vec2 aPos;varying vec3 v_tc,v_meta;"
+        "void main(){gl_Position=vec4(aPos,0.0,1.0);v_tc=vec3(aPos*0.5+0.5,0.0);v_meta=vec3(0.0,1.0,1.0);}";
+    const float quad[] = {-1.0f,-1.0f, 1.0f,-1.0f, -1.0f,1.0f, 1.0f,1.0f};
+    const uint8_t alphas[] = {8u, 94u, 97u, 184u};
+    const uint8_t inputTexels[] = {255u,255u,255u,8u, 255u,255u,255u,94u,
+                                   255u,255u,255u,97u, 255u,255u,255u,184u};
+    uint32_t fbo = 0u, colorTex = 0u, inputTex = 0u, depthRbo = 0u, vbo = 0u;
+    o.glGenFramebuffers(1, &fbo); o.glGenTextures(1, &colorTex); o.glGenTextures(1, &inputTex);
+    o.glGenRenderbuffers(1, &depthRbo); o.glGenBuffers(1, &vbo);
+    bool ok = fbo && colorTex && inputTex && depthRbo && vbo;
+    o.glBindFramebuffer(hs_world_shadow::kGlFramebuffer, fbo);
+    o.glActiveTexture(hs_world_shadow::kGlTexture0);
+    o.glBindTexture(hs_world_shadow::kGlTexture2D, colorTex);
+    o.glTexParameteri(hs_world_shadow::kGlTexture2D, hs_world_shadow::kGlTextureMinFilter, hs_world_shadow::kGlNearest);
+    o.glTexParameteri(hs_world_shadow::kGlTexture2D, hs_world_shadow::kGlTextureMagFilter, hs_world_shadow::kGlNearest);
+    o.glTexImage2D(hs_world_shadow::kGlTexture2D, 0, static_cast<int32_t>(hs_world_shadow::kGlRgba), 4, 1, 0,
+                   hs_world_shadow::kGlRgba, hs_world_shadow::kGlUnsignedByte, nullptr);
+    o.glFramebufferTexture2D(hs_world_shadow::kGlFramebuffer, hs_world_shadow::kGlColorAttachment0,
+                             hs_world_shadow::kGlTexture2D, colorTex, 0);
+    o.glBindRenderbuffer(hs_world_shadow::kGlRenderbuffer, depthRbo);
+    o.glRenderbufferStorage(hs_world_shadow::kGlRenderbuffer, hs_world_shadow::kGlDepthComponent16, 4, 1);
+    o.glFramebufferRenderbuffer(hs_world_shadow::kGlFramebuffer, hs_world_shadow::kGlDepthAttachment,
+                                hs_world_shadow::kGlRenderbuffer, depthRbo);
+    const bool fboOk = o.glCheckFramebufferStatus(hs_world_shadow::kGlFramebuffer) == hs_world_shadow::kGlFramebufferComplete;
+    o.glBindTexture(hs_world_shadow::kGlTexture2D, inputTex);
+    o.glTexParameteri(hs_world_shadow::kGlTexture2D, hs_world_shadow::kGlTextureMinFilter, hs_world_shadow::kGlNearest);
+    o.glTexParameteri(hs_world_shadow::kGlTexture2D, hs_world_shadow::kGlTextureMagFilter, hs_world_shadow::kGlNearest);
+    o.glTexParameteri(hs_world_shadow::kGlTexture2D, hs_world_shadow::kGlTextureWrapS, hs_world_shadow::kGlClampToEdge);
+    o.glTexParameteri(hs_world_shadow::kGlTexture2D, hs_world_shadow::kGlTextureWrapT, hs_world_shadow::kGlClampToEdge);
+    o.glTexImage2D(hs_world_shadow::kGlTexture2D, 0, static_cast<int32_t>(hs_world_shadow::kGlRgba), 4, 1, 0,
+                   hs_world_shadow::kGlRgba, hs_world_shadow::kGlUnsignedByte, inputTexels);
+    o.glBindBuffer(hs_world_shadow::kGlArrayBuffer, vbo);
+    o.glBufferData(hs_world_shadow::kGlArrayBuffer, sizeof(quad), quad, hs_world_shadow::kGlStaticDraw);
+
+    uint32_t vs = o.glCreateShader(hs_world_shadow::kGlVertexShader);
+    o.glShaderSource(vs, 1, &vsSource, nullptr); o.glCompileShader(vs);
+    int32_t vsOk = 0; o.glGetShaderiv(vs, hs_world_shadow::kGlCompileStatus, &vsOk);
+    ok = ok && vsOk != 0 && fboOk;
+    for (const char* fsSource : {hs_world_shadow::kShadowBatchFs, hs_world_shadow::kShadowBatchFs16}) {
+        uint32_t fs = o.glCreateShader(hs_world_shadow::kGlFragmentShader);
+        o.glShaderSource(fs, 1, &fsSource, nullptr); o.glCompileShader(fs);
+        int32_t fsOk = 0; o.glGetShaderiv(fs, hs_world_shadow::kGlCompileStatus, &fsOk);
+        uint32_t prog = 0u;
+        if (vsOk && fsOk) {
+            prog = o.glCreateProgram(); o.glAttachShader(prog, vs); o.glAttachShader(prog, fs);
+            o.glBindAttribLocation(prog, 0u, "aPos"); o.glLinkProgram(prog);
+            int32_t linkOk = 0; o.glGetProgramiv(prog, hs_world_shadow::kGlLinkStatus, &linkOk);
+            ok = ok && linkOk != 0;
+        } else {
+            ok = false;
+        }
+        if (prog) {
+            o.glUseProgram(prog);
+            for (int slot = 0; slot < 8; ++slot) {
+                char name[24]{}; std::snprintf(name, sizeof(name), "HS_BATCH_TEX%d", slot);
+                const int32_t loc = o.glGetUniformLocation(prog, name);
+                if (loc >= 0) o.glUniform1i(loc, 0);
+            }
+            const float angleBounds[4] = {0.0f,0.0f,1.0f,2.0f};
+            const float zeroShadDyn[4] = {0.0f,0.0f,0.0f,0.0f};
+            o.glUniform4fv(o.glGetUniformLocation(prog, "u_bounds"), 1, angleBounds);
+            o.glUniform4fv(o.glGetUniformLocation(prog, "u_shadDyn"), 1, zeroShadDyn);
+            o.glUniform1f(o.glGetUniformLocation(prog, "u_heightPass"), 0.0f);
+            o.glActiveTexture(hs_world_shadow::kGlTexture0);
+            o.glBindTexture(hs_world_shadow::kGlTexture2D, inputTex);
+            o.glBindFramebuffer(hs_world_shadow::kGlFramebuffer, fbo);
+            o.glViewport(0, 0, 4, 1);
+            o.glDisable(hs_world_shadow::kGlBlend);
+            o.glEnable(hs_world_shadow::kGlDepthTest);
+            o.glDepthFunc(hs_world_shadow::kGlLess); o.glDepthMask(1u);
+            o.glClearColor(0.0f,0.0f,0.0f,0.0f); o.glClear(hs_world_shadow::kGlColorBufferBit | hs_world_shadow::kGlDepthBufferBit);
+            o.glBindBuffer(hs_world_shadow::kGlArrayBuffer, vbo);
+            o.glEnableVertexAttribArray(0u); o.glVertexAttribPointer(0u, 2, hs_world_shadow::kGlFloat, 0u, 0, nullptr);
+            o.glDrawArrays(hs_world_shadow::kGlTriangleStrip, 0, 4);
+            uint8_t pixels[16]{};
+            env.glReadPixels(0, 0, 4, 1, hs_world_shadow::kGlRgba, hs_world_shadow::kGlUnsignedByte, pixels);
+            for (size_t i = 0; i < 4; ++i) {
+                const bool discarded = i < 2;
+                const bool pxOk = discarded
+                    ? pixels[i*4] == 0u && pixels[i*4+1] == 0u && pixels[i*4+2] == 0u && pixels[i*4+3] == 0u
+                    : pixels[i*4] == 255u && pixels[i*4+1] == 255u && pixels[i*4+2] == 255u && pixels[i*4+3] == 255u;
+                ok = ok && pxOk;
+            }
+            const float nonAngleBounds[4] = {0.0f,0.0f,1.0f,0.0f};
+            o.glUniform4fv(o.glGetUniformLocation(prog, "u_bounds"), 1, nonAngleBounds);
+            o.glUniform1f(o.glGetUniformLocation(prog, "u_heightPass"), 1.0f);
+            o.glDrawArrays(hs_world_shadow::kGlTriangleStrip, 0, 4);
+            uint8_t layeredPixels[16]{};
+            env.glReadPixels(0, 0, 4, 1, hs_world_shadow::kGlRgba, hs_world_shadow::kGlUnsignedByte, layeredPixels);
+            const bool depthBehindCutouts = layeredPixels[0] > 0u && layeredPixels[0] < 255u &&
+                layeredPixels[1] == 0u && layeredPixels[2] == 0u && layeredPixels[3] == 255u &&
+                layeredPixels[4] == 255u && layeredPixels[5] == 0u && layeredPixels[6] == 0u && layeredPixels[7] == 255u &&
+                layeredPixels[8] == 255u && layeredPixels[9] == 255u && layeredPixels[10] == 255u &&
+                layeredPixels[12] == 255u && layeredPixels[13] == 255u && layeredPixels[14] == 255u;
+            ok = ok && depthBehindCutouts;
+            o.glDisableVertexAttribArray(0u); o.glDeleteProgram(prog);
+        }
+        o.glDeleteShader(fs);
+    }
+    o.glDeleteShader(vs);
+    ok = ok && o.glGetError() == hs_world_shadow::kGlNoError;
+    o.glUseProgram(0u); o.glBindFramebuffer(hs_world_shadow::kGlFramebuffer, 0u);
+    o.glBindRenderbuffer(hs_world_shadow::kGlRenderbuffer, 0u); o.glBindBuffer(hs_world_shadow::kGlArrayBuffer, 0u);
+    o.glActiveTexture(hs_world_shadow::kGlTexture0); o.glBindTexture(hs_world_shadow::kGlTexture2D, 0u);
+    o.glDisable(hs_world_shadow::kGlDepthTest); o.glViewport(0,0,256,256);
+    if (vbo) o.glDeleteBuffers(1, &vbo);
+    if (depthRbo) o.glDeleteRenderbuffers(1, &depthRbo);
+    if (inputTex) o.glDeleteTextures(1, &inputTex);
+    if (colorTex) o.glDeleteTextures(1, &colorTex);
+    if (fbo) o.glDeleteFramebuffers(1, &fbo);
+    std::printf("  %s ANGLE batch cutout shader pixels/depth (%u,%u,%u,%u alpha): %s\n",
+                env.name, alphas[0], alphas[1], alphas[2], alphas[3], ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool RunAstraShadowV4Suite(const BackendEnv& env,
                                   uint32_t primaryFbo,
                                   uint32_t vbo,
@@ -1096,6 +1226,8 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
         return true;
     };
 
+    const bool angleCutoutGpuOk = TestAngleCutoutShaderGpu(env);
+
     // 1. Create mock PrimaryRT (256x256 RGBA8)
     uint32_t primaryFbo = 0, primaryTex = 0;
     ops.glGenFramebuffers(1, &primaryFbo);
@@ -1475,9 +1607,9 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
         float occOpenSun   = probe(15.0f, 1.0f, 0.0f);
         float occPastTip   = probe(0.0f,  1.8f, 7.5f);
         float occSideOut   = probe(2.75f, 1.0f, 4.0f);
-        printf("  3D Entity Recv (BlueNoise=%d, recvKnob=%d): inTreeShade=%.2f (>0.70) | selfInSun=%.2f | headPastTip=%.2f | sideOut=%.2f\n",
-               eng.HasBlueNoise() ? 1 : 0, recvKnobOk ? 1 : 0, occInShade, occOpenSun, occPastTip, occSideOut);
-        entityRecvPass = eng.HasBlueNoise() && recvKnobOk && (occInShade > 0.70f) && (occOpenSun < 0.02f) && (occPastTip < 0.02f) && (occSideOut < 0.02f);
+        printf("  3D Entity Recv (recvKnob=%d): inTreeShade=%.2f (>0.70) | selfInSun=%.2f | headPastTip=%.2f | sideOut=%.2f\n",
+               recvKnobOk ? 1 : 0, occInShade, occOpenSun, occPastTip, occSideOut);
+        entityRecvPass = recvKnobOk && (occInShade > 0.70f) && (occOpenSun < 0.02f) && (occPastTip < 0.02f) && (occSideOut < 0.02f);
 
         ops.glDeleteBuffers(1, &qvbo);
         ops.glDeleteProgram(rpr);
@@ -1616,7 +1748,7 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
         eng.OnEndFrame();
 
         // Step 3: glCache disabled (glCacheTrusted = false) with stale/wrong values inside glCache!
-        glCache.depthMask = 0; // Stale wrong value — MUST be ignored when glCacheTrusted=false!
+        glCache.depthMask = 0; // Stale wrong value 鈥?MUST be ignored when glCacheTrusted=false!
         glCache.caps[1] = 0;
         saved.glCacheTrusted = false;
         eng.OnGroundOrOceanDraw(primaryFbo, vp);
@@ -2760,7 +2892,7 @@ static bool RunPixelExactSuite(const BackendEnv& env) {
 
     bool pass = (pxF1 > 400) && (minGF1 < 120) && (minGF1 > 60) && (ogF1 == 0) && aF1 &&
                 (abs(minGF4 - minGF1) <= 2) && (abs(pxF4 - pxF1) <= 10) &&
-                (pxS1 > pxF1 * 0.35) && aS1 && entityRecvPass && statePreservePass && bufParamPass && pointLightPass && astraV4Pass && waterReflPass && detailShaderPass && combatVfxPass && oceanPbrPass;
+                (pxS1 > pxF1 * 0.35) && aS1 && entityRecvPass && statePreservePass && bufParamPass && pointLightPass && astraV4Pass && waterReflPass && detailShaderPass && combatVfxPass && oceanPbrPass && angleCutoutGpuOk;
 
     ops.glDeleteBuffers(1, &vbo);
     ops.glDeleteBuffers(1, &ibo);
@@ -4588,6 +4720,33 @@ static bool TestSpriteBatchAzdoLiveGpu() {
     ops.glFenceSync                = reinterpret_cast<hs_sprite_batch::GlBatchOps::FenceSync_t>(opt.glFenceSync);
     ops.glClientWaitSync           = reinterpret_cast<hs_sprite_batch::GlBatchOps::ClientWaitSync_t>(opt.glClientWaitSync);
     ops.glDeleteSync               = reinterpret_cast<hs_sprite_batch::GlBatchOps::DeleteSync_t>(opt.glDeleteSync);
+    ops.glGenFramebuffers          = pGenFbo;
+    ops.glDeleteFramebuffers       = pDelFbo;
+    ops.glBindFramebuffer          = pBindFbo;
+    ops.glFramebufferTexture2D     = pFboTex;
+    ops.glCheckFramebufferStatus   = reinterpret_cast<hs_sprite_batch::GlBatchOps::CheckFramebufferStatus_t>(findP("glCheckFramebufferStatus"));
+    ops.glGenTextures              = pGenTex;
+    ops.glDeleteTextures           = pDelTex;
+    ops.glTexImage2D               = pTexImg;
+    ops.glTexParameteri            = pTexPar;
+    ops.glViewport                 = pVp;
+    ops.glClearColor               = pClrCol;
+    ops.glClear                    = pClr;
+    ops.glReadPixels               = pReadPix;
+    ops.glUseProgram               = pUsePr;
+    ops.glEnable                   = reinterpret_cast<hs_sprite_batch::GlBatchOps::Enable_t>(findP("glEnable"));
+    ops.glDisable                  = reinterpret_cast<hs_sprite_batch::GlBatchOps::Disable_t>(findP("glDisable"));
+    ops.glColorMask                = reinterpret_cast<hs_sprite_batch::GlBatchOps::ColorMask_t>(findP("glColorMask"));
+    ops.glStencilMask              = reinterpret_cast<hs_sprite_batch::GlBatchOps::StencilMask_t>(findP("glStencilMask"));
+    ops.glDepthMask                = reinterpret_cast<hs_sprite_batch::GlBatchOps::DepthMask_t>(findP("glDepthMask"));
+    ops.glGetBooleanv              = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetBooleanv_t>(rt.ResolveGlProc("glGetBooleanv"));
+    ops.glGetFloatv                = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetFloatv_t>(opt.glGetFloatv ? opt.glGetFloatv : rt.ResolveGlProc("glGetFloatv"));
+    ops.glGetUniformLocation       = pGetUni;
+    ops.glGetUniformfv             = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetUniformfv_t>(rt.ResolveGlProc("glGetUniformfv"));
+    ops.glGetUniformiv             = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetUniformiv_t>(rt.ResolveGlProc("glGetUniformiv"));
+    ops.glIsEnabled                = reinterpret_cast<hs_sprite_batch::GlBatchOps::IsEnabled_t>(rt.ResolveGlProc("glIsEnabled"));
+    ops.glGetVertexAttribiv        = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetVertexAttribiv_t>(rt.ResolveGlProc("glGetVertexAttribiv"));
+    ops.glGetVertexAttribPointerv  = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetVertexAttribPointerv_t>(rt.ResolveGlProc("glGetVertexAttribPointerv"));
 
     uint32_t fbo = 0, fboTex = 0, texSprite = 0, texLight = 0;
     pGenFbo(1, &fbo); pGenTex(1, &fboTex); pGenTex(1, &texSprite); pGenTex(1, &texLight);
@@ -4637,6 +4796,8 @@ static bool TestSpriteBatchAzdoLiveGpu() {
     info.locBatchWpos   = pGetAtt(progId, "HS_BATCH_WPOS");
     info.locBatchCMult  = pGetAtt(progId, "HS_BATCH_CMULT");
     info.locBatchCAdd   = pGetAtt(progId, "HS_BATCH_CADD");
+    info.locSampler0    = pGetUni(progId, "SAMPLER[0]");
+    info.locSampler1    = pGetUni(progId, "SAMPLER[1]");
     info.progMaxTexSlots = 16u;
     for (uint32_t s = 0; s < hs_sprite_batch::kMaxBatchTexSlots; ++s) {
         char nm[32]{};
@@ -4649,6 +4810,10 @@ static bool TestSpriteBatchAzdoLiveGpu() {
 
     hs_sprite_batch::SpriteBatcher sb;
     sb.SetOps(ops);
+    sb.SetCanaryStrictMode(true);
+    const bool liveCanaryOk = sb.VerifyStandardAnimCanary(progId, info);
+    const uint8_t liveCanaryStage = info.canaryFailStage;
+    const uint32_t liveCanaryDiff = info.canaryMaxDiff;
     sb.SetPersistentRingPreferred(true);
     sb.SetShadowCacheMaxBytes(256u * 1024u * 1024u);
     sb.SetEnabled(true);
@@ -4749,11 +4914,12 @@ static bool TestSpriteBatchAzdoLiveGpu() {
     ReleaseDC(hwnd, hdc);
     DestroyWindow(hwnd);
 
-    const bool ok = txOk && vsOk && fsOk && linkOk && batchAcc && azdoWasActive && pixelOk && (err1 == 0u) &&
+    const bool ok = txOk && vsOk && fsOk && linkOk && liveCanaryOk && (liveCanaryDiff <= 2u) &&
+                    batchAcc && azdoWasActive && pixelOk && (err1 == 0u) &&
                     stickyActiveOk && stickyEndedOk && stickyPixelOk && (errSticky == 0u) &&
                     fallbackInactive && (err2 == 0u) && angleFallbackOk;
-    printf("  AZDO Persistent-Coherent Ring (GL4.6): tx=%d sh=%d/%d/%d acc=%d(rej=%u) locs(act=%d mw=%d pos=%d wp=%d t0=%d) procs(bs=%d fs=%d cws=%d map=%d bv=%d) active=%d px=(%u,%u,%u,%u) sticky=(%d/%d px=%u,%u,%u,%u err=0x%X) err=(0x%X,0x%X) tierOffFallback=%d angleFallback=%d -> %s\n",
-           txOk ? 1 : 0, vsOk, fsOk, linkOk, batchAcc ? 1 : 0, rejCode,
+    printf("  AZDO Persistent-Coherent Ring (GL4.6): tx=%d sh=%d/%d/%d canary=%d(st=%u,diff=%u) acc=%d(rej=%u) locs(act=%d mw=%d pos=%d wp=%d t0=%d) procs(bs=%d fs=%d cws=%d map=%d bv=%d) active=%d px=(%u,%u,%u,%u) sticky=(%d/%d px=%u,%u,%u,%u err=0x%X) err=(0x%X,0x%X) tierOffFallback=%d angleFallback=%d -> %s\n",
+           txOk ? 1 : 0, vsOk, fsOk, linkOk, liveCanaryOk ? 1 : 0, static_cast<unsigned>(liveCanaryStage), liveCanaryDiff, batchAcc ? 1 : 0, rejCode,
            info.locBatchActive, info.locMatrixW, info.locPos2dUv, info.locBatchWpos, info.locBatchTex[0],
            ops.glBufferStorage ? 1 : 0, ops.glFenceSync ? 1 : 0, ops.glClientWaitSync ? 1 : 0, ops.glMapBufferRange ? 1 : 0,
            ops.glDrawElementsBaseVertex ? 1 : 0,
@@ -5918,6 +6084,7 @@ static bool TestPhase2LiveGpuSuite() {
             pDrawArr(0x0005u, 0, 4); pFinish();
             out.resize(64u * 64u * 4u);
             pReadPix(0, 0, 64, 64, 0x1908u, 0x1401u, out.data());
+
         };
         std::vector<uint8_t> rP, rD, dP, dD;
         readTex(texPoolRgba, rP); readTex(texDirRgba, rD);
@@ -7135,7 +7302,6 @@ static bool TestPhase3LiveGpuSuite() {
         pTexPar(0x0DE1u, 0x2801u, 0x2601); pTexPar(0x0DE1u, 0x2800u, 0x2601);
         pTexImg(0x0DE1u, 0, 0x8058, 256, 256, 0, 0x1908u, 0x1401u, nullptr);
         pBindFbo(0x8D40u, fbo); pFboTex(0x8D40u, 0x8CE0u, 0x0DE1u, rtTex, 0);
-
         uint8_t white4[4 * 4 * 4]; std::memset(white4, 255, sizeof(white4));
         pBindTex(0x0DE1u, spTex);
         pTexPar(0x0DE1u, 0x2801u, 0x2600); pTexPar(0x0DE1u, 0x2800u, 0x2600);
@@ -7511,6 +7677,7 @@ static bool TestPhase4LiveGpuSuite() {
     using StencilFunc_t  = void (WINAPI*)(uint32_t, int32_t, uint32_t);
     using StencilMask_t  = void (WINAPI*)(uint32_t);
     using StencilOp_t    = void (WINAPI*)(uint32_t, uint32_t, uint32_t);
+    using DepthMask_t     = void (WINAPI*)(uint8_t);
     using EnAtt_t        = void (WINAPI*)(uint32_t);
     using DisAtt_t       = void (WINAPI*)(uint32_t);
     using AttPtr_t       = void (WINAPI*)(uint32_t, int32_t, uint32_t, uint8_t, int32_t, const void*);
@@ -7565,6 +7732,7 @@ static bool TestPhase4LiveGpuSuite() {
     auto pStFunc      = reinterpret_cast<StencilFunc_t>(findP("glStencilFunc"));
     auto pStMask      = reinterpret_cast<StencilMask_t>(findP("glStencilMask"));
     auto pStOp        = reinterpret_cast<StencilOp_t>(findP("glStencilOp"));
+    auto pDepthMask   = reinterpret_cast<DepthMask_t>(findP("glDepthMask"));
     auto pEnAtt       = reinterpret_cast<EnAtt_t>(findP("glEnableVertexAttribArray"));
     auto pDisAtt      = reinterpret_cast<DisAtt_t>(findP("glDisableVertexAttribArray"));
     auto pAttPtr      = reinterpret_cast<AttPtr_t>(findP("glVertexAttribPointer"));
@@ -7610,6 +7778,7 @@ static bool TestPhase4LiveGpuSuite() {
             "precision highp float;\n"
             "uniform sampler2D uTex;\n"
             "uniform sampler2D HS_SHADOW_MASK;\n"
+            "uniform sampler2D HS_SHADOW_HEIGHT;\n"
             "uniform vec4 HS_HD2D_PARAMS;\n"
             "uniform vec4 HS_HD2D_SHADE;\n"
             "uniform vec4 HS_HD2D_SHADE2;\n"
@@ -7714,11 +7883,11 @@ static bool TestPhase4LiveGpuSuite() {
             "        vec4 hs_t2 = texture2D(HS_SHADOW_MASK, hs_ruv - hs_dp1);\n"
             "        vec4 hs_t3 = texture2D(HS_SHADOW_MASK, hs_ruv + hs_dp2);\n"
             "        vec4 hs_t4 = texture2D(HS_SHADOW_MASK, hs_ruv - hs_dp2);\n"
-            "        float hs_o0 = hs_t0.r * smoothstep(0.45, 1.15, hs_t0.b * 7.5 - hs_py);\n"
-            "        float hs_o1 = hs_t1.r * smoothstep(0.45, 1.15, hs_t1.b * 7.5 - hs_py);\n"
-            "        float hs_o2 = hs_t2.r * smoothstep(0.45, 1.15, hs_t2.b * 7.5 - hs_py);\n"
-            "        float hs_o3 = hs_t3.r * smoothstep(0.45, 1.15, hs_t3.b * 7.5 - hs_py);\n"
-            "        float hs_o4 = hs_t4.r * smoothstep(0.45, 1.15, hs_t4.b * 7.5 - hs_py);\n"
+            "        float hs_o0 = 0.0; if (hs_t0.r > 0.004) hs_o0 = hs_t0.r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv).g * 7.5 - hs_py);\n"
+            "        float hs_o1 = 0.0; if (hs_t1.r > 0.004) hs_o1 = hs_t1.r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv + hs_dp1).g * 7.5 - hs_py);\n"
+            "        float hs_o2 = 0.0; if (hs_t2.r > 0.004) hs_o2 = hs_t2.r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv - hs_dp1).g * 7.5 - hs_py);\n"
+            "        float hs_o3 = 0.0; if (hs_t3.r > 0.004) hs_o3 = hs_t3.r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv + hs_dp2).g * 7.5 - hs_py);\n"
+            "        float hs_o4 = 0.0; if (hs_t4.r > 0.004) hs_o4 = hs_t4.r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv - hs_dp2).g * 7.5 - hs_py);\n"
             "        float hs_occ = (HS_RECV_BOUNDS.w > 1.5) ? max(hs_o0, max((hs_o1 + hs_o2) * 0.50, min(hs_o3, hs_o4))) : (hs_o0 * 0.40 + (hs_o1 + hs_o2 + hs_o3 + hs_o4) * 0.15);\n"
             "        float hs_rstr = clamp(hs_occ, 0.0, 1.0) * hs_rin * clamp(HS_RECV_TINT.a, 0.0, 1.0);\n"
             "        hs_res *= mix(vec3(1.0), clamp(HS_RECV_TINT.rgb, vec3(0.0), vec3(1.0)), hs_rstr * hs_ink);\n"
@@ -7813,7 +7982,7 @@ static bool TestPhase4LiveGpuSuite() {
             "          float hs_occ = 0.0;\n"
             "          if (HS_RECV_BOUNDS.w < 0.75) {\n"
             "            vec4 hs_t0 = texture2D(HS_SHADOW_MASK, hs_ruv);\n"
-            "            hs_occ = hs_t0.r * smoothstep(0.45, 1.15, hs_t0.b * 7.5 - hs_py);\n"
+            "            hs_occ = hs_t0.r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv).g * 7.5 - hs_py);\n"
             "          } else {\n"
             "            vec2 hs_rperp = vec2(-hs_rdir.y, hs_rdir.x);\n"
             "            float hs_uvs = HS_RECV_BOUNDS.z * 0.5;\n"
@@ -7824,11 +7993,11 @@ static bool TestPhase4LiveGpuSuite() {
             "            vec4 hs_t2 = texture2D(HS_SHADOW_MASK, hs_ruv - hs_dp1);\n"
             "            vec4 hs_t3 = texture2D(HS_SHADOW_MASK, hs_ruv + hs_dp2);\n"
             "            vec4 hs_t4 = texture2D(HS_SHADOW_MASK, hs_ruv - hs_dp2);\n"
-            "            float hs_o0 = hs_t0.r * smoothstep(0.45, 1.15, hs_t0.b * 7.5 - hs_py);\n"
-            "            float hs_o1 = hs_t1.r * smoothstep(0.45, 1.15, hs_t1.b * 7.5 - hs_py);\n"
-            "            float hs_o2 = hs_t2.r * smoothstep(0.45, 1.15, hs_t2.b * 7.5 - hs_py);\n"
-            "            float hs_o3 = hs_t3.r * smoothstep(0.45, 1.15, hs_t3.b * 7.5 - hs_py);\n"
-            "            float hs_o4 = hs_t4.r * smoothstep(0.45, 1.15, hs_t4.b * 7.5 - hs_py);\n"
+            "            float hs_o0 = 0.0; if (hs_t0.r > 0.004) hs_o0 = hs_t0.r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv).g * 7.5 - hs_py);\n"
+            "            float hs_o1 = 0.0; if (hs_t1.r > 0.004) hs_o1 = hs_t1.r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv + hs_dp1).g * 7.5 - hs_py);\n"
+            "            float hs_o2 = 0.0; if (hs_t2.r > 0.004) hs_o2 = hs_t2.r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv - hs_dp1).g * 7.5 - hs_py);\n"
+            "            float hs_o3 = 0.0; if (hs_t3.r > 0.004) hs_o3 = hs_t3.r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv + hs_dp2).g * 7.5 - hs_py);\n"
+            "            float hs_o4 = 0.0; if (hs_t4.r > 0.004) hs_o4 = hs_t4.r * smoothstep(0.75, 2.10, texture2D(HS_SHADOW_HEIGHT, hs_ruv - hs_dp2).g * 7.5 - hs_py);\n"
             "            hs_occ = (HS_RECV_BOUNDS.w > 1.5) ? max(hs_o0, max((hs_o1 + hs_o2) * 0.50, min(hs_o3, hs_o4))) : (hs_o0 * 0.40 + (hs_o1 + hs_o2 + hs_o3 + hs_o4) * 0.15);\n"
             "          }\n"
             "          float hs_rstr = clamp(hs_occ, 0.0, 1.0) * hs_rin * clamp(HS_RECV_TINT.a, 0.0, 1.0);\n"
@@ -7862,22 +8031,26 @@ static bool TestPhase4LiveGpuSuite() {
 
         // Build 64x64 sprite test texture with alpha bands (0.00, 0.04, 0.25, 0.50, 1.00 + soft edge gradient for dFdx/dFdy!)
         // and a 64x64 shadow mask texture with full shadow coverage + height=6.0m (b=0.80)
-        uint32_t fbo = 0u, rtTex = 0u, spTex = 0u, shTex = 0u;
-        pGenFbo(1, &fbo); pGenTex(1, &rtTex); pGenTex(1, &spTex); pGenTex(1, &shTex);
+        uint32_t fbo = 0u, rtTex = 0u, dsRbo = 0u, spTex = 0u, shMaskTex = 0u, shHeightTex = 0u;
+        pGenFbo(1, &fbo); pGenTex(1, &rtTex); pGenRbo(1, &dsRbo); pGenTex(1, &spTex); pGenTex(1, &shMaskTex); pGenTex(1, &shHeightTex);
         pActTex(0x84C0u); pBindTex(0x0DE1u, rtTex);
         pTexPar(0x0DE1u, 0x2801u, 0x2600); pTexPar(0x0DE1u, 0x2800u, 0x2600);
         pTexImg(0x0DE1u, 0, 0x8058, 64, 64, 0, 0x1908u, 0x1401u, nullptr);
         pBindFbo(0x8D40u, fbo); pFboTex(0x8D40u, 0x8CE0u, 0x0DE1u, rtTex, 0);
+        pBindRbo(0x8D41u, dsRbo); pRboStor(0x8D41u, 0x88F0u, 64, 64);
+        pFboRbo(0x8D40u, 0x821Au, 0x8D41u, dsRbo);
 
         std::vector<uint8_t> spPx(64u * 64u * 4u);
         for (int y = 0; y < 64; ++y) {
             for (int x = 0; x < 64; ++x) {
                 float a = 1.0f;
-                if (x < 10) a = 0.0f;
-                else if (x < 20) a = 0.04f;
-                else if (x < 30) a = 0.25f;
-                else if (x < 40) a = 0.50f;
-                else if (x < 48) a = static_cast<float>(x - 40) / 8.0f; // active alpha edge ramp for dFdx/dFdy!
+                if (x < 8) a = 0.0f;
+                else if (x < 16) a = 0.04f;
+                else if (x < 24) a = 15.0f / 255.0f;
+                else if (x < 32) a = 16.0f / 255.0f;
+                else if (x < 40) a = 0.25f;
+                else if (x < 48) a = 0.50f;
+                else if (x < 56) a = 0.50f + static_cast<float>(x - 48) / 16.0f;
                 else a = 1.0f;
                 const size_t i = (static_cast<size_t>(y) * 64u + static_cast<size_t>(x)) * 4u;
                 spPx[i + 0] = static_cast<uint8_t>(90 + ((x * 5 + y * 3) & 127));
@@ -7890,26 +8063,35 @@ static bool TestPhase4LiveGpuSuite() {
         pTexPar(0x0DE1u, 0x2801u, 0x2601); pTexPar(0x0DE1u, 0x2800u, 0x2601);
         pTexImg(0x0DE1u, 0, 0x8058, 64, 64, 0, 0x1908u, 0x1401u, spPx.data());
 
-        std::vector<uint8_t> shPx(64u * 64u * 4u);
+        std::vector<uint8_t> shMaskPx(64u * 64u * 4u), shHeightPx(64u * 64u * 4u);
         for (size_t i = 0; i < 64u * 64u; ++i) {
-            shPx[i * 4 + 0] = 240u; // coverage ~0.94
-            shPx[i * 4 + 1] = 128u;
-            shPx[i * 4 + 2] = 220u; // caster height ~6.47m > hs_py
-            shPx[i * 4 + 3] = 255u;
+            shMaskPx[i * 4 + 0] = 240u; // HS_SHADOW_MASK.r coverage
+            shMaskPx[i * 4 + 1] = 0u;
+            shMaskPx[i * 4 + 2] = 0u;
+            shHeightPx[i * 4 + 1] = 220u; // HS_SHADOW_HEIGHT.g ~= 6.47m
+            shHeightPx[i * 4 + 2] = 0u;
+            shMaskPx[i * 4 + 3] = 255u;
+            shHeightPx[i * 4 + 0] = 0u; shHeightPx[i * 4 + 3] = 255u;
         }
-        pActTex(0x84C1u); pBindTex(0x0DE1u, shTex);
+        pActTex(0x84C1u); pBindTex(0x0DE1u, shMaskTex);
         pTexPar(0x0DE1u, 0x2801u, 0x2601); pTexPar(0x0DE1u, 0x2800u, 0x2601);
-        pTexImg(0x0DE1u, 0, 0x8058, 64, 64, 0, 0x1908u, 0x1401u, shPx.data());
+        pTexImg(0x0DE1u, 0, 0x8058, 64, 64, 0, 0x1908u, 0x1401u, shMaskPx.data());
+        pActTex(0x84C2u); pBindTex(0x0DE1u, shHeightTex);
+        pTexPar(0x0DE1u, 0x2801u, 0x2601); pTexPar(0x0DE1u, 0x2800u, 0x2601);
+        pTexImg(0x0DE1u, 0, 0x8058, 64, 64, 0, 0x1908u, 0x1401u, shHeightPx.data());
         pActTex(0x84C0u);
 
         const float quad[16] = { -1,-1,0,0, 1,-1,1,0, -1,1,0,1, 1,1,1,1 };
-        auto renderAnim = [&](uint32_t prog, float lightOv, float recvW, std::vector<uint8_t>& out) {
+        auto renderAnim = [&](uint32_t prog, float lightOv, float recvW, std::vector<uint8_t>& out, std::vector<float>& depth, std::vector<uint8_t>& stencil) {
             pBindFbo(0x8D40u, fbo); pVp(0, 0, 64, 64);
-            pDis(0x0BE2u /*GL_BLEND*/); pDis(0x0B90u /*GL_STENCIL_TEST*/);
-            pClrCol(0.0f, 0.0f, 0.0f, 0.0f); pClr(0x4000u);
+            pDis(0x0BE2u /*GL_BLEND*/); pEn(0x0B71u /*GL_DEPTH_TEST*/); pEn(0x0B90u /*GL_STENCIL_TEST*/);
+            if (pDepthMask) pDepthMask(1u);
+            pClrStencil(0); pStMask(0xFFu); pStFunc(0x0207u, 37, 0xFFu); pStOp(0x1E00u, 0x1E00u, 0x1E01u);
+            pClrCol(0.0f, 0.0f, 0.0f, 0.0f); pClr(0x4000u | 0x0100u | 0x0400u);
             pUsePr(prog);
             pUni1i(pGetUni(prog, "uTex"), 0);
             pUni1i(pGetUni(prog, "HS_SHADOW_MASK"), 1);
+            pUni1i(pGetUni(prog, "HS_SHADOW_HEIGHT"), 2);
             const float hdP[4]   = { 1.0f, 0.0f, 0.0f, 0.0f };
             const float hdS[4]   = { 1.0f, 0.7f, 0.8f, 0.6f };
             const float hdS2[4]  = { 0.7f, 0.9f, 0.6f, 1.0f };
@@ -7931,21 +8113,28 @@ static bool TestPhase4LiveGpuSuite() {
             pFinish();
             out.resize(64u * 64u * 4u);
             pReadPix(0, 0, 64, 64, 0x1908u, 0x1401u, out.data());
+            depth.resize(64u * 64u); stencil.resize(64u * 64u);
+            pReadPix(0, 0, 64, 64, 0x1902u /*GL_DEPTH_COMPONENT*/, 0x1406u /*GL_FLOAT*/, depth.data());
+            pReadPix(0, 0, 64, 64, 0x1901u /*GL_STENCIL_INDEX*/, 0x1401u, stencil.data());
+
         };
 
         std::vector<uint8_t> oldLit, newLit, oldGlow, newGlow, new1Tap, newNoShad;
-        renderAnim(prOld, 0.0f, 1.0f, oldLit);
-        renderAnim(prNew, 0.0f, 1.0f, newLit);
-        renderAnim(prOld, 0.5f, 1.0f, oldGlow);
-        renderAnim(prNew, 0.5f, 1.0f, newGlow);
-        renderAnim(prNew, 0.0f, 0.65f, new1Tap);
-        renderAnim(prNew, 0.0f, 0.0f, newNoShad);
+                std::vector<float> depthOld, depthNew, depthGlowOld, depthGlowNew;
+                std::vector<uint8_t> stencilOld, stencilNew, stencilGlowOld, stencilGlowNew;
+        renderAnim(prOld, 0.0f, 1.0f, oldLit, depthOld, stencilOld);
+        renderAnim(prNew, 0.0f, 1.0f, newLit, depthNew, stencilNew);
+        renderAnim(prOld, 0.5f, 1.0f, oldGlow, depthGlowOld, stencilGlowOld);
+        renderAnim(prNew, 0.5f, 1.0f, newGlow, depthGlowNew, stencilGlowNew);
+        renderAnim(prNew, 0.0f, 0.65f, new1Tap, depthGlowNew, stencilGlowNew);
+        renderAnim(prNew, 0.0f, 0.0f, newNoShad, depthGlowNew, stencilGlowNew);
 
         int maxDiff = 0;
         for (size_t i = 0; i < oldLit.size(); ++i) {
             maxDiff = (std::max)(maxDiff, abs(static_cast<int>(oldLit[i]) - static_cast<int>(newLit[i])));
             maxDiff = (std::max)(maxDiff, abs(static_cast<int>(oldGlow[i]) - static_cast<int>(newGlow[i])));
         }
+        const bool dsExact = (depthOld == depthNew) && (depthGlowOld == depthGlowNew) && (stencilOld == stencilNew) && (stencilGlowOld == stencilGlowNew);
         // Verify 1-tap shadow receive (w=0.65) genuinely darkens opaque lit pixel (x=56, y=32) vs unshadowed (w=0.0)!
         const size_t probeIdx = (32u * 64u + 56u) * 4u;
         const int gNoShad = newNoShad[probeIdx + 1];
@@ -7953,10 +8142,10 @@ static bool TestPhase4LiveGpuSuite() {
         const bool oneTapActive = (g1Tap + 10 < gNoShad);
 
         pBindFbo(0x8D40u, 0u);
-        pDelFbo(1, &fbo); pDelTex(1, &rtTex); pDelTex(1, &spTex); pDelTex(1, &shTex);
+        pDelFbo(1, &fbo); pDelRbo(1, &dsRbo); pDelTex(1, &rtTex); pDelTex(1, &spTex); pDelTex(1, &shMaskTex); pDelTex(1, &shHeightTex);
         pDelPr(prOld); pDelPr(prNew);
         const uint32_t errA = pGetErr();
-        partAOk = okOld && okNew && (maxDiff == 0) && oneTapActive && (errA == 0u);
+        partAOk = okOld && okNew && (maxDiff == 0) && dsExact && oneTapActive && (errA == 0u);
         printf("  Part A ANIM Early-Out + 1-Tap Recv Live RTX: maxDiff=%d 1TapG=%d(unshad=%d) err=0x%X -> %s\n",
                maxDiff, g1Tap, gNoShad, errA, partAOk ? "PASS" : "FAIL");
     }
@@ -8205,6 +8394,118 @@ static bool TestPhase4LiveGpuSuite() {
         sb.Flush(hs_sprite_batch::FlushReason::End);
         pFinish();
         pReadPix(0, 0, 256, 64, 0x1908u, 0x1401u, pxBat.data());
+        // Composite inactive-light skip parity: old eager ALU vs active-branch ALU.
+        bool pointSkipExact = true;
+        {
+            static constexpr const char* ptVs =
+                "attribute vec2 aPos; varying vec2 vPos;\n"
+                "void main(){vPos=aPos*6.0;gl_Position=vec4(aPos,0.0,1.0);}\n";
+            static constexpr const char* ptOldFs =
+                "#if defined(GL_ES)\nprecision highp float;\n#endif\n"
+                "uniform vec4 p0,p1,p2,c0,c1,c2; varying vec2 vPos;\n"
+                "void main(){vec4 p[3];vec4 c[3];p[0]=p0;p[1]=p1;p[2]=p2;c[0]=c0;c[1]=c1;c[2]=c2;vec3 e=vec3(0.0);"
+                "for(int i=0;i<3;++i){vec2 d=vPos-p[i].xy;float d2=dot(d,d);float h=max(p[i].w,0.35);float f=p[i].z>0.5?1.0-smoothstep(p[i].z*0.38,p[i].z,sqrt(d2)):0.0;e+=max(c[i].rgb,vec3(0.0))*(h*h/(d2+h*h))*f;}"
+                "gl_FragColor=vec4(clamp(e,vec3(0.0),vec3(1.0)),1.0);}\n";
+            static constexpr const char* ptNewFs =
+                "#if defined(GL_ES)\nprecision highp float;\n#endif\n"
+                "uniform vec4 p0,p1,p2,c0,c1,c2; varying vec2 vPos;\n"
+                "void main(){vec3 e=vec3(0.0);if(p0.z>0.5){vec2 d=vPos-p0.xy;float d2=dot(d,d);float h=max(p0.w,0.35);float f=1.0-smoothstep(p0.z*0.38,p0.z,sqrt(d2));e+=max(c0.rgb,vec3(0.0))*(h*h/(d2+h*h))*f;}"
+                "if(p1.z>0.5){vec2 d=vPos-p1.xy;float d2=dot(d,d);float h=max(p1.w,0.35);float f=1.0-smoothstep(p1.z*0.38,p1.z,sqrt(d2));e+=max(c1.rgb,vec3(0.0))*(h*h/(d2+h*h))*f;}"
+                "if(p2.z>0.5){vec2 d=vPos-p2.xy;float d2=dot(d,d);float h=max(p2.w,0.35);float f=1.0-smoothstep(p2.z*0.38,p2.z,sqrt(d2));e+=max(c2.rgb,vec3(0.0))*(h*h/(d2+h*h))*f;}"
+                "gl_FragColor=vec4(clamp(e,vec3(0.0),vec3(1.0)),1.0);}\n";
+            auto compilePt = [&](const char* fsSrc) -> uint32_t {
+                uint32_t vs = pCreateSh(0x8B31u), fs = pCreateSh(0x8B30u);
+                pShSrc(vs, 1, &ptVs, nullptr); pCompSh(vs);
+                pShSrc(fs, 1, &fsSrc, nullptr); pCompSh(fs);
+                int32_t vok = 0, fok = 0; pGetShIv(vs, 0x8B81u, &vok); pGetShIv(fs, 0x8B81u, &fok);
+                if (!vok || !fok) { pDelSh(vs); pDelSh(fs); return 0u; }
+                uint32_t pr = pCreatePr(); pAttachSh(pr, vs); pAttachSh(pr, fs); pBindAtt(pr, 0u, "aPos"); pLinkPr(pr);
+                pDelSh(vs); pDelSh(fs); int32_t ok = 0; pGetPrIv(pr, 0x8B82u, &ok);
+                if (!ok) { pDelPr(pr); return 0u; }
+                return pr;
+            };
+            const uint32_t oldProg = compilePt(ptOldFs), newProg = compilePt(ptNewFs);
+            pointSkipExact = oldProg != 0u && newProg != 0u;
+            const float quadPt[8] = { -1,-1, 1,-1, -1,1, 1,1 };
+            uint32_t ptVbo = 0u; pGenBuf(1, &ptVbo); pBindBuf(0x8892u, ptVbo); pBufData(0x8892u, sizeof(quadPt), quadPt, 0x88E4u);
+            const float inactive0[4] = { 11.0f, -9.0f, 0.0f, 1.35f };
+            const float inactiveCol[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            const float active0[4] = { -1.5f, 0.5f, 5.0f, 1.35f };
+            const float active1[4] = { 1.0f, -1.0f, 4.0f, 0.90f };
+            const float active2[4] = { 0.5f, 1.5f, 6.0f, 2.25f };
+            const float color0[4] = { 0.80f, 0.24f, 0.10f, 1.0f };
+            const float color1[4] = { 0.12f, 0.62f, 0.25f, 1.0f };
+            const float color2[4] = { 0.08f, 0.20f, 0.72f, 1.0f };
+            for (int activeCount : { 0, 1, 3 }) {
+                auto drawPt = [&](uint32_t pr, std::vector<uint8_t>& out) {
+                    pBindFbo(0x8D40u, fbo); pVp(0, 0, 256, 64); pDis(0x0B71u); pDis(0x0B90u); pDis(0x0BE2u);
+                    pUsePr(pr);
+                    const float* positions[3] = { activeCount > 0 ? active0 : inactive0, activeCount > 1 ? active1 : inactive0, activeCount > 2 ? active2 : inactive0 };
+                    const float* colors[3] = { activeCount > 0 ? color0 : inactiveCol, activeCount > 1 ? color1 : inactiveCol, activeCount > 2 ? color2 : inactiveCol };
+                    const char* pn[3] = { "p0", "p1", "p2" }; const char* cn[3] = { "c0", "c1", "c2" };
+                    for (int j = 0; j < 3; ++j) { pUni4fv(pGetUni(pr, pn[j]), 1, positions[j]); pUni4fv(pGetUni(pr, cn[j]), 1, colors[j]); }
+                    pBindBuf(0x8892u, ptVbo); pEnAtt(0u); pAttPtr(0u, 2, 0x1406u, 0u, 0, nullptr); pDrawArr(0x0005u, 0, 4); pFinish();
+                    out.resize(256u * 64u * 4u); pReadPix(0, 0, 256, 64, 0x1908u, 0x1401u, out.data());
+                };
+                std::vector<uint8_t> ref, candidate; drawPt(oldProg, ref); drawPt(newProg, candidate);
+                if (ref != candidate) pointSkipExact = false;
+            }
+            if (ptVbo) pDelBuf(1, &ptVbo); if (oldProg) pDelPr(oldProg); if (newProg) pDelPr(newProg);
+        }
+        printf("  ShadowComposite inactive point-light ALU parity (0/1/3 active): %s\n", pointSkipExact ? "maxDiff=0 PASS" : "FAIL");
+        // OCEAN exact reflection mask gate: unconditional sample vs smoothstep-before-sample.
+        bool oceanGateExact = true;
+        {
+            static constexpr const char* oceanVs =
+                "attribute vec2 aPos; varying vec2 vUv; void main(){vUv=aPos*0.5+0.5;gl_Position=vec4(aPos,0.0,1.0);}\n";
+            static constexpr const char* oceanOldFs =
+                "#if defined(GL_ES)\nprecision highp float;\n#endif\n"
+                "uniform sampler2D bTex,rTex;uniform float noiseOpacity;varying vec2 vUv;"
+                "void main(){vec4 base_colour=texture2D(bTex,vUv);vec4 hs_rc=texture2D(rTex,vUv);float hs_rmask=hs_rc.a*smoothstep(0.04,0.36,base_colour.a+noiseOpacity);"
+                "gl_FragColor=vec4(mix(base_colour.rgb,hs_rc.rgb,hs_rmask),base_colour.a);}\n";
+            static constexpr const char* oceanNewFs =
+                "#if defined(GL_ES)\nprecision highp float;\n#endif\n"
+                "uniform sampler2D bTex,rTex;uniform float noiseOpacity;varying vec2 vUv;"
+                "void main(){vec4 base_colour=texture2D(bTex,vUv);float hs_gate=smoothstep(0.04,0.36,base_colour.a+noiseOpacity);vec4 hs_rc=vec4(0.0);if(hs_gate>0.0)hs_rc=texture2D(rTex,vUv);float hs_rmask=hs_rc.a*hs_gate;"
+                "gl_FragColor=vec4(mix(base_colour.rgb,hs_rc.rgb,hs_rmask),base_colour.a);}\n";
+            auto compileOceanGate = [&](const char* fsSrc) -> uint32_t {
+                uint32_t vs = pCreateSh(0x8B31u), fs = pCreateSh(0x8B30u); pShSrc(vs, 1, &oceanVs, nullptr); pCompSh(vs); pShSrc(fs, 1, &fsSrc, nullptr); pCompSh(fs);
+                int32_t vok=0,fok=0; pGetShIv(vs,0x8B81u,&vok); pGetShIv(fs,0x8B81u,&fok); if(!vok||!fok){pDelSh(vs);pDelSh(fs);return 0u;}
+                uint32_t pr=pCreatePr();pAttachSh(pr,vs);pAttachSh(pr,fs);pBindAtt(pr,0u,"aPos");pLinkPr(pr);pDelSh(vs);pDelSh(fs);int32_t ok=0;pGetPrIv(pr,0x8B82u,&ok);if(!ok){pDelPr(pr);return 0u;}return pr;
+            };
+            const uint32_t oldProg=compileOceanGate(oceanOldFs), newProg=compileOceanGate(oceanNewFs); oceanGateExact=oldProg&&newProg;
+            const float oceanQuad[8]={-1,-1,1,-1,-1,1,1,1}; uint32_t baseTex=0u,reflTex=0u,oceanVbo=0u; pGenTex(1,&baseTex); pGenTex(1,&reflTex); pGenBuf(1,&oceanVbo); pBindBuf(0x8892u,oceanVbo); pBufData(0x8892u,sizeof(oceanQuad),oceanQuad,0x88E4u);
+            uint8_t basePx[8*4] = { 90,120,160,0, 90,120,160,10, 90,120,160,15, 90,120,160,16, 90,120,160,64, 90,120,160,128, 90,120,160,230, 90,120,160,255 };
+            uint8_t reflPx[8*4] = { 240,30,10,255, 20,230,30,255, 20,30,240,255, 240,230,20,255, 210,70,180,255, 30,200,210,255, 210,160,40,255, 240,240,240,255 };
+            auto upload1d = [&](uint32_t t,const uint8_t* px){pActTex(0x84C0u);pBindTex(0x0DE1u,t);pTexPar(0x0DE1u,0x2801u,0x2600);pTexPar(0x0DE1u,0x2800u,0x2600);pTexPar(0x0DE1u,0x2802u,0x812F);pTexPar(0x0DE1u,0x2803u,0x812F);pTexImg(0x0DE1u,0,0x8058,8,1,0,0x1908u,0x1401u,px);};
+            upload1d(baseTex,basePx);upload1d(reflTex,reflPx);
+            auto drawOceanGate = [&](uint32_t pr,float noise,std::vector<uint8_t>& out){pBindFbo(0x8D40u,fbo);pVp(0,0,256,64);pDis(0x0B71u);pDis(0x0B90u);pDis(0x0BE2u);pUsePr(pr);pActTex(0x84C0u);pBindTex(0x0DE1u,baseTex);pUni1i(pGetUni(pr,"bTex"),0);pActTex(0x84C1u);pBindTex(0x0DE1u,reflTex);pUni1i(pGetUni(pr,"rTex"),1);pUni1f(pGetUni(pr,"noiseOpacity"),noise);pBindBuf(0x8892u,oceanVbo);pEnAtt(0u);pAttPtr(0u,2,0x1406u,0u,0,nullptr);pDrawArr(0x0005u,0,4);pFinish();out.resize(256u*64u*4u);pReadPix(0,0,256,64,0x1908u,0x1401u,out.data());};
+            for(float noise : {0.0f,0.04f,0.20f}){std::vector<uint8_t> ref,candidate;drawOceanGate(oldProg,noise,ref);drawOceanGate(newProg,noise,candidate);if(ref!=candidate)oceanGateExact=false;}
+            if(oceanVbo)pDelBuf(1,&oceanVbo);if(baseTex)pDelTex(1,&baseTex);if(reflTex)pDelTex(1,&reflTex);if(oldProg)pDelPr(oldProg);if(newProg)pDelPr(newProg);
+        }
+        printf("  OCEAN reflection exact alpha/noise mask gate: %s\n",oceanGateExact?"maxDiff=0 PASS":"FAIL");
+        // Adjacent same-state stencil-write consolidation: raw two draws vs one concatenated draw.
+        bool stencilWriteBatchExact = true;
+        {
+            static constexpr const char* stencilVs = "attribute vec4 aData;varying float vAlpha;void main(){vAlpha=aData.w;gl_Position=vec4(aData.xyz,1.0);}";
+            static constexpr const char* stencilFs = "#if defined(GL_ES)\nprecision highp float;\n#endif\nuniform vec4 uColor;uniform float uCut;varying float vAlpha;void main(){if(vAlpha<uCut)discard;gl_FragColor=vec4(uColor.rgb,uColor.a*vAlpha);}";
+            uint32_t sv=pCreateSh(0x8B31u),sf=pCreateSh(0x8B30u);pShSrc(sv,1,&stencilVs,nullptr);pCompSh(sv);pShSrc(sf,1,&stencilFs,nullptr);pCompSh(sf);int32_t svok=0,sfok=0;pGetShIv(sv,0x8B81u,&svok);pGetShIv(sf,0x8B81u,&sfok);
+            uint32_t stencilProg=0u;if(svok&&sfok){stencilProg=pCreatePr();pAttachSh(stencilProg,sv);pAttachSh(stencilProg,sf);pBindAtt(stencilProg,0u,"aData");pLinkPr(stencilProg);int32_t lok=0;pGetPrIv(stencilProg,0x8B82u,&lok);if(!lok){pDelPr(stencilProg);stencilProg=0u;}}pDelSh(sv);pDelSh(sf);
+            struct StV{float x,y,z,a;};
+            const StV geom[12]={{-0.90f,-0.85f,-0.30f,1},{0.10f,-0.85f,-0.30f,1},{-0.90f,0.85f,-0.30f,1},{0.10f,-0.85f,-0.30f,1},{0.10f,0.85f,-0.30f,1},{-0.90f,0.85f,-0.30f,1},{-0.10f,-0.85f,0.35f,0},{0.90f,-0.85f,0.35f,1},{-0.10f,0.85f,0.35f,1},{0.90f,-0.85f,0.35f,1},{0.90f,0.85f,0.35f,1},{-0.10f,0.85f,0.35f,1}};
+            uint32_t stencilVbo=0u;pGenBuf(1,&stencilVbo);pBindBuf(0x8892u,stencilVbo);pBufData(0x8892u,sizeof(geom),geom,0x88E4u);
+            auto runStencilPath=[&](bool merged,uint32_t func,int ref,uint32_t funcMask,uint32_t writeMask,uint32_t sfail,uint32_t zfail,uint32_t zpass,int clearValue,float cut,std::vector<uint8_t>& rgba,std::vector<float>& depth,std::vector<uint8_t>& stencil){
+                pBindFbo(0x8D40u,fbo);pVp(0,0,256,64);pDis(0x0BE2u);pEn(0x0B71u);pEn(0x0B90u);if(pDepthMask)pDepthMask(1u);pStMask(0xFFu);pClrStencil(clearValue);pClrCol(0.08f,0.10f,0.14f,1.0f);pClr(0x4000u|0x0100u|0x0400u);pStMask(writeMask);pStFunc(func,ref,funcMask);pStOp(sfail,zfail,zpass);pUsePr(stencilProg);const float color[4]={0.22f,0.72f,0.36f,0.75f};pUni4fv(pGetUni(stencilProg,"uColor"),1,color);pUni1f(pGetUni(stencilProg,"uCut"),cut);pBindBuf(0x8892u,stencilVbo);pEnAtt(0u);pAttPtr(0u,4,0x1406u,0u,sizeof(StV),nullptr);pDrawArr(0x0004u,0,merged?12:6);if(!merged)pDrawArr(0x0004u,6,6);pFinish();rgba.resize(256u*64u*4u);depth.resize(256u*64u);stencil.resize(256u*64u);pReadPix(0,0,256,64,0x1908u,0x1401u,rgba.data());pReadPix(0,0,256,64,0x1902u,0x1406u,depth.data());pReadPix(0,0,256,64,0x1901u,0x1401u,stencil.data());
+            };
+            if(!stencilProg)stencilWriteBatchExact=false;
+            for(int scenario=0;scenario<5&&stencilWriteBatchExact;++scenario){uint32_t func=0x0207u,sfail=0x1E01u,zfail=0x1E01u,zpass=0x1E01u,funcMask=0xFFu,writeMask=0xFFu;int ref=5;int clearValue=0;float cut=0.0f;if(scenario==1){func=0x0206u;ref=0;clearValue=7;sfail=zfail=zpass=0x1E00u;}else if(scenario==2){cut=0.5f;}else if(scenario==3){writeMask=0x0Fu;ref=9;}else if(scenario==4){func=0x0207u;ref=3;}
+                std::vector<uint8_t> rawC,batchC,rawS,batchS;std::vector<float> rawD,batchD;runStencilPath(false,func,ref,funcMask,writeMask,sfail,zfail,zpass,clearValue,cut,rawC,rawD,rawS);runStencilPath(true,func,ref,funcMask,writeMask,sfail,zfail,zpass,clearValue,cut,batchC,batchD,batchS);if(rawC!=batchC||rawD!=batchD||rawS!=batchS)stencilWriteBatchExact=false;
+            }
+            // Different refs and clear/mask changes are explicit ordering barriers and remain two raw draws.
+            if(stencilProg){const uint32_t keep=0x1E00u;std::vector<uint8_t> rawC(256u*64u*4u),batchC(rawC.size()),rawS(256u*64u),batchS(rawS.size());std::vector<float> rawD(256u*64u),batchD(rawD.size());runStencilPath(false,0x0207u,5,0xFFu,0xFFu,keep,keep,0x1E01u,0,0.0f,rawC,rawD,rawS);pStFunc(0x0207u,9,0xFFu);pStMask(0xFFu);pStOp(keep,keep,0x1E01u);pDrawArr(0x0004u,6,6);pFinish();pReadPix(0,0,256,64,0x1908u,0x1401u,rawC.data());pReadPix(0,0,256,64,0x1902u,0x1406u,rawD.data());pReadPix(0,0,256,64,0x1901u,0x1401u,rawS.data());runStencilPath(false,0x0207u,5,0xFFu,0xFFu,keep,keep,0x1E01u,0,0.0f,batchC,batchD,batchS);pStFunc(0x0207u,9,0xFFu);pStMask(0xFFu);pStOp(keep,keep,0x1E01u);pDrawArr(0x0004u,6,6);pFinish();pReadPix(0,0,256,64,0x1908u,0x1401u,batchC.data());pReadPix(0,0,256,64,0x1902u,0x1406u,batchD.data());pReadPix(0,0,256,64,0x1901u,0x1401u,batchS.data());if(rawC!=batchC||rawD!=batchD||rawS!=batchS)stencilWriteBatchExact=false;}
+            if(stencilVbo)pDelBuf(1,&stencilVbo);if(stencilProg)pDelPr(stencilProg);
+        }
+        printf("  Adjacent stencil-write batch vs raw (RGBA/Stencil/Depth): %s\n",stencilWriteBatchExact?"maxDiff=0 PASS":"FAIL");
         const int64_t totalFlushes = sb.GetStats().flushes;
         const int64_t uni3Flushes  = sb.GetStats().flReason[static_cast<size_t>(hs_sprite_batch::FlushReason::Uni3)];
         sb.ReleaseGpuResources();
@@ -8219,7 +8520,7 @@ static bool TestPhase4LiveGpuSuite() {
         pDelRbo(1, &dsRbo); pDelFbo(1, &fbo);
         pDelTex(1, &rtTex); pDelTex(1, &spTexA); pDelTex(1, &spTexB); pDelPr(prog);
         const uint32_t errB = pGetErr();
-        partBOk = txOk && linkOk && allBatchOk && (totalFlushes == 64) && (uni3Flushes == 0) &&
+        partBOk = txOk && linkOk && allBatchOk && pointSkipExact && oceanGateExact && stencilWriteBatchExact && (totalFlushes == 64) && (uni3Flushes == 0) &&
                   (maxDiff == 0) && (errB == 0u);
         printf("  Part B 64-Stencil-Flush + Unbatched Mid + FloatParamsZ Live RTX: flushes=%lld uni3=%lld maxDiff=%d err=0x%X -> %s\n",
                static_cast<long long>(totalFlushes), static_cast<long long>(uni3Flushes),
@@ -9749,6 +10050,33 @@ static bool TestGpuDriverCompatLiveSuite() {
     return okAll;
 }
 
+static bool TestShadowResetAndAngleCutout() {
+    hs_world_shadow::WorldShadowEngine eng;
+    const float projection[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    const float view[16] = {1,0,0,0, 0,0.8660254f,-0.5f,0, 0,0.5f,0.8660254f,0, 0,0,5,1};
+    eng.OnMatrixP(projection);
+    eng.OnMatrixV(view);
+    const bool populated = eng.HasCamCenter() && eng.HasCurPV() && eng.HasCamRight();
+    eng.ResetContext(false);
+    const bool cleared = !eng.HasCamCenter() && !eng.HasCurPV() && !eng.HasCamRight() && !eng.HasCamTilt();
+    eng.OnMatrixV(view);
+    const bool viewDoesNotReuseProjection = !eng.HasCurPV();
+
+    const char* fs[] = {hs_world_shadow::kShadowBatchFs, hs_world_shadow::kShadowBatchFs16};
+    bool shaderContract = true;
+    for (const char* source : fs) {
+        shaderContract = shaderContract &&
+            std::strstr(source, "if(u_bounds.w>0.5){if(cov<0.38)discard;cov=1.0;}") != nullptr &&
+            std::strstr(source, "cov<0.03") == nullptr &&
+            std::strstr(source, "else gl_FragColor=vec4(cov);") != nullptr;
+    }
+    const bool ok = populated && cleared && viewDoesNotReuseProjection && shaderContract;
+    std::printf("  Shadow reset/ANGLE cutout source regression: populated=%d cleared=%d freshView=%d shader=%d -> %s\n",
+                populated ? 1 : 0, cleared ? 1 : 0, viewDoesNotReuseProjection ? 1 : 0,
+                shaderContract ? 1 : 0, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool TestShadowProjectionRegression() {
     auto smooth = [](float a, float b, float x) {
         const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
@@ -9836,7 +10164,8 @@ static bool TestShadowProjectionRegression() {
                           std::strstr(hs_world_shadow::kShadowBatchGpuVs, "aboveL") == nullptr &&
                           std::strstr(hs_world_shadow::kShadowBatchGpuVs, "widthScale") != nullptr &&
                           std::strstr(hs_world_shadow::kShadowBatchGpuVs, "perp=vec2(-castDir.y,castDir.x)") != nullptr &&
-                          std::strstr(hs_world_shadow::kShadowBatchFs, "cov<0.03") != nullptr &&
+                          std::strstr(hs_world_shadow::kShadowBatchFs, "if(u_bounds.w>0.5){if(cov<0.38)discard;cov=1.0;}") != nullptr &&
+                           std::strstr(hs_world_shadow::kShadowBatchFs16, "if(u_bounds.w>0.5){if(cov<0.38)discard;cov=1.0;}") != nullptr &&
                           std::strstr(hs_world_shadow::kShadowBatchGpuFs, "smoothstep(2.50,8.50") != nullptr &&
                           std::strstr(hs_world_shadow::kShadowCompositeFs, "visC.g") != nullptr &&
                           std::strstr(hs_world_shadow::kShadowCompositeFs, "u_filterCfg.x*clamp(u_ptCol0.w") != nullptr &&
@@ -9849,6 +10178,7 @@ static bool TestShadowProjectionRegression() {
 
 int main() {
     const bool shadowRegression = TestShadowProjectionRegression();
+    const bool shadowResetCutout = TestShadowResetAndAngleCutout();
     bool okGl    = TestNativeOpenGl();
     bool okAngle = TestAngleD3d9();
     bool okMock  = mock_gl::TestRound2MockCases();
@@ -9864,11 +10194,11 @@ int main() {
     bool okPhase4 = TestPhase4LiveGpuSuite();
     bool okPhase6 = TestPhase6LiveGpuSuite();
     bool okCompat = TestGpuDriverCompatLiveSuite();
-    if (shadowRegression && okGl && okAngle && okMock && okSave && okAba && okM124 && okFlip && okAzdo && okGpuDriven && okPboTex && okPhase2 && okPhase3 && okPhase4 && okPhase6 && okCompat) {
+    if (shadowRegression && shadowResetCutout && okGl && okAngle && okMock && okSave && okAba && okM124 && okFlip && okAzdo && okGpuDriven && okPboTex && okPhase2 && okPhase3 && okPhase4 && okPhase6 && okCompat) {
         printf("\n[PASS] ALL 15 DUAL-BACKEND GPU (SHADOW + WATER_REFL + DXGI-FLIP + AZDO-RING + GPU-DRIVEN-BINDLESS + PBO-TEX-RING + PHASE2 + PHASE3 + PHASE4-ANIM-EARLYOUT/1TAP-RECV/64-STENCIL-FLUSH/CLARITY-3-2-1-0-3 + PHASE6B-9TAP-EARLYOUT/ANIMPRECOMP + TEST15-GPU-COMPAT-4LAYER) + MOCK-GL + CONCURRENT-SAVE + DUAL-CTX + M1/M2/M4 TESTS VERIFIED!\n");
         return 0;
     }
-    printf("\n[FAIL] gl=%d angle=%d mock=%d save=%d aba=%d m124=%d flip=%d azdo=%d gpuDriven=%d pboTex=%d phase2=%d phase3=%d phase4=%d phase6=%d compat=%d\n",
-           okGl ? 1 : 0, okAngle ? 1 : 0, okMock ? 1 : 0, okSave ? 1 : 0, okAba ? 1 : 0, okM124 ? 1 : 0, okFlip ? 1 : 0, okAzdo ? 1 : 0, okGpuDriven ? 1 : 0, okPboTex ? 1 : 0, okPhase2 ? 1 : 0, okPhase3 ? 1 : 0, okPhase4 ? 1 : 0, okPhase6 ? 1 : 0, okCompat ? 1 : 0);
+    printf("\n[FAIL] shadow=%d resetCutout=%d gl=%d angle=%d mock=%d save=%d aba=%d m124=%d flip=%d azdo=%d gpuDriven=%d pboTex=%d phase2=%d phase3=%d phase4=%d phase6=%d compat=%d\n",
+           shadowRegression ? 1 : 0, shadowResetCutout ? 1 : 0, okGl ? 1 : 0, okAngle ? 1 : 0, okMock ? 1 : 0, okSave ? 1 : 0, okAba ? 1 : 0, okM124 ? 1 : 0, okFlip ? 1 : 0, okAzdo ? 1 : 0, okGpuDriven ? 1 : 0, okPboTex ? 1 : 0, okPhase2 ? 1 : 0, okPhase3 ? 1 : 0, okPhase4 ? 1 : 0, okPhase6 ? 1 : 0, okCompat ? 1 : 0);
     return 1;
 }

@@ -21,11 +21,13 @@
 #include <emmintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -59,6 +61,168 @@ struct StencilStateKey {
     }
     bool operator!=(const StencilStateKey& o) const noexcept { return !(*this == o); }
 };
+
+struct StencilWriteBatchKey {
+    StencilStateKey stencil{};
+    uint8_t colorMask = 0u;
+    bool depthTest = false, depthWrite = false;
+    uint32_t depthFunc = 0u;
+    bool blendEnabled = false;
+    uint32_t blendSrc = 0u, blendDst = 0u, blendEquation = 0u;
+    bool scissorEnabled = false;
+    int32_t scissorBox[4]{};
+    int32_t viewportBox[4]{};
+    uint32_t program = 0u, texture = 0u;
+    std::array<uint8_t, 256> uniformBytes{};
+    uint16_t uniformSize = 0u;
+    bool uniformsKnown = false;
+    uint64_t fboEpoch = 0u, clearEpoch = 0u;
+    bool known = false;
+
+    bool operator==(const StencilWriteBatchKey& o) const noexcept {
+        if (uniformSize > uniformBytes.size() || o.uniformSize > o.uniformBytes.size()) return false;
+        if (!(stencil == o.stencil && colorMask == o.colorMask && depthTest == o.depthTest &&
+            depthWrite == o.depthWrite && depthFunc == o.depthFunc && blendEnabled == o.blendEnabled &&
+            blendSrc == o.blendSrc && blendDst == o.blendDst && blendEquation == o.blendEquation &&
+            scissorEnabled == o.scissorEnabled && scissorBox[0] == o.scissorBox[0] &&
+            scissorBox[1] == o.scissorBox[1] && scissorBox[2] == o.scissorBox[2] && scissorBox[3] == o.scissorBox[3] &&
+            viewportBox[0] == o.viewportBox[0] && viewportBox[1] == o.viewportBox[1] &&
+            viewportBox[2] == o.viewportBox[2] && viewportBox[3] == o.viewportBox[3] &&
+            program == o.program && texture == o.texture && fboEpoch == o.fboEpoch && clearEpoch == o.clearEpoch &&
+            uniformsKnown == o.uniformsKnown && uniformSize == o.uniformSize && known == o.known)) return false;
+        return uniformSize == 0u || std::memcmp(uniformBytes.data(), o.uniformBytes.data(), uniformSize) == 0;
+    }
+    bool operator!=(const StencilWriteBatchKey& o) const noexcept { return !(*this == o); }
+};
+
+template <typename CacheView>
+inline StencilWriteBatchKey MakeStencilWriteBatchKey(const CacheView& s, uint32_t textureId,
+                                                       const void* uniformBytes, size_t uniformByteCount,
+                                                       bool uniformsComplete) noexcept {
+    StencilWriteBatchKey k{};
+    k.stencil.enabled=s.stencilEnabled; k.stencil.func=s.stencilFunc; k.stencil.ref=s.stencilRef;
+    k.stencil.funcMask=s.stencilFuncMask; k.stencil.writeMask=s.stencilWriteMask;
+    k.stencil.opFail=s.stencilOpFail; k.stencil.opZfail=s.stencilOpZfail; k.stencil.opZpass=s.stencilOpZpass;
+    k.colorMask=s.colorMask; k.depthTest=s.depthTest; k.depthWrite=s.depthWrite; k.depthFunc=s.depthFunc;
+    k.blendEnabled=s.blendEnabled; k.blendSrc=s.blendSrc; k.blendDst=s.blendDst; k.blendEquation=s.blendEquation;
+    k.scissorEnabled=s.scissorEnabled;
+    for (int i=0;i<4;++i) { k.scissorBox[i]=s.scissorBox[i]; k.viewportBox[i]=s.viewportBox[i]; }
+    k.program=s.program; k.texture=textureId;
+    k.uniformsKnown=uniformsComplete && uniformByteCount<=k.uniformBytes.size() && (uniformByteCount==0u || uniformBytes!=nullptr);
+    if (k.uniformsKnown) { k.uniformSize=static_cast<uint16_t>(uniformByteCount); if (uniformByteCount) std::memcpy(k.uniformBytes.data(),uniformBytes,uniformByteCount); }
+    k.fboEpoch=s.fboEpoch; k.clearEpoch=s.clearEpoch; k.known=s.IsComplete() && k.uniformsKnown;
+    return k;
+}
+
+enum class StencilWriteMode : uint8_t { Disabled, ReadOnly, WritableDirect, WritableQueued };
+struct StencilWriteStats {
+    uint64_t stencilWriteBatchedDraws = 0u;
+    uint64_t stencilWriteFlushes = 0u;
+    bool stencilWriteCanaryVerified = false;
+};
+
+// Caller appends geometry only when BeginDraw returns WritableQueued. Any uncertainty or
+// segment boundary flushes before the caller executes the original draw path.
+class StencilWriteBatchController {
+public:
+    using FlushFn = void (*)(void*);
+    void SetFlushCallback(FlushFn fn, void* ctx) noexcept { flush_ = fn; ctx_ = ctx; }
+    void SetCanaryVerified(bool verified) noexcept { stats_.stencilWriteCanaryVerified = verified; if (!verified) Flush(); }
+    StencilWriteMode BeginDraw(const StencilWriteBatchKey& key, bool stateKnown) noexcept {
+        if (!key.stencil.enabled) { Flush(); mode_ = StencilWriteMode::Disabled; return mode_; }
+        if (!stateKnown || !key.known) { Flush(); mode_ = StencilWriteMode::WritableDirect; return mode_; }
+        if (key.stencil.IsReadOnly()) { Flush(); mode_ = StencilWriteMode::ReadOnly; return mode_; }
+        if (!stats_.stencilWriteCanaryVerified || key.blendEnabled || !flush_) {
+            Flush(); mode_ = StencilWriteMode::WritableDirect; return mode_;
+        }
+        if (queued_ && key == key_) {
+            ++queuedDraws_;
+            ++stats_.stencilWriteBatchedDraws;
+            mode_ = StencilWriteMode::WritableQueued;
+            return mode_;
+        }
+        if (queued_) {
+            Flush();
+            mode_ = StencilWriteMode::WritableDirect;
+            return mode_;
+        }
+        key_ = key; queued_ = true; queuedDraws_ = 1u;
+        ++stats_.stencilWriteBatchedDraws;
+        mode_ = StencilWriteMode::WritableQueued;
+        return mode_;
+    }
+    void NotifyBoundary() noexcept { Flush(); mode_ = StencilWriteMode::WritableDirect; }
+    void Flush() noexcept {
+        if (!queued_) return;
+        queued_ = false; queuedDraws_ = 0u; ++stats_.stencilWriteFlushes;
+        if (flush_) flush_(ctx_);
+    }
+    StencilWriteMode Mode() const noexcept { return mode_; }
+    const StencilWriteStats& StatsSnapshot() const noexcept { return stats_; }
+    uint64_t QueuedDraws() const noexcept { return queuedDraws_; }
+private:
+    StencilWriteBatchKey key_{};
+    StencilWriteMode mode_ = StencilWriteMode::Disabled;
+    StencilWriteStats stats_{};
+    FlushFn flush_ = nullptr;
+    void* ctx_ = nullptr;
+    uint64_t queuedDraws_ = 0u;
+    bool queued_ = false;
+};
+
+struct StencilWriteCanaryOps {
+    // begin must bind a fresh RGBA8 FBO with a verified depth+stencil attachment and clear it.
+    using Begin_t = bool (*)(uint32_t width, uint32_t height, void* ctx);
+    using Draw_t = bool (*)(bool mergedPath, void* ctx);
+    // Probe must render stencil values into RGBA using the backend's validated stencil-to-color path.
+    using Probe_t = bool (*)(uint8_t* rgba, size_t byteCount, void* ctx);
+    using ReadColor_t = bool (*)(uint8_t* rgba, size_t byteCount, void* ctx);
+    using End_t = void (*)(void* ctx);
+    Begin_t beginDepthStencilFbo = nullptr;
+    Draw_t drawSequence = nullptr;
+    Probe_t stencilToColorProbe = nullptr;
+    ReadColor_t readColor = nullptr;
+    End_t endFbo = nullptr;
+};
+
+struct StencilWriteCanaryResult { bool verified = false; uint32_t maxDiff = 0u; };
+inline StencilWriteCanaryResult VerifyStencilWriteCanary(const StencilWriteCanaryOps& ops,
+                                                          uint32_t width, uint32_t height,
+                                                          void* ctx) noexcept {
+    StencilWriteCanaryResult result{};
+    if (!ops.beginDepthStencilFbo || !ops.drawSequence || !ops.stencilToColorProbe ||
+        !ops.readColor || !ops.endFbo || width == 0u || height == 0u || width > 1024u || height > 1024u ||
+        static_cast<size_t>(width) > (static_cast<size_t>(-1) / 16u) / height) return result;
+    const size_t bytes = static_cast<size_t>(width) * height * 4u;
+    uint8_t* baseline = static_cast<uint8_t*>(std::malloc(bytes * 4u));
+    if (!baseline) return result;
+    uint8_t* baselineStencil = baseline + bytes;
+    uint8_t* candidate = baseline + bytes * 2u;
+    uint8_t* candidateStencil = candidate + bytes;
+    bool began = ops.beginDepthStencilFbo(width, height, ctx);
+    bool ok = began;
+    if (ok) ok = ops.drawSequence(false, ctx) && ops.readColor(baseline, bytes, ctx) &&
+                 ops.stencilToColorProbe(baselineStencil, bytes, ctx);
+    if (began) ops.endFbo(ctx);
+    began = ok && ops.beginDepthStencilFbo(width, height, ctx);
+    ok = began;
+    if (ok) ok = ops.drawSequence(true, ctx) && ops.readColor(candidate, bytes, ctx) &&
+                 ops.stencilToColorProbe(candidateStencil, bytes, ctx);
+    if (began) ops.endFbo(ctx);
+    if (ok) {
+        for (size_t i = 0; i < bytes; ++i) {
+            const int colorDiff = static_cast<int>(baseline[i]) - static_cast<int>(candidate[i]);
+            const int stencilDiff = static_cast<int>(baselineStencil[i]) - static_cast<int>(candidateStencil[i]);
+            const uint32_t colorAbs = static_cast<uint32_t>(colorDiff < 0 ? -colorDiff : colorDiff);
+            const uint32_t stencilAbs = static_cast<uint32_t>(stencilDiff < 0 ? -stencilDiff : stencilDiff);
+            if (colorAbs > result.maxDiff) result.maxDiff = colorAbs;
+            if (stencilAbs > result.maxDiff) result.maxDiff = stencilAbs;
+        }
+        result.verified = result.maxDiff == 0u;
+    }
+    std::free(baseline);
+    return result;
+}
 
 inline constexpr uint32_t kGlTriangleStrip          = 0x0005u;
 inline constexpr uint32_t kGlUnsignedShort          = 0x1403u;
@@ -178,6 +342,35 @@ struct AttribState {
     bool        valid      = false;
 };
 
+enum CanaryStage : uint8_t {
+    kCanaryOk            = 0u,
+    kCanaryNotEligible   = 1u,
+    kCanaryMissingProc   = 2u,
+    kCanaryPendingDraws  = 3u,
+    kCanaryMissingLocs   = 4u,
+    kCanaryBadAttribIdx  = 5u,
+    kCanaryAllocFail     = 6u,
+    kCanaryFboIncomplete = 7u,
+    kCanaryAllZeroPixels = 8u,
+    kCanaryPixelMismatch = 9u,
+};
+
+inline const char* CanaryStageName(uint8_t stage) noexcept {
+    switch (stage) {
+        case kCanaryOk:            return "ok";
+        case kCanaryNotEligible:   return "not_eligible";
+        case kCanaryMissingProc:   return "missing_proc";
+        case kCanaryPendingDraws:  return "pending_draws";
+        case kCanaryMissingLocs:   return "missing_locs";
+        case kCanaryBadAttribIdx:  return "bad_attrib_idx";
+        case kCanaryAllocFail:     return "alloc_fail";
+        case kCanaryFboIncomplete: return "fbo_incomplete";
+        case kCanaryAllZeroPixels: return "all_zero_pixels";
+        case kCanaryPixelMismatch: return "pixel_mismatch";
+        default:                   return "unknown";
+    }
+}
+
 struct BatchProgInfo {
     void*    ctx                 = nullptr;
     bool     checked             = false;
@@ -187,6 +380,7 @@ struct BatchProgInfo {
     bool     canaryFailed = false;
     uint32_t canaryMaxDiff = 0;
     uint32_t canaryProfileMask = 0;
+    uint8_t  canaryFailStage = 0;
     bool     hasGpuDriven        = false;
     bool     isBloomPass         = false;
     bool     samplersInit        = false;
@@ -356,29 +550,6 @@ struct GlBatchOps {
     DepthMask_t glDepthMask = nullptr;
     GetBooleanv_t glGetBooleanv = nullptr;
     GetFloatv_t glGetFloatv = nullptr;
-};
-
-struct FlushBlendStateRestore {
-    GlBatchOps* ops = nullptr;
-    int32_t srcRgb = 0, dstRgb = 0, srcAlpha = 0, dstAlpha = 0, eqRgb = 0, eqAlpha = 0;
-    bool valid = false;
-    explicit FlushBlendStateRestore(GlBatchOps& gl) noexcept : ops(&gl) {
-        if (!gl.glGetIntegerv || !gl.glBlendFuncSeparate || !gl.glBlendEquationSeparate) return;
-        gl.glGetIntegerv(kGlBlendSrcRgb, &srcRgb);
-        gl.glGetIntegerv(kGlBlendDstRgb, &dstRgb);
-        gl.glGetIntegerv(kGlBlendSrcAlpha, &srcAlpha);
-        gl.glGetIntegerv(kGlBlendDstAlpha, &dstAlpha);
-        gl.glGetIntegerv(kGlBlendEquationRgb, &eqRgb);
-        gl.glGetIntegerv(kGlBlendEquationAlpha, &eqAlpha);
-        valid = true;
-    }
-    ~FlushBlendStateRestore() {
-        if (valid) {
-            ops->glBlendEquationSeparate(static_cast<uint32_t>(eqRgb), static_cast<uint32_t>(eqAlpha));
-            ops->glBlendFuncSeparate(static_cast<uint32_t>(srcRgb), static_cast<uint32_t>(dstRgb),
-                                     static_cast<uint32_t>(srcAlpha), static_cast<uint32_t>(dstAlpha));
-        }
-    }
 };
 
 struct FlushSsboStateRestore {
@@ -1631,8 +1802,13 @@ public:
         info.canaryFailed = true;
         info.canaryMaxDiff = 0u;
         info.canaryProfileMask = 0u;
+        info.canaryFailStage = kCanaryOk;
         auto& g = ops_;
-        const bool ready = info.eligible && progId != 0u &&
+        if (!info.eligible || progId == 0u) {
+            info.canaryFailStage = kCanaryNotEligible;
+            return false;
+        }
+        const bool procsOk =
             g.glGenFramebuffers && g.glDeleteFramebuffers && g.glBindFramebuffer && g.glFramebufferTexture2D &&
             g.glCheckFramebufferStatus && g.glGenTextures && g.glDeleteTextures && g.glTexImage2D && g.glTexParameteri &&
             g.glViewport && g.glClearColor && g.glClear && g.glReadPixels && g.glUseProgram && g.glUniform1i &&
@@ -1642,9 +1818,23 @@ public:
             g.glGenBuffers && g.glDeleteBuffers && g.glBindBuffer && g.glBufferData && g.glVertexAttribPointer &&
             g.glEnableVertexAttribArray && g.glDisableVertexAttribArray && g.glDrawElements &&
             g.glGetVertexAttribiv && g.glGetVertexAttribPointerv;
-        if (!ready || HasPending() || info.locBatchActive < 0 || info.locPos2dUv < 0 || info.locBatchWpos < 0 ||
-            info.locBatchCMult < 0 || info.locBatchCAdd < 0 || info.locBatchTex[0] < 0 || info.locBatchTex[1] < 0 ||
-            info.locSampler0 < 0 || info.locSampler1 < 0) return false;
+        if (!procsOk) {
+            info.canaryFailStage = kCanaryMissingProc;
+            return false;
+        }
+        if (HasPending()) {
+            info.canaryFailStage = kCanaryPendingDraws;
+            return false;
+        }
+        const bool bloomPass = info.isBloomPass;
+        const bool locsOk = info.locBatchActive >= 0 && info.locPos2dUv >= 0 && info.locBatchWpos >= 0 &&
+            (bloomPass || (info.locBatchCMult >= 0 && info.locBatchCAdd >= 0)) &&
+            info.locBatchTex[0] >= 0 && info.locBatchTex[1] >= 0 &&
+            info.locSampler0 >= 0 && info.locSampler1 >= 0;
+        if (!locsOk) {
+            info.canaryFailStage = kCanaryMissingLocs;
+            return false;
+        }
 
         constexpr uint32_t GL_FRAMEBUFFER = 0x8D40u, GL_FRAMEBUFFER_BINDING = 0x8CA6u;
         constexpr uint32_t GL_COLOR_ATTACHMENT0 = 0x8CE0u, GL_FRAMEBUFFER_COMPLETE = 0x8CD5u;
@@ -1663,9 +1853,19 @@ public:
         constexpr uint32_t GL_BLEND_EQUATION_RGB = 0x8009u, GL_BLEND_EQUATION_ALPHA = 0x883Du;
         constexpr uint32_t GL_ARRAY_BUFFER = kGlArrayBuffer, GL_ELEMENT_ARRAY_BUFFER = kGlElementArrayBuffer;
         constexpr uint32_t GL_STREAM_DRAW = kGlStreamDraw;
-        const uint32_t attrs[4] = { static_cast<uint32_t>(info.locPos2dUv), static_cast<uint32_t>(info.locBatchWpos),
-                                     static_cast<uint32_t>(info.locBatchCMult), static_cast<uint32_t>(info.locBatchCAdd) };
-        for (uint32_t a : attrs) if (a >= 16u) return false;
+        const uint32_t numAttrs = bloomPass ? 2u : 4u;
+        const uint32_t attrs[4] = {
+            static_cast<uint32_t>(info.locPos2dUv),
+            static_cast<uint32_t>(info.locBatchWpos),
+            bloomPass ? 0u : static_cast<uint32_t>(info.locBatchCMult),
+            bloomPass ? 0u : static_cast<uint32_t>(info.locBatchCAdd)
+        };
+        for (uint32_t i = 0u; i < numAttrs; ++i) {
+            if (attrs[i] >= 16u) {
+                info.canaryFailStage = kCanaryBadAttribIdx;
+                return false;
+            }
+        }
 
         int32_t oldFbo=0, oldProgram=0, oldViewport[4]{}, oldActive=static_cast<int32_t>(kGlTexture0), oldArray=0, oldElem=0;
         int32_t oldBlendSrcRgb=0, oldBlendDstRgb=0, oldBlendSrcA=0, oldBlendDstA=0, oldBlendEqRgb=0, oldBlendEqA=0;
@@ -1689,7 +1889,7 @@ public:
         constexpr uint32_t GL_VERTEX_ATTRIB_ARRAY_STRIDE=0x8624u, GL_VERTEX_ATTRIB_ARRAY_TYPE=0x8625u;
         constexpr uint32_t GL_VERTEX_ATTRIB_ARRAY_NORMALIZED=0x886Au, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING=0x889Fu;
         struct SavedAttrib { int32_t enabled=0,size=4,stride=0,type=static_cast<int32_t>(kGlFloat),normalized=0,buffer=0; void* pointer=nullptr; } oldAttrs[4]{};
-        for (uint32_t i=0;i<4u;++i) {
+        for (uint32_t i=0;i<numAttrs;++i) {
             g.glGetVertexAttribiv(attrs[i],GL_VERTEX_ATTRIB_ARRAY_ENABLED,&oldAttrs[i].enabled);
             g.glGetVertexAttribiv(attrs[i],GL_VERTEX_ATTRIB_ARRAY_SIZE,&oldAttrs[i].size);
             g.glGetVertexAttribiv(attrs[i],GL_VERTEX_ATTRIB_ARRAY_STRIDE,&oldAttrs[i].stride);
@@ -1699,10 +1899,10 @@ public:
             g.glGetVertexAttribPointerv(attrs[i],0x8645u,&oldAttrs[i].pointer);
         }
 
-        struct SavedUniform { int32_t loc=-1; uint8_t kind=0; int32_t intValue=0; float value[16]{}; } saved[32]{};
+        struct SavedUniform { int32_t loc=-1; uint8_t kind=0; int32_t intValue=0; float value[16]{}; } saved[36]{};
         uint32_t savedCount=0u;
         auto saveUniform = [&](int32_t loc, uint8_t kind) {
-            if (loc < 0 || savedCount >= 32u) return;
+            if (loc < 0 || savedCount >= 36u) return;
             for (uint32_t n=0;n<savedCount;++n) if (saved[n].loc==loc) return;
             saved[savedCount].loc=loc; saved[savedCount].kind=kind;
             if (kind==2u) g.glGetUniformiv(progId,loc,&saved[savedCount].intValue);
@@ -1711,22 +1911,34 @@ public:
         };
         saveUniform(info.locBatchActive,1); saveUniform(info.locSampler0,2); saveUniform(info.locSampler1,2);
         for (uint32_t i=0;i<2u;++i) saveUniform(info.locBatchTex[i],2);
-        const char* names[] = { "MatrixP", "MatrixV", "MatrixPV", "MatrixPVW", "MatrixW", "TIMEPARAMS", "FLOAT_PARAMS", "PARAMS", "COLOUR_XFORM", "OCEAN_BLEND_PARAMS" };
-        int32_t extraLocs[10];
-        for (uint32_t i=0;i<10u;++i) { extraLocs[i]=g.glGetUniformLocation(progId,names[i]); saveUniform(extraLocs[i],(i<=4u||i==8u)?16u:((i==5u||i==9u)?4u:3u)); }
+        const char* names[] = {
+            "MatrixP", "MatrixV", "MatrixPV", "MatrixPVW", "MatrixW",
+            "TIMEPARAMS", "FLOAT_PARAMS", "PARAMS", "COLOUR_XFORM", "OCEAN_BLEND_PARAMS",
+            "HS_SHADOW_PASS", "HS_HD2D_SHAD_PROJ"
+        };
+        int32_t extraLocs[12];
+        for (uint32_t i=0;i<12u;++i) {
+            extraLocs[i]=g.glGetUniformLocation(progId,names[i]);
+            const uint8_t kind = (i<=4u||i==8u)?16u:((i==5u||i==9u||i==11u)?4u:((i==10u)?1u:3u));
+            saveUniform(extraLocs[i],kind);
+        }
 
         uint32_t fbo=0u, target=0u, textures[3]{}, vbo=0u, ibo=0u;
         uint8_t vanilla[16u*16u*4u]{}, batched[16u*16u*4u]{};
         bool passed=false;
         g.glGenFramebuffers(1,&fbo); g.glGenTextures(3,textures); g.glGenBuffers(1,&vbo); g.glGenBuffers(1,&ibo);
-        if (fbo && textures[0] && textures[1] && textures[2] && vbo && ibo) {
+        if (!fbo || !textures[0] || !textures[1] || !textures[2] || !vbo || !ibo) {
+            info.canaryFailStage = kCanaryAllocFail;
+        } else {
             target=textures[2];
             g.glActiveTexture(kGlTexture0); g.glBindTexture(kGlTexture2D,target);
             g.glTexImage2D(kGlTexture2D,0,static_cast<int32_t>(GL_RGBA8),16,16,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
             g.glTexParameteri(kGlTexture2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST); g.glTexParameteri(kGlTexture2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
             g.glTexParameteri(kGlTexture2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE); g.glTexParameteri(kGlTexture2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
             g.glBindFramebuffer(GL_FRAMEBUFFER,fbo); g.glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,kGlTexture2D,target,0);
-            if (g.glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE) {
+            if (g.glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) {
+                info.canaryFailStage = kCanaryFboIncomplete;
+            } else {
                 const uint8_t texels[2][4*4*4] = {
                     { 220,90,40,255, 220,90,40,255, 220,90,40,255, 220,90,40,255,
                       220,90,40,255, 220,90,40,255, 220,90,40,255, 220,90,40,255,
@@ -1747,10 +1959,12 @@ public:
                 const uint16_t idx[12]={0,1,2,0,2,3,4,5,6,4,6,7};
                 g.glBindBuffer(GL_ARRAY_BUFFER,vbo); g.glBufferData(GL_ARRAY_BUFFER,sizeof(verts),verts,GL_STREAM_DRAW);
                 g.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,ibo); g.glBufferData(GL_ELEMENT_ARRAY_BUFFER,sizeof(idx),idx,GL_STREAM_DRAW);
-                g.glViewport(0,0,16,16); g.glDisable(GL_DEPTH_TEST); g.glDisable(GL_STENCIL_TEST); g.glDisable(GL_SCISSOR_TEST);
+                g.glViewport(0,0,16,16); g.glDisable(GL_BLEND); g.glDisable(GL_DEPTH_TEST); g.glDisable(GL_STENCIL_TEST); g.glDisable(GL_SCISSOR_TEST);
                 g.glColorMask(1,1,1,1); g.glDepthMask(1);
                 g.glClearColor(0,0,0,0); g.glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT); g.glUseProgram(progId);
-                g.glBindBuffer(GL_ARRAY_BUFFER,vbo); g.glEnableVertexAttribArray(attrs[0]);
+                g.glBindBuffer(GL_ARRAY_BUFFER,vbo);
+                for(uint32_t a=1u;a<numAttrs;++a) g.glDisableVertexAttribArray(attrs[a]);
+                g.glEnableVertexAttribArray(attrs[0]);
                 g.glVertexAttribPointer(attrs[0],4,kGlFloat,0,sizeof(BatchedVertex),reinterpret_cast<const void*>(offsetof(BatchedVertex,x)));
                 g.glActiveTexture(kGlTexture0); g.glBindTexture(kGlTexture2D,textures[0]);
                 g.glActiveTexture(kGlTexture0+1u); g.glBindTexture(kGlTexture2D,textures[1]);
@@ -1758,13 +1972,16 @@ public:
                 for(uint32_t i=0;i<5u;++i) if(extraLocs[i]>=0) g.glUniformMatrix4fv(extraLocs[i],1,0,ident);
                 if(extraLocs[5]>=0){const float v[4]={0.25f,0.5f,0.75f,1.0f};g.glUniform4fv(extraLocs[5],1,v);}
                 if(extraLocs[6]>=0){const float v[3]={0,0,0};g.glUniform3fv(extraLocs[6],1,v);}
-                if(extraLocs[7]>=0){const float v[3]={0,0,0};g.glUniform3fv(extraLocs[7],1,v);}
+                // Set LIGHT_OVERRIDE=1.0 (PARAMS.y=1.0) so unbound SAMPLER[3] lightmap does not wipe RGB to 0.
+                if(extraLocs[7]>=0){const float v[3]={0.0f,1.0f,0.0f};g.glUniform3fv(extraLocs[7],1,v);}
                 if(extraLocs[9]>=0){const float v[4]={0,0,0,0};g.glUniform4fv(extraLocs[9],1,v);}
+                if(extraLocs[10]>=0){g.glUniform1f(extraLocs[10],0.0f);}
+                if(extraLocs[11]>=0){const float v[4]={0,0,0,0};g.glUniform4fv(extraLocs[11],1,v);}
                 g.glUniform1i(info.locSampler0,0); g.glUniform1i(info.locSampler1,1);
                 for(uint32_t q=0;q<2u;++q){
                     g.glActiveTexture(kGlTexture0+q); g.glBindTexture(kGlTexture2D,textures[q]);
                     float cx[16]={mult[q][0],0,0,add[q][0], 0,mult[q][1],0,add[q][1], 0,0,mult[q][2],add[q][2], 0,0,0,mult[q][3]};
-                    if(extraLocs[8]>=0)g.glUniformMatrix4fv(extraLocs[8],1,0,cx);
+                    if(!bloomPass && extraLocs[8]>=0)g.glUniformMatrix4fv(extraLocs[8],1,0,cx);
                     g.glUniform1f(info.locBatchActive,0.0f);
                     g.glDrawElements(kGlTriangles,6,kGlUnsignedShort,reinterpret_cast<const void*>(q*6u*sizeof(uint16_t)));
                 }
@@ -1773,13 +1990,19 @@ public:
                 g.glActiveTexture(kGlTexture0+6u); g.glBindTexture(kGlTexture2D,textures[0]);
                 g.glActiveTexture(kGlTexture0+7u); g.glBindTexture(kGlTexture2D,textures[1]);
                 g.glUniform1i(info.locBatchTex[0],6); g.glUniform1i(info.locBatchTex[1],7); g.glUniform1f(info.locBatchActive,1.0f);
-                for(uint32_t a=0;a<4u;++a){g.glEnableVertexAttribArray(attrs[a]); const size_t off=(a==0)?offsetof(BatchedVertex,x):(a==1)?offsetof(BatchedVertex,wx):(a==2)?offsetof(BatchedVertex,mr):offsetof(BatchedVertex,ar); const int sz=(a==0)?4:4; g.glVertexAttribPointer(attrs[a],sz,kGlFloat,0,sizeof(BatchedVertex),reinterpret_cast<const void*>(off));}
+                for(uint32_t a=0;a<numAttrs;++a){g.glEnableVertexAttribArray(attrs[a]); const size_t off=(a==0)?offsetof(BatchedVertex,x):(a==1)?offsetof(BatchedVertex,wx):(a==2)?offsetof(BatchedVertex,mr):offsetof(BatchedVertex,ar); g.glVertexAttribPointer(attrs[a],4,kGlFloat,0,sizeof(BatchedVertex),reinterpret_cast<const void*>(off));}
                 g.glDrawElements(kGlTriangles,12,kGlUnsignedShort,nullptr);
                 g.glReadPixels(0,0,16,16,GL_RGBA,GL_UNSIGNED_BYTE,batched);
-                uint32_t maxDiff=0u; uint32_t nonzero=0u;
-                for(size_t i=0;i<sizeof(vanilla);++i){if(vanilla[i])++nonzero; const int d=std::abs(static_cast<int>(vanilla[i])-static_cast<int>(batched[i]));if(static_cast<uint32_t>(d)>maxDiff)maxDiff=static_cast<uint32_t>(d);}
+                uint32_t maxDiff=0u; uint32_t nonzero=0u; uint32_t rgbNonzero=0u;
+                for(size_t i=0;i<sizeof(vanilla);++i){
+                    if(vanilla[i]){++nonzero; if((i&3u)!=3u)++rgbNonzero;}
+                    const int d=std::abs(static_cast<int>(vanilla[i])-static_cast<int>(batched[i]));
+                    if(static_cast<uint32_t>(d)>maxDiff)maxDiff=static_cast<uint32_t>(d);
+                }
                 info.canaryMaxDiff=maxDiff; info.canaryProfileMask=1u;
-                passed=nonzero>0u && maxDiff<=2u;
+                const bool hasSignal = bloomPass ? (nonzero>0u) : (rgbNonzero>0u);
+                passed = hasSignal && maxDiff<=2u;
+                info.canaryFailStage = passed ? kCanaryOk : (!hasSignal ? kCanaryAllZeroPixels : kCanaryPixelMismatch);
             }
         }
         // Restore program uniforms by their declared GL type.
@@ -1792,7 +2015,7 @@ public:
             else if(u.kind==2u) g.glUniform1i(u.loc,u.intValue);
             else g.glUniform1f(u.loc,u.value[0]);
         }
-        for(uint32_t i=0;i<4u;++i){
+        for(uint32_t i=0;i<numAttrs;++i){
             if(oldAttrs[i].buffer!=static_cast<int32_t>(vbo))g.glBindBuffer(GL_ARRAY_BUFFER,static_cast<uint32_t>(oldAttrs[i].buffer));
             g.glVertexAttribPointer(attrs[i],oldAttrs[i].size,static_cast<uint32_t>(oldAttrs[i].type),static_cast<uint8_t>(oldAttrs[i].normalized),oldAttrs[i].stride,oldAttrs[i].pointer);
             if(oldAttrs[i].enabled)g.glEnableVertexAttribArray(attrs[i]);else g.glDisableVertexAttribArray(attrs[i]);
@@ -3352,13 +3575,7 @@ public:
         if (!ops_.glBindBuffer || !ops_.glActiveTexture || !ops_.glBindTexture ||
             !ops_.glUniform1f || !ops_.glVertexAttribPointer ||
             !ops_.glEnableVertexAttribArray || !ops_.glDisableVertexAttribArray ||
-            !ops_.glDrawElements || !ops_.glGetIntegerv ||
-            !ops_.glBlendFuncSeparate || !ops_.glBlendEquationSeparate) {
-            EndStickyBatchSession();
-            return;
-        }
-        FlushBlendStateRestore blendStateRestore(ops_);
-        if (!blendStateRestore.valid) {
+            !ops_.glDrawElements) {
             EndStickyBatchSession();
             return;
         }

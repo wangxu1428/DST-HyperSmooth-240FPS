@@ -148,6 +148,9 @@ struct StageBreakdownUs {
     uint32_t jobCount      = 0u;
     uint32_t activeWorkers = 0u;
     uint32_t epoch         = 0u;
+    double   maxBucketUs   = 0.0;
+    uint32_t stageDropCount = 0u;
+    bool     affinityOk    = true;
 
     double TotalUs() const noexcept {
         return prepUs + dispUs + execUs + waitUs + mergeUs + commitUs;

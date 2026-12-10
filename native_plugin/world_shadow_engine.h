@@ -1,6 +1,6 @@
 #pragma once
 // =============================================================================
-// HyperSmooth World-Space ShadowMask FBO Engine (v2.9.0 — Pure GLES2 IAT Layer)
+// HyperSmooth World-Space ShadowMask FBO Engine (v2.9.0 鈥?Pure GLES2 IAT Layer)
 // =============================================================================
 // Replaces the legacy v2.8.0 BloomSampler blue-channel + full-screen postprocess
 // shadow hack with a dedicated World-Space Top-Down Orthographic RGBA8 ShadowMask
@@ -8,7 +8,7 @@
 //   1. True World-Space Occlusion & ColourCube LUT Integration:
 //      Composites a single world-space ground quad (y = 0.04, GL_ZERO/GL_SRC_COLOR)
 //      onto PrimaryRT AFTER Ground/Ocean/Roads/Creep/OnGround/DynamicShadow and
-//      strictly BEFORE the first standing world entity — foreground characters,
+//      strictly BEFORE the first standing world entity 鈥?foreground characters,
 //      trees, and structures naturally draw OVER ground shadows with 0% face/body
 //      sticker clipping and 100% native ColourCube day/dusk/night tinting!
 //   2. Full 0..255 Coverage + PCSS Contact-Hardening + Zero Alpha-Stacking Blobs:
@@ -45,7 +45,6 @@
 #include <vector>
 
 #include "gl_state_cache.h"
-#include "blue_noise_64.h"
 
 namespace hs_world_shadow {
 
@@ -119,7 +118,6 @@ inline constexpr uint32_t kLegacyBatchTexSlots      = 8u;
 inline constexpr uint32_t BatchSlotToTexUnit(uint32_t slot) noexcept {
     return (slot < 8u) ? (kBatchTexUnitBase + slot) : (16u + (slot - 8u));
 }
-inline constexpr uint32_t kBlueNoiseTexUnit         = 12u; // Temporary 64x64 blue-noise unit inside CompositeGroundQuad only
 inline constexpr uint32_t kCanopyCompositeTexUnit   = 13u; // Temporary unit inside Canopy blur & CompositeGroundQuad only
 inline constexpr uint32_t kCompositeTexUnit         = 14u; // ShadowVis (RGBA8 2048x2048: R=sun, G/B/A=pt1..3), persists for ANIM recv
 inline constexpr uint32_t kShadowHeightTexUnit      = 15u; // ShadowHeight (RG8: R=contact prox, G=dir hMax), persists for ANIM recv
@@ -534,14 +532,14 @@ inline constexpr const char* kShadowBatchFs =
     "precision highp float;\n"
     "#endif\n"
     "uniform sampler2D HS_BATCH_TEX0,HS_BATCH_TEX1,HS_BATCH_TEX2,HS_BATCH_TEX3,HS_BATCH_TEX4,HS_BATCH_TEX5,HS_BATCH_TEX6,HS_BATCH_TEX7;uniform vec4 u_bounds,u_shadDyn;uniform float u_heightPass;varying vec3 v_tc,v_meta;\n"
-    "void main(){float s=v_tc.z;vec4 c;if(s<0.5)c=texture2D(HS_BATCH_TEX0,v_tc.xy);else if(s<1.5)c=texture2D(HS_BATCH_TEX1,v_tc.xy);else if(s<2.5)c=texture2D(HS_BATCH_TEX2,v_tc.xy);else if(s<3.5)c=texture2D(HS_BATCH_TEX3,v_tc.xy);else if(s<4.5)c=texture2D(HS_BATCH_TEX4,v_tc.xy);else if(s<5.5)c=texture2D(HS_BATCH_TEX5,v_tc.xy);else if(s<6.5)c=texture2D(HS_BATCH_TEX6,v_tc.xy);else c=texture2D(HS_BATCH_TEX7,v_tc.xy);float a=clamp(c.a*v_meta.y,0.0,1.0),h=v_meta.x,hf=clamp(u_shadDyn.z,0.0,1.0),hfade=mix(1.0,1.0-0.18*smoothstep(2.5,8.5,h),hf),cov=a*hfade*clamp(v_meta.z,0.0,1.0);if(u_bounds.w>0.5&&cov<0.03)discard;if(u_heightPass>0.5){gl_FragColor=vec4(mix(0.08,1.0,1.0-clamp(h/7.5,0.0,1.0))*smoothstep(0.02,0.14,cov),clamp(h/7.5,0.0,1.0)*smoothstep(0.04,0.18,cov),0.0,1.0);}else gl_FragColor=vec4(cov);}\n";
+    "void main(){float s=v_tc.z;vec4 c;if(s<0.5)c=texture2D(HS_BATCH_TEX0,v_tc.xy);else if(s<1.5)c=texture2D(HS_BATCH_TEX1,v_tc.xy);else if(s<2.5)c=texture2D(HS_BATCH_TEX2,v_tc.xy);else if(s<3.5)c=texture2D(HS_BATCH_TEX3,v_tc.xy);else if(s<4.5)c=texture2D(HS_BATCH_TEX4,v_tc.xy);else if(s<5.5)c=texture2D(HS_BATCH_TEX5,v_tc.xy);else if(s<6.5)c=texture2D(HS_BATCH_TEX6,v_tc.xy);else c=texture2D(HS_BATCH_TEX7,v_tc.xy);float a=clamp(c.a*v_meta.y,0.0,1.0),h=v_meta.x,hf=clamp(u_shadDyn.z,0.0,1.0),hfade=mix(1.0,1.0-0.18*smoothstep(2.5,8.5,h),hf),cov=a*hfade*clamp(v_meta.z,0.0,1.0);if(u_bounds.w>0.5){if(cov<0.38)discard;cov=1.0;}if(u_heightPass>0.5){gl_FragColor=vec4(mix(0.08,1.0,1.0-clamp(h/7.5,0.0,1.0))*smoothstep(0.02,0.14,cov),clamp(h/7.5,0.0,1.0)*smoothstep(0.04,0.18,cov),0.0,1.0);}else gl_FragColor=vec4(cov);}\n";
 
 inline constexpr const char* kShadowBatchFs16 =
     "#if defined(GL_ES)\n"
     "precision highp float;\n"
     "#endif\n"
     "uniform sampler2D HS_BATCH_TEX0,HS_BATCH_TEX1,HS_BATCH_TEX2,HS_BATCH_TEX3,HS_BATCH_TEX4,HS_BATCH_TEX5,HS_BATCH_TEX6,HS_BATCH_TEX7,HS_BATCH_TEX8,HS_BATCH_TEX9,HS_BATCH_TEX10,HS_BATCH_TEX11,HS_BATCH_TEX12,HS_BATCH_TEX13,HS_BATCH_TEX14,HS_BATCH_TEX15;uniform vec4 u_bounds,u_shadDyn;uniform float u_heightPass;varying vec3 v_tc,v_meta;\n"
-    "void main(){float s=v_tc.z;vec4 c;if(s<0.5)c=texture2D(HS_BATCH_TEX0,v_tc.xy);else if(s<1.5)c=texture2D(HS_BATCH_TEX1,v_tc.xy);else if(s<2.5)c=texture2D(HS_BATCH_TEX2,v_tc.xy);else if(s<3.5)c=texture2D(HS_BATCH_TEX3,v_tc.xy);else if(s<4.5)c=texture2D(HS_BATCH_TEX4,v_tc.xy);else if(s<5.5)c=texture2D(HS_BATCH_TEX5,v_tc.xy);else if(s<6.5)c=texture2D(HS_BATCH_TEX6,v_tc.xy);else if(s<7.5)c=texture2D(HS_BATCH_TEX7,v_tc.xy);else if(s<8.5)c=texture2D(HS_BATCH_TEX8,v_tc.xy);else if(s<9.5)c=texture2D(HS_BATCH_TEX9,v_tc.xy);else if(s<10.5)c=texture2D(HS_BATCH_TEX10,v_tc.xy);else if(s<11.5)c=texture2D(HS_BATCH_TEX11,v_tc.xy);else if(s<12.5)c=texture2D(HS_BATCH_TEX12,v_tc.xy);else if(s<13.5)c=texture2D(HS_BATCH_TEX13,v_tc.xy);else if(s<14.5)c=texture2D(HS_BATCH_TEX14,v_tc.xy);else c=texture2D(HS_BATCH_TEX15,v_tc.xy);float a=clamp(c.a*v_meta.y,0.0,1.0),h=v_meta.x,hf=clamp(u_shadDyn.z,0.0,1.0),hfade=mix(1.0,1.0-0.18*smoothstep(2.5,8.5,h),hf),cov=a*hfade*clamp(v_meta.z,0.0,1.0);if(u_bounds.w>0.5&&cov<0.03)discard;if(u_heightPass>0.5){gl_FragColor=vec4(mix(0.08,1.0,1.0-clamp(h/7.5,0.0,1.0))*smoothstep(0.02,0.14,cov),clamp(h/7.5,0.0,1.0)*smoothstep(0.04,0.18,cov),0.0,1.0);}else gl_FragColor=vec4(cov);}\n";
+    "void main(){float s=v_tc.z;vec4 c;if(s<0.5)c=texture2D(HS_BATCH_TEX0,v_tc.xy);else if(s<1.5)c=texture2D(HS_BATCH_TEX1,v_tc.xy);else if(s<2.5)c=texture2D(HS_BATCH_TEX2,v_tc.xy);else if(s<3.5)c=texture2D(HS_BATCH_TEX3,v_tc.xy);else if(s<4.5)c=texture2D(HS_BATCH_TEX4,v_tc.xy);else if(s<5.5)c=texture2D(HS_BATCH_TEX5,v_tc.xy);else if(s<6.5)c=texture2D(HS_BATCH_TEX6,v_tc.xy);else if(s<7.5)c=texture2D(HS_BATCH_TEX7,v_tc.xy);else if(s<8.5)c=texture2D(HS_BATCH_TEX8,v_tc.xy);else if(s<9.5)c=texture2D(HS_BATCH_TEX9,v_tc.xy);else if(s<10.5)c=texture2D(HS_BATCH_TEX10,v_tc.xy);else if(s<11.5)c=texture2D(HS_BATCH_TEX11,v_tc.xy);else if(s<12.5)c=texture2D(HS_BATCH_TEX12,v_tc.xy);else if(s<13.5)c=texture2D(HS_BATCH_TEX13,v_tc.xy);else if(s<14.5)c=texture2D(HS_BATCH_TEX14,v_tc.xy);else c=texture2D(HS_BATCH_TEX15,v_tc.xy);float a=clamp(c.a*v_meta.y,0.0,1.0),h=v_meta.x,hf=clamp(u_shadDyn.z,0.0,1.0),hfade=mix(1.0,1.0-0.18*smoothstep(2.5,8.5,h),hf),cov=a*hfade*clamp(v_meta.z,0.0,1.0);if(u_bounds.w>0.5){if(cov<0.38)discard;cov=1.0;}if(u_heightPass>0.5){gl_FragColor=vec4(mix(0.08,1.0,1.0-clamp(h/7.5,0.0,1.0))*smoothstep(0.02,0.14,cov),clamp(h/7.5,0.0,1.0)*smoothstep(0.04,0.18,cov),0.0,1.0);}else gl_FragColor=vec4(cov);}\n";
 
 inline constexpr const char* kShadowBatchGpuVs =
     "#version 430 compatibility\n"
@@ -629,10 +627,10 @@ inline constexpr const char* kShadowCompositeFs =
     "vec3 eAmb,eSun;float sundial=u_filterCfg.w-step(1.5,u_filterCfg.w)*2.0;if(sundial>0.5){vec3 amb=max(u_ambRad.rgb,vec3(0.03)),tint=clamp(u_shadowCfg.rgb,vec3(0.04),vec3(0.92));float al=max(dot(amb,vec3(0.299,0.587,0.114)),0.02),tl=max(dot(tint,vec3(0.299,0.587,0.114)),0.02);eAmb=mix(amb,clamp(tint*(al/tl),vec3(0.02),vec3(1.20)),0.45);eSun=max(u_sunRad.rgb,vec3(0.0))*1.65;}else{vec3 tint=clamp(u_shadowCfg.rgb,vec3(0.04),vec3(0.92));eAmb=tint*0.45;eSun=(vec3(1.0)-tint)*max(u_canopyCfg.w,0.0);}\n"
     "vec4 visC=texture2D(u_shadowMap,v_uv);float softVal=clamp(u_filterCfg.y,0.0,2.0),visDir=clamp(visC.r,0.0,1.0);if(softVal>0.03&&max(eSun.r,max(eSun.g,eSun.b))>0.001){float dirProximity=texture2D(u_shadowHeight,v_uv).r;float hasH=smoothstep(0.015,0.06,dirProximity);float occluderHeight=mix(0.25,clamp((1.0-dirProximity)/0.92,0.0,1.0),hasH);float softRamp=smoothstep(0.03,0.40,softVal),sunPen=0.70+0.30*clamp(u_filterCfg.z-0.50,0.0,2.50),radDir=u_filterCfg.x*(0.28*softRamp+0.48*softVal)*sunPen*mix(0.28,1.35,occluderHeight);vec2 d=vec2(0.70710678,0.70710678)*radDir;float t1=texture2D(u_shadowMap,v_uv+vec2(d.x,d.y)).r,t2=texture2D(u_shadowMap,v_uv+vec2(-d.x,d.y)).r,t3=texture2D(u_shadowMap,v_uv+vec2(d.x,-d.y)).r,t4=texture2D(u_shadowMap,v_uv-d).r;float vis5=0.36*visDir+0.16*(t1+t2+t3+t4);if(u_filterCfg.w<=1.5){float w9=smoothstep(0.24,0.42,occluderHeight);if(w9>0.001){float ir=radDir*0.55;vec2 id=vec2(0.70710678)*ir;float ia=texture2D(u_shadowMap,v_uv+vec2(id.x,id.y)).r,ib=texture2D(u_shadowMap,v_uv+vec2(-id.x,id.y)).r,ic=texture2D(u_shadowMap,v_uv+vec2(id.x,-id.y)).r,ie=texture2D(u_shadowMap,v_uv-id).r;float oa=(t1+t2+t3+t4)*0.25;float vis9=0.24*visDir+0.11*(ia+ib+ic+ie)+0.08*(t1+t2+t3+t4);float twigW=smoothstep(0.18,0.34,visC.r)*(1.0-smoothstep(0.04,0.14,oa));vis9=mix(vis9,max(vis9,0.62*visC.r),twigW);visDir=mix(vis5,vis9,w9);}else visDir=vis5;}else visDir=vis5;visDir=clamp(visDir,0.0,1.0);}\n"
     "float d0=clamp(u_shadowCfg.w,0.0,1.0),sunV=1.0-clamp(visDir*boxFade*d0,0.0,1.0);vec3 num=eAmb*(1.0-0.28*oCanopy)+eSun*sunV,den=eAmb+eSun;\n"
-    "float v0=0.0,v1=0.0,v2=0.0;vec2 dp0=v_wxz-u_ptPos0.xy;vec2 dp1=v_wxz-u_ptPos1.xy;vec2 dp2=v_wxz-u_ptPos2.xy;float d20=dot(dp0,dp0);float d21=dot(dp1,dp1);float d22=dot(dp2,dp2);float hl0=max(u_ptPos0.w,0.35);float hl1=max(u_ptPos1.w,0.35);float hl2=max(u_ptPos2.w,0.35);float fo0=u_ptPos0.z>0.5?1.0-smoothstep(u_ptPos0.z*0.38,u_ptPos0.z,sqrt(d20)):0.0;float fo1=u_ptPos1.z>0.5?1.0-smoothstep(u_ptPos1.z*0.38,u_ptPos1.z,sqrt(d21)):0.0;float fo2=u_ptPos2.z>0.5?1.0-smoothstep(u_ptPos2.z*0.38,u_ptPos2.z,sqrt(d22)):0.0;vec3 e0=max(u_ptCol0.rgb,vec3(0.0))*(hl0*hl0/(d20+hl0*hl0))*fo0;vec3 e1=max(u_ptCol1.rgb,vec3(0.0))*(hl1*hl1/(d21+hl1*hl1))*fo1;vec3 e2=max(u_ptCol2.rgb,vec3(0.0))*(hl2*hl2/(d22+hl2*hl2))*fo2;\n"
-    "if(u_ptPos0.z>0.5&&fo0>0.001&&u_ptCol0.w>0.001){v0=clamp(visC.g,0.0,1.0);if(softVal>0.03){float rk=u_filterCfg.x*clamp(u_ptCol0.w*1.15,0.22,1.05)*(0.28+0.42*min(softVal,1.5));vec2 q=vec2(0.70710678)*rk;v0=0.40*visC.g+0.15*(texture2D(u_shadowMap,v_uv+q).g+texture2D(u_shadowMap,v_uv+vec2(-q.x,q.y)).g+texture2D(u_shadowMap,v_uv+vec2(q.x,-q.y)).g+texture2D(u_shadowMap,v_uv-q).g);}}\n"
-    "if(u_ptPos1.z>0.5&&fo1>0.001&&u_ptCol1.w>0.001){v1=clamp(visC.b,0.0,1.0);if(softVal>0.03){float rk=u_filterCfg.x*clamp(u_ptCol1.w*1.15,0.22,1.05)*(0.28+0.42*min(softVal,1.5));vec2 q=vec2(0.70710678)*rk;v1=0.40*visC.b+0.15*(texture2D(u_shadowMap,v_uv+q).b+texture2D(u_shadowMap,v_uv+vec2(-q.x,q.y)).b+texture2D(u_shadowMap,v_uv+vec2(q.x,-q.y)).b+texture2D(u_shadowMap,v_uv-q).b);}}\n"
-    "if(u_ptPos2.z>0.5&&fo2>0.001&&u_ptCol2.w>0.001){v2=clamp(visC.a,0.0,1.0);if(softVal>0.03){float rk=u_filterCfg.x*clamp(u_ptCol2.w*1.15,0.22,1.05)*(0.28+0.42*min(softVal,1.5));vec2 q=vec2(0.70710678)*rk;v2=0.40*visC.a+0.15*(texture2D(u_shadowMap,v_uv+q).a+texture2D(u_shadowMap,v_uv+vec2(-q.x,q.y)).a+texture2D(u_shadowMap,v_uv+vec2(q.x,-q.y)).a+texture2D(u_shadowMap,v_uv-q).a);}}\n"
+    "float v0=0.0,v1=0.0,v2=0.0;vec3 e0=vec3(0.0),e1=vec3(0.0),e2=vec3(0.0);\n"
+    "if(u_ptPos0.z>0.5){vec2 dp0=v_wxz-u_ptPos0.xy;float d20=dot(dp0,dp0);float hl0=max(u_ptPos0.w,0.35);float fo0=1.0-smoothstep(u_ptPos0.z*0.38,u_ptPos0.z,sqrt(d20));e0=max(u_ptCol0.rgb,vec3(0.0))*(hl0*hl0/(d20+hl0*hl0))*fo0;if(fo0>0.001&&u_ptCol0.w>0.001){v0=clamp(visC.g,0.0,1.0);if(softVal>0.03){float rk=u_filterCfg.x*clamp(u_ptCol0.w*1.15,0.22,1.05)*(0.28+0.42*min(softVal,1.5));vec2 q=vec2(0.70710678)*rk;v0=0.40*visC.g+0.15*(texture2D(u_shadowMap,v_uv+q).g+texture2D(u_shadowMap,v_uv+vec2(-q.x,q.y)).g+texture2D(u_shadowMap,v_uv+vec2(q.x,-q.y)).g+texture2D(u_shadowMap,v_uv-q).g);}}}\n"
+    "if(u_ptPos1.z>0.5){vec2 dp1=v_wxz-u_ptPos1.xy;float d21=dot(dp1,dp1);float hl1=max(u_ptPos1.w,0.35);float fo1=1.0-smoothstep(u_ptPos1.z*0.38,u_ptPos1.z,sqrt(d21));e1=max(u_ptCol1.rgb,vec3(0.0))*(hl1*hl1/(d21+hl1*hl1))*fo1;if(fo1>0.001&&u_ptCol1.w>0.001){v1=clamp(visC.b,0.0,1.0);if(softVal>0.03){float rk=u_filterCfg.x*clamp(u_ptCol1.w*1.15,0.22,1.05)*(0.28+0.42*min(softVal,1.5));vec2 q=vec2(0.70710678)*rk;v1=0.40*visC.b+0.15*(texture2D(u_shadowMap,v_uv+q).b+texture2D(u_shadowMap,v_uv+vec2(-q.x,q.y)).b+texture2D(u_shadowMap,v_uv+vec2(q.x,-q.y)).b+texture2D(u_shadowMap,v_uv-q).b);}}}\n"
+    "if(u_ptPos2.z>0.5){vec2 dp2=v_wxz-u_ptPos2.xy;float d22=dot(dp2,dp2);float hl2=max(u_ptPos2.w,0.35);float fo2=1.0-smoothstep(u_ptPos2.z*0.38,u_ptPos2.z,sqrt(d22));e2=max(u_ptCol2.rgb,vec3(0.0))*(hl2*hl2/(d22+hl2*hl2))*fo2;if(fo2>0.001&&u_ptCol2.w>0.001){v2=clamp(visC.a,0.0,1.0);if(softVal>0.03){float rk=u_filterCfg.x*clamp(u_ptCol2.w*1.15,0.22,1.05)*(0.28+0.42*min(softVal,1.5));vec2 q=vec2(0.70710678)*rk;v2=0.40*visC.a+0.15*(texture2D(u_shadowMap,v_uv+q).a+texture2D(u_shadowMap,v_uv+vec2(-q.x,q.y)).a+texture2D(u_shadowMap,v_uv+vec2(q.x,-q.y)).a+texture2D(u_shadowMap,v_uv-q).a);}}}\n"
     "float vpt0=1.0-clamp(v0*boxFade*d0,0.0,1.0),vpt1=1.0-clamp(v1*boxFade*d0,0.0,1.0),vpt2=1.0-clamp(v2*boxFade*d0,0.0,1.0);num+=e0*vpt0+e1*vpt1+e2*vpt2;den+=e0+e1+e2;gl_FragColor=vec4(clamp(num/max(den,vec3(0.001)),vec3(0.0),vec3(1.0)),1.0);}\n";
 
 inline bool IsStandingMatrix(const float* m) noexcept {
@@ -736,7 +734,8 @@ public:
 
     bool IsReady() const noexcept { return ready_ && !failed_; }
     bool IsFailed() const noexcept { return failed_; }
-    bool HasBlueNoise() const noexcept { return texBlueNoise_ != 0u; }
+    // Retained as a source-compatible query; the composite has no blue-noise resource.
+    bool HasBlueNoise() const noexcept { return false; }
     bool HasMrt()       const noexcept { return mrtReady_; }
     bool HasCanopy() const noexcept { return canopyReady_; }
     uint32_t Resolution() const noexcept { return res_; }
@@ -845,7 +844,6 @@ public:
             texHeight_[0] = texHeight_[1] = 0;
             depthHeightRbo_[0] = depthHeightRbo_[1] = 0;
             fboMrt_[0] = fboMrt_[1] = 0;
-            texBlueNoise_ = 0;
             fboCanopy512_ = texCanopy512_ = 0;
             fboCanopy256A_ = texCanopy256A_ = 0;
             fboCanopy128_ = texCanopy128_ = 0;
@@ -887,6 +885,13 @@ public:
         fastEntityReceive1Tap_ = false;
         lastFrameCoalescedDraws_ = 0u;
         totalShadowReuseSkips_ = 0ULL;
+        worldFbo_ = 0u;
+        hasMatrixP_ = false;
+        hasMatrixV_ = false;
+        hasPV_ = false;
+        hasCamCenter_ = false;
+        camCenterX_ = 0.0f;
+        camCenterZ_ = 0.0f;
         ++frameRecvGen_;
         ResetFrameFlags();
         ++frameRecvGen_;
@@ -1378,7 +1383,7 @@ public:
         }
     }
 
-    // Deferred Shadow Replay (Native GL 4.6 AZDO Persistent Ring — Zero Per-Flush FBO Ping-Pong!):
+    // Deferred Shadow Replay (Native GL 4.6 AZDO Persistent Ring 鈥?Zero Per-Flush FBO Ping-Pong!):
     //   - Records a lightweight ~100B descriptor for each SpriteBatcher flush whose vertices/indices
     //     live untouched inside the frame's linear-bump AZDO Persistent Ring.
     //   - Because Native GL ShadowMask uses commutative/associative GL_MAX with depth test OFF,
@@ -3182,11 +3187,6 @@ private:
         ops_.glBindTexture(kGlTexture2D, tex_[readSlot_]);
         ops_.glActiveTexture(kGlTexture0 + kShadowHeightTexUnit);
         ops_.glBindTexture(kGlTexture2D, texHeight_[readSlot_]);
-        const bool useBlueNoise = (texBlueNoise_ != 0u);
-        if (useBlueNoise) {
-            ops_.glActiveTexture(kGlTexture0 + kBlueNoiseTexUnit);
-            ops_.glBindTexture(kGlTexture2D, texBlueNoise_);
-        }
         const bool useCanopy = canopyReady_ && hasCanopyMap_ &&
                                std::isfinite(cfg.canopyStrength) && cfg.canopyStrength > 0.001f;
         if (useCanopy) {
@@ -3294,9 +3294,6 @@ private:
         }
         ops_.glActiveTexture(kGlTexture0 + saved.activeUnit);
         ops_.glUseProgram(restoreProg);
-        if (useBlueNoise && kBlueNoiseTexUnit < hs_gl_cache::kMaxTexUnits) {
-            glCache.boundTex2D[kBlueNoiseTexUnit] = hs_gl_cache::kInvalidId;
-        }
         if (useCanopy && kCanopyCompositeTexUnit < hs_gl_cache::kMaxTexUnits) {
             glCache.boundTex2D[kCanopyCompositeTexUnit] = hs_gl_cache::kInvalidId;
         }
@@ -3413,7 +3410,6 @@ private:
             bool                      touchedRbo       = false;
             bool                      touchedArrayBuf  = false;
             bool                      touchedActiveTex = false;
-            bool                      touchedUnit12    = false;
             bool                      touchedUnit13    = false;
             bool                      touchedUnit14    = false;
             bool                      touchedUnit15    = false;
@@ -3422,13 +3418,6 @@ private:
             void Restore() noexcept {
                 if (restored) return;
                 restored = true;
-                if (touchedUnit12) {
-                    ops.glActiveTexture(kGlTexture0 + kBlueNoiseTexUnit);
-                    ops.glBindTexture(kGlTexture2D, 0u);
-                    if (saved.glCacheTrusted && kBlueNoiseTexUnit < hs_gl_cache::kMaxTexUnits) {
-                        glCache.boundTex2D[kBlueNoiseTexUnit] = hs_gl_cache::kInvalidId;
-                    }
-                }
                 if (touchedUnit13) {
                     ops.glActiveTexture(kGlTexture0 + kCanopyCompositeTexUnit);
                     ops.glBindTexture(kGlTexture2D, 0u);
@@ -3570,36 +3559,11 @@ private:
             const int32_t locMap    = ops_.glGetUniformLocation(progComposite_, "u_shadowMap");
             const int32_t locHeight = ops_.glGetUniformLocation(progComposite_, "u_shadowHeight");
             const int32_t locCanopy = ops_.glGetUniformLocation(progComposite_, "u_canopyMap");
-            const int32_t locNoise  = ops_.glGetUniformLocation(progComposite_, "u_blueNoise");
             guard.touchedProg = true;
             ops_.glUseProgram(progComposite_);
             if (locMap >= 0)    ops_.glUniform1i(locMap, static_cast<int32_t>(kCompositeTexUnit));
             if (locHeight >= 0) ops_.glUniform1i(locHeight, static_cast<int32_t>(kShadowHeightTexUnit));
             if (locCanopy >= 0) ops_.glUniform1i(locCanopy, static_cast<int32_t>(kCanopyCompositeTexUnit));
-            if (locNoise >= 0)  ops_.glUniform1i(locNoise, static_cast<int32_t>(kBlueNoiseTexUnit));
-        }
-        if (texBlueNoise_ == 0u) {
-            ops_.glGenTextures(1, &texBlueNoise_);
-            if (texBlueNoise_ != 0u) {
-                guard.touchedActiveTex = true;
-                guard.touchedUnit12 = true;
-                ops_.glActiveTexture(kGlTexture0 + kBlueNoiseTexUnit);
-                ops_.glBindTexture(kGlTexture2D, texBlueNoise_);
-                ops_.glTexParameteri(kGlTexture2D, kGlTextureMinFilter, static_cast<int32_t>(kGlNearest));
-                ops_.glTexParameteri(kGlTexture2D, kGlTextureMagFilter, static_cast<int32_t>(kGlNearest));
-                ops_.glTexParameteri(kGlTexture2D, kGlTextureWrapS, static_cast<int32_t>(kGlRepeat));
-                ops_.glTexParameteri(kGlTexture2D, kGlTextureWrapT, static_cast<int32_t>(kGlRepeat));
-                uint8_t bnRgba[kBlueNoiseSize * kBlueNoiseSize * 4u];
-                for (uint32_t bi = 0u; bi < kBlueNoiseSize * kBlueNoiseSize; ++bi) {
-                    bnRgba[bi * 4u + 0u] = kBlueNoise64R[bi];
-                    bnRgba[bi * 4u + 1u] = kBlueNoise64G[bi];
-                    bnRgba[bi * 4u + 2u] = 0u;
-                    bnRgba[bi * 4u + 3u] = 255u;
-                }
-                ops_.glTexImage2D(kGlTexture2D, 0, static_cast<int32_t>(kGlRgba),
-                                  static_cast<int32_t>(kBlueNoiseSize), static_cast<int32_t>(kBlueNoiseSize),
-                                  0, kGlRgba, kGlUnsignedByte, bnRgba);
-            }
         }
         if (progCanopyExtract_ == 0u) {
             progCanopyExtract_ = BuildProgram(kCanopyQuadVs, kCanopyExtractFs, "CanopyExtract", false);
@@ -3840,9 +3804,9 @@ private:
         if (ops_.logFn) {
             char msg[320]{};
             std::snprintf(msg, sizeof(msg),
-                          "[VISUAL][SHADOW_V3] World-Space 4-Ch ShadowMask ready (vis=%ux%u RGBA8, height=%ux%u %s, mrt=%d, blueNoise=%d, scissor=%d, canopy=%s, mode=%s, halfExtent=%.0f..%.0f, entityRecv3D=1)",
+                          "[VISUAL][SHADOW_V3] World-Space 4-Ch ShadowMask ready (vis=%ux%u RGBA8, height=%ux%u %s, mrt=%d, scissor=%d, canopy=%s, mode=%s, halfExtent=%.0f..%.0f, entityRecv3D=1)",
                           res_, res_, heightRes_, heightRes_, isNativeGl_ ? "RG8" : "RGBA8",
-                          mrtReady_ ? 1 : 0, texBlueNoise_ != 0u ? 1 : 0, ops_.glScissor != nullptr ? 1 : 0,
+                          mrtReady_ ? 1 : 0, ops_.glScissor != nullptr ? 1 : 0,
                           canopyReady_ ? "512->256->128->256" : "off",
                           isNativeGl_ ? "GL_MAX" : "DEPTH16",
                           static_cast<double>(kShadowMinHalfExtent), static_cast<double>(kShadowHalfExtent));
@@ -3909,7 +3873,6 @@ private:
 
     void DestroyResources() noexcept {
         DestroyFbosOnly();
-        if (texBlueNoise_)      { ops_.glDeleteTextures(1, &texBlueNoise_); texBlueNoise_ = 0; }
         if (progBatch_)         { ops_.glDeleteProgram(progBatch_);         progBatch_ = 0; }
         if (progBatchGpu_)      { ops_.glDeleteProgram(progBatchGpu_);      progBatchGpu_ = 0; }
         if (progComposite_)     { ops_.glDeleteProgram(progComposite_);     progComposite_ = 0; }
@@ -3936,7 +3899,6 @@ private:
     uint32_t    texHeight_[2]      = {};
     uint32_t    depthHeightRbo_[2] = {};
     uint32_t    fboMrt_[2]         = {};
-    uint32_t    texBlueNoise_      = 0;
 
     uint32_t    fboCanopy512_      = 0;
     uint32_t    texCanopy512_      = 0;

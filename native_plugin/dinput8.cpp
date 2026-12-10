@@ -38,6 +38,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <cmath>
+#include <fstream>
 #include <memory>
 #include <new>
 #include <string>
@@ -199,6 +200,7 @@ using GlClientWaitSync_t = uint32_t (WINAPI*)(void* sync, uint32_t flags, uint64
 using GlDeleteSync_t = void (WINAPI*)(void* sync);
 using GlBufferStorage_t = void (WINAPI*)(uint32_t target, ptrdiff_t size, const void* data, uint32_t flags);
 using GlTexStorage2D_t = void (WINAPI*)(uint32_t target, int32_t levels, uint32_t internalformat, int32_t width, int32_t height);
+using GlCompressedTexSubImage2D_t = void (WINAPI*)(uint32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t width, int32_t height, uint32_t format, int32_t imageSize, const void* data);
 using GlDrawElementsBaseVertex_t = void (WINAPI*)(uint32_t mode, int32_t count, uint32_t type, const void* indices, int32_t basevertex);
 using GlBindBufferBase_t = void (WINAPI*)(uint32_t target, uint32_t index, uint32_t buffer);
 using GlGetTextureHandleArb_t = uint64_t (WINAPI*)(uint32_t texture);
@@ -957,6 +959,12 @@ std::atomic<float>    g_emaWorldRenderUs{0.0f};
 std::atomic<float>    g_emaPostProcUs{0.0f};
 std::atomic<float>    g_emaFrameBusyUs{0.0f};
 std::atomic<float>    g_emaGpuDrainUs{0.0f};
+std::atomic<float>    g_emaGpuPassWorldUs{0.0f};
+std::atomic<float>    g_emaGpuPassShRebUs{0.0f};
+std::atomic<float>    g_emaGpuPassShCompUs{0.0f};
+std::atomic<float>    g_emaGpuPassPostUs{0.0f};
+std::atomic<float>    g_emaGpuPassClarityUs{0.0f};
+std::atomic<float>    g_emaGpuPassUiUs{0.0f};
 std::atomic<float>    g_emaSwapUs{0.0f};
 std::atomic<float>    g_emaWxLmUs{0.0f};
 std::atomic<float>    g_emaWxShReplayUs{0.0f};
@@ -1096,6 +1104,11 @@ std::atomic<LONG> g_skeletalTweenEnabled{1};
 std::atomic<LONG> g_worldPosInterpEnabled{1};
 std::atomic<LONG> g_luaBridgeActive{0};
 std::atomic<int64_t> g_frameStartQpc{0};
+std::atomic<uint64_t> g_probeValidFrames{0};
+std::atomic<uint64_t> g_probeOver16ms{0};
+std::atomic<uint64_t> g_probeOver25ms{0};
+std::atomic<uint64_t> g_probeOver50ms{0};
+std::atomic<int64_t> g_loadWorldStartQpc{0};
 std::atomic<int64_t> g_frameEpochQpc{0};
 std::atomic<int> g_statsTransitionHold{0};
 std::atomic<int64_t> g_statsResumeGraceUntilQpc{0};
@@ -2598,12 +2611,22 @@ static inline bool IsStormScrollOverlayAnim(const Animation* anim) noexcept {
 // Cross-frame interpolation would tear wrapped seam tiles into drifting transparent squares; keep vanilla stepping.
 static inline bool IsLargeStepTiledUiOverlay(const Animation* anim) noexcept {
     if (anim == nullptr || anim->num_frames < 2u || anim->frames == nullptr) return false;
-    struct CacheSlot { const Animation* anim = nullptr; bool result = false; };
-    static thread_local CacheSlot tl_cache[16]{};
-    static thread_local uint32_t tl_cursor = 0u;
-    for (const auto& s : tl_cache) {
-        if (s.anim == anim) return s.result;
-    }
+    struct CacheSlot {
+        uintptr_t anim = 0u;
+        uint32_t numFrames = 0u;
+        uintptr_t frames = 0u;
+        bool result = false;
+    };
+    constexpr uint32_t kCacheSize = 512u;
+    static thread_local CacheSlot tl_cache[kCacheSize]{};
+    const uintptr_t animKey = reinterpret_cast<uintptr_t>(anim);
+    const uintptr_t framesKey = reinterpret_cast<uintptr_t>(anim->frames);
+    uint64_t hash = static_cast<uint64_t>(animKey >> 4) ^ (static_cast<uint64_t>(framesKey >> 4) * 0x9E3779B185EBCA87ULL);
+    hash ^= static_cast<uint64_t>(anim->num_frames) * 0xC2B2AE3D27D4EB4FULL;
+    hash ^= hash >> 29;
+    const uint32_t slotIndex = static_cast<uint32_t>(hash) & (kCacheSize - 1u);
+    CacheSlot& slot = tl_cache[slotIndex];
+    if (slot.anim == animKey && slot.numFrames == anim->num_frames && slot.frames == framesKey) return slot.result;
     bool detected = false;
     const uint32_t pairLimit = std::min<uint32_t>(anim->num_frames - 1u, 16u);
     for (uint32_t f = 0u; f < pairLimit && !detected; ++f) {
@@ -2612,6 +2635,11 @@ static inline bool IsLargeStepTiledUiOverlay(const Animation* anim) noexcept {
         if (f0.num_elements == 0u || f1.num_elements == 0u || !f0.elements || !f1.elements) continue;
         const uint32_t lim0 = std::min<uint32_t>(f0.num_elements, 64u);
         const uint32_t lim1 = std::min<uint32_t>(f1.num_elements, 64u);
+        float f1x[64], f1y[64];
+        for (uint32_t j = 0u; j < lim1; ++j) {
+            f1x[j] = hs_skeletal::HalfToFloat(f1.elements[j].m[4]);
+            f1y[j] = hs_skeletal::HalfToFloat(f1.elements[j].m[5]);
+        }
         for (uint32_t i = 0u; i < lim0 && !detected; ++i) {
             const uint32_t sh = f0.elements[i].symbol_hash;
             if (sh == 0u) continue;
@@ -2625,8 +2653,8 @@ static inline bool IsLargeStepTiledUiOverlay(const Animation* anim) noexcept {
             bool matched = false;
             for (uint32_t j = 0u; j < lim1; ++j) {
                 if (f1.elements[j].symbol_hash != sh) continue;
-                const float dx = hs_skeletal::HalfToFloat(f1.elements[j].m[4]) - x0;
-                const float dy = hs_skeletal::HalfToFloat(f1.elements[j].m[5]) - y0;
+                const float dx = f1x[j] - x0;
+                const float dy = f1y[j] - y0;
                 const float d2 = dx * dx + dy * dy;
                 if (d2 < minD2) { minD2 = d2; matched = true; }
             }
@@ -2637,8 +2665,7 @@ static inline bool IsLargeStepTiledUiOverlay(const Animation* anim) noexcept {
             }
         }
     }
-    tl_cache[tl_cursor & 15u] = { anim, detected };
-    ++tl_cursor;
+    slot = { animKey, anim->num_frames, framesKey, detected };
     return detected;
 }
 
@@ -2713,6 +2740,8 @@ static void* HookAnimRenderCmdCtor(void* cmdMem, void* animNode, void* worldMtx)
                     job.axisX[0]  = wm[0];
                     job.axisX[1]  = wm[4];
                     job.axisX[2]  = wm[8];
+                    job.boneCountHint = std::max<uint32_t>(1u, anim->frames[0].num_elements);
+                    job.estimatedCost = job.boneCountHint;
                     GetMtSkeletalPool().StageJob(job);
                 }
             }
@@ -3101,33 +3130,42 @@ static bool BuildFramePairMatches(const AnimFrame& f0, const AnimFrame& f1, bool
                 }
             }
 
-            // Unified affine + centroid-relative + fn-consistent pair cost for Step B2 & Step B3
+            // Cache each pair's unchanged matching score once. The greedy and 2-opt passes
+            // revisit pairs heavily; this keeps their exact ordering while avoiding repeated math.
+            float pairCost[kMaxDupBucket][kMaxDupBucket];
+            float pairDistSq[kMaxDupBucket][kMaxDupBucket];
+            for (uint32_t a = 0; a < m0; ++a) {
+                for (uint32_t b = 0; b < m1; ++b) {
+                    const float dx = x1[b] - x0[a], dy = y1[b] - y0[a];
+                    const float dd = dx * dx + dy * dy;
+                    pairDistSq[a][b] = dd;
+                    float ddEff = dd;
+                    if (useRelShift) {
+                        const float rdx = dx - shiftX, rdy = dy - shiftY;
+                        ddEff = 0.5f * dd + 0.5f * (rdx * rdx + rdy * rdy);
+                    }
+                    const float mf = matFrobSq(a, b);
+                    if (fn1[b] != fn0[a] && fn1[b] != fn0[a] + 1u && mf > 0.65f) {
+                        pairCost[a][b] = 1e30f;
+                        continue;
+                    }
+                    float fnPen = 0.0f;
+                    if (fn1[b] == fn0[a]) {
+                        fnPen = 0.0f;
+                    } else if (!isRigidPartBucket && fn1[b] == fn0[a] + 1u) {
+                        fnPen = (mf <= 0.35f) ? 1.0f : 64.0f;
+                    } else {
+                        fnPen = isRigidPartBucket ? 400.0f : 120.0f;
+                    }
+                    const float ordBias = (m0 == m1)
+                        ? (0.15f * static_cast<float>((a >= b) ? (a - b) : (b - a)))
+                        : 0.0f;
+                    pairCost[a][b] = ddEff + kAffineMatWeight * mf + fnPen + ordBias;
+                }
+            }
             auto evalPairCost = [&](uint32_t a, uint32_t b, float& outDd) noexcept -> float {
-                const float dx = x1[b] - x0[a], dy = y1[b] - y0[a];
-                const float dd = dx * dx + dy * dy;
-                outDd = dd;
-                float ddEff = dd;
-                if (useRelShift) {
-                    const float rdx = dx - shiftX, rdy = dy - shiftY;
-                    ddEff = 0.5f * dd + 0.5f * (rdx * rdx + rdy * rdy);
-                }
-                const float mf = matFrobSq(a, b);
-                // Prevent force-pairing a vanishing leaf onto an unrelated newly spawned leaf with opposite angle
-                if (fn1[b] != fn0[a] && fn1[b] != fn0[a] + 1u && mf > 0.65f) {
-                    return 1e30f;
-                }
-                float fnPen = 0.0f;
-                if (fn1[b] == fn0[a]) {
-                    fnPen = 0.0f;
-                } else if (!isRigidPartBucket && fn1[b] == fn0[a] + 1u) {
-                    fnPen = (mf <= 0.35f) ? 1.0f : 64.0f;
-                } else {
-                    fnPen = isRigidPartBucket ? 400.0f : 120.0f;
-                }
-                const float ordBias = (m0 == m1)
-                    ? (0.15f * static_cast<float>((a >= b) ? (a - b) : (b - a)))
-                    : 0.0f;
-                return ddEff + kAffineMatWeight * mf + fnPen + ordBias;
+                outDd = pairDistSq[a][b];
+                return pairCost[a][b];
             };
 
             // Step B2: Global closest-pair greedy (det-consistent, affine & fn aware!)
@@ -5207,6 +5245,10 @@ extern "C" void HookFrameLimiterWait(FrameLimiterObj* fl, uint8_t /*bSleep*/) {
     if (tls.lastEndQpc != 0) {
         double frameUs = static_cast<double>(nowQpc - tls.lastEndQpc) * g_qpcToUs;
         if (frameUs >= 100.0 && frameUs <= 60000000.0) {
+            g_probeValidFrames.fetch_add(1u, std::memory_order_relaxed);
+            if (frameUs > 16000.0) g_probeOver16ms.fetch_add(1u, std::memory_order_relaxed);
+            if (frameUs > 25000.0) g_probeOver25ms.fetch_add(1u, std::memory_order_relaxed);
+            if (frameUs > 50000.0) g_probeOver50ms.fetch_add(1u, std::memory_order_relaxed);
             if (frameUs <= 1000000.0) {
                 g_lastFrameUs.store(static_cast<int64_t>(frameUs), std::memory_order_relaxed);
                 // Honest 1% Low transition guard: hold ring push ONLY while paused/fading/modal menu
@@ -5255,6 +5297,13 @@ extern "C" void HookFrameLimiterWait(FrameLimiterObj* fl, uint8_t /*bSleep*/) {
                                           g_worldPosInterpEnabled.load(std::memory_order_relaxed) == 0);
                 if (worldActive && frameUs < 25000.0) {
                     g_inGameplay.store(1, std::memory_order_release);
+                    const int64_t loadWorldEndQpc = NowQpc();
+                    const int64_t loadWorldStartQpc = g_loadWorldStartQpc.exchange(0, std::memory_order_acq_rel);
+                    if (loadWorldStartQpc > 0 && loadWorldEndQpc >= loadWorldStartQpc) {
+                        LogMsg("[StageQPC] LoadWorld end qpc=%lld elapsedUs=%.1f",
+                               static_cast<long long>(loadWorldEndQpc),
+                               static_cast<double>(loadWorldEndQpc - loadWorldStartQpc) * g_qpcToUs);
+                    }
                 }
             } else {
                 const uint32_t fUs = static_cast<uint32_t>(std::min(frameUs, 60000000.0));
@@ -6055,12 +6104,48 @@ void PrepareClientSpatialZeroCopyHooks(std::vector<PendingCodePatch>& patches, u
 //   - Outside active gameplay, the queues can drain at full speed.
 //------------------------------------------------------------------------------
 static thread_local bool     tl_inAsyncTexJob = false;
+static void TryBeginAdaptiveTexUpload();
+static bool FlushAdaptiveCapturedMipsSync();
+static bool AdaptiveCaptureMip(uint32_t texture, int32_t level, int32_t width, int32_t height,
+                               uint32_t format, int32_t imageSize, const void* data);
+static bool AdaptiveRevokeImmutableTexture(uint32_t texture, uint32_t activeUnit);
+static void AdaptiveReleaseAllRemappedTextures();
+static bool AdaptiveRestoreAllFallbackMipChains();
+static void ClearAdaptiveCapturedMips();
 static thread_local int64_t  tl_texJobGlQpc   = 0;
 static thread_local uint32_t tl_texJobGlCalls = 0u;
 static thread_local uint32_t tl_texJobPboHits = 0u;
 static thread_local int32_t  tl_texJobMaxW    = 0;
 static thread_local int32_t  tl_texJobMaxH    = 0;
 static thread_local uint32_t tl_texJobFmt     = 0u;
+struct TexMipTraceEntry { int32_t level, width, height; uint32_t bytes; int64_t glQpc, copyQpc; bool pbo; };
+static thread_local TexMipTraceEntry tl_texMipTrace[32]{};
+static thread_local uint32_t tl_texMipTraceCount = 0u;
+static thread_local uint32_t tl_texMipTraceRestCount = 0u;
+static thread_local uint32_t tl_texMipTraceTotal = 0u;
+static thread_local uint32_t tl_texMipTraceTex = 0u;
+static thread_local int64_t tl_texMipTraceRestQpc = 0;
+static thread_local bool tl_texMipTraceLarge = false;
+static std::atomic<uint32_t> g_texMipTraceJobs{0u};
+
+static inline void RecordAsyncTexMip(int32_t level, int32_t width, int32_t height, uint32_t bytes,
+                                     int64_t glQpc, int64_t copyQpc, bool pbo, uint32_t texId) noexcept {
+    if (!tl_inAsyncTexJob) return;
+    ++tl_texMipTraceTotal;
+    if (tl_texMipTraceTotal == 1u) tl_texMipTraceTex = texId;
+    if (width >= 1024 || height >= 1024) tl_texMipTraceLarge = true;
+    if (level == 0 || level == 1) {
+        if (tl_texMipTraceCount < 32u) {
+            tl_texMipTrace[tl_texMipTraceCount++] = {level, width, height, bytes, glQpc, copyQpc, pbo};
+        }
+    } else {
+        ++tl_texMipTraceRestCount;
+        tl_texMipTraceRestQpc += glQpc;
+        if (tl_texMipTraceCount < 32u) {
+            tl_texMipTrace[tl_texMipTraceCount++] = {level, width, height, bytes, glQpc, copyQpc, pbo};
+        }
+    }
+}
 
 static void HookProcessAsyncTextureQueue(void* loader, size_t queueIndex) {
     if (!loader || !g_optTexTimeSlice.load(std::memory_order_relaxed)) {
@@ -6169,6 +6254,13 @@ static void HookProcessAsyncTextureQueue(void* loader, size_t queueIndex) {
             tl_texJobMaxW     = 0;
             tl_texJobMaxH     = 0;
             tl_texJobFmt      = 0u;
+            tl_texMipTraceCount = 0u;
+            tl_texMipTraceRestCount = 0u;
+            tl_texMipTraceTotal = 0u;
+            tl_texMipTraceTex = 0u;
+            tl_texMipTraceRestQpc = 0;
+            tl_texMipTraceLarge = false;
+            FlushAdaptiveCapturedMipsSync();
             const int64_t j0 = NowQpc();
             if (job) {
                 auto* vtbl = *reinterpret_cast<void***>(job);
@@ -6178,7 +6270,42 @@ static void HookProcessAsyncTextureQueue(void* loader, size_t queueIndex) {
                 }
             }
             tl_inAsyncTexJob = false;
+            TryBeginAdaptiveTexUpload();
             ++processed;
+
+            if (tl_texMipTraceLarge && tl_texMipTraceCount > 0u &&
+                g_texMipTraceJobs.fetch_add(1u, std::memory_order_relaxed) < 3u) {
+                char order[128]{};
+                size_t orderPos = 0u;
+                const TexMipTraceEntry* l0 = nullptr;
+                const TexMipTraceEntry* l1 = nullptr;
+                double l0GlMs = 0.0, l1GlMs = 0.0, restGlMs = 0.0, l0CopyMs = 0.0;
+                uint32_t actualMips = tl_texMipTraceTotal;
+                for (uint32_t m = 0u; m < tl_texMipTraceCount; ++m) {
+                    const auto& e = tl_texMipTrace[m];
+                    const double glMs = static_cast<double>(e.glQpc) * g_qpcToUs * 0.001;
+                    if (e.level == 0) { l0 = &e; l0GlMs = glMs; l0CopyMs = static_cast<double>(e.copyQpc) * g_qpcToUs * 0.001; }
+                    else if (e.level == 1) { l1 = &e; l1GlMs = glMs; }
+                    const int n = snprintf(order + orderPos, sizeof(order) - orderPos, "%s%d",
+                                           orderPos ? ">" : "", e.level);
+                    if (n <= 0) break;
+                    orderPos += static_cast<size_t>(n);
+                    if (orderPos + 8u >= sizeof(order)) break;
+                }
+                if (tl_texMipTraceRestCount > 0u) {
+                    restGlMs += static_cast<double>(tl_texMipTraceRestQpc) * g_qpcToUs * 0.001;
+                }
+                if (actualMips > tl_texMipTraceCount) {
+                    const int n = snprintf(order + orderPos, sizeof(order) - orderPos, ">%u-more", actualMips - tl_texMipTraceCount);
+                    (void)n;
+                }
+                LogMsg("[DIAG][TEX_MIP_TRACE] tex=%u mips=%u order=%s fmt=0x%X | l0=(%dx%d %uB copy=%.2fms gl=%.2fms pbo=%d) l1=(%dx%d gl=%.2fms) rest=(cnt=%u gl=%.2fms)",
+                       tl_texMipTraceTex, actualMips,
+                       order[0] ? order : "?", tl_texJobFmt,
+                       l0 ? l0->width : 0, l0 ? l0->height : 0, l0 ? l0->bytes : 0u, l0CopyMs, l0GlMs,
+                       l0 && l0->pbo ? 1 : 0, l1 ? l1->width : 0, l1 ? l1->height : 0, l1GlMs,
+                       tl_texMipTraceRestCount, restGlMs);
+            }
 
             const double jUs = static_cast<double>(NowQpc() - j0) * g_qpcToUs;
             if (jUs >= 6000.0 && g_inGameplay.load(std::memory_order_relaxed) != 0) {
@@ -6191,7 +6318,7 @@ static void HookProcessAsyncTextureQueue(void* loader, size_t queueIndex) {
                     LogMsg("[DIAG][TEX_SPIKE] singleJob=%.2fms (gl=%.2fms[%u pbo=%u/%u %dx%d fmt=0x%X] cpu=%.2fms) initQ=%zu proc=%zu frameTex=%.2fms limit=%d",
                            jobMs, glMs, tl_texJobGlCalls, tl_texJobPboHits, tl_texJobGlCalls,
                            tl_texJobMaxW, tl_texJobMaxH, tl_texJobFmt, cpuMs,
-                           initCount, processed, budget.usedUs * 0.001,
+                           initCount, processed, (budget.usedUs + static_cast<double>(NowQpc() - t0) * g_qpcToUs) * 0.001,
                            limitActive ? 1 : 0);
                 }
             }
@@ -6747,6 +6874,28 @@ struct MipTexEntry {
     int32_t  origMinFilter = 0x2701;
 };
 
+struct AdaptiveSamplerParams {
+    int32_t minFilter = 0x2702;
+    int32_t magFilter = 0x2601;
+    int32_t wrapS = 0x812F;
+    int32_t wrapT = 0x812F;
+    float maxAnisotropy = 1.0f;
+    float lodBias = 0.0f;
+};
+static thread_local std::unordered_map<uint32_t, AdaptiveSamplerParams> tl_adaptiveSamplerParams;
+
+static inline void TrackAdaptiveSamplerParam(uint32_t texture, uint32_t pname, int32_t value) {
+    if (texture == 0u || (pname != 0x2801u && pname != 0x2800u && pname != 0x2802u && pname != 0x2803u)) return;
+    auto& params = tl_adaptiveSamplerParams[texture];
+    switch (pname) {
+        case 0x2801u: params.minFilter = value; break;
+        case 0x2800u: params.magFilter = value; break;
+        case 0x2802u: params.wrapS = value; break;
+        case 0x2803u: params.wrapT = value; break;
+        default: break;
+    }
+}
+
 static thread_local const void* tl_mipTexCtx = nullptr;
 static thread_local uint32_t    tl_activeTexUnit = 0u;
 static thread_local uint32_t    tl_boundTex2d[32]{};
@@ -6850,6 +6999,10 @@ void WINAPI HookGlTexParameteri(uint32_t target, uint32_t pname, int32_t param) 
         InterlockedIncrement64(&g_afTrilinearUpgrades);
     }
 
+    const uint32_t paramUnit = (tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u;
+    if (target == kGlTexture2D) {
+        TrackAdaptiveSamplerParam(tl_boundTex2d[paramUnit], pname, effectiveParam);
+    }
     if (g_origGlTexParameteri) {
         g_origGlTexParameteri(target, pname, effectiveParam);
     }
@@ -7841,12 +7994,14 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                 "\t\tvec2 hs_redge = abs(hs_ruv0 * 2.0 - 1.0);\n"
                 "\t\tfloat hs_rin = 1.0 - smoothstep(0.88, 1.0, max(hs_redge.x, hs_redge.y));\n"
                 "\t\tif (hs_rin > 0.001) {\n"
-                "\t\t\tvec2 hs_rwave = vec2((noise0 - noise1), (noise1 - noise2)) * (0.010 * clamp(HS_REFL_CFG.y, 0.0, 1.5));\n"
-                "\t\t\tvec4 hs_rc = texture2D(HS_REFL_TEX, clamp(hs_ruv0 + hs_rwave, vec2(0.002), vec2(0.998)));\n"
                 "\t\t\tfloat hs_rmask = hs_rin * smoothstep(0.04, 0.36, base_colour.a + noise_opacity) * clamp(HS_REFL_CFG.x, 0.0, 1.2);\n"
-                "\t\t\tfloat hs_entK = clamp(hs_rmask * (0.50 + 0.38 * hs_F), 0.0, 0.68);\n"
-                "\t\t\tfloat hs_entA = clamp(hs_rc.a * hs_entK, 0.0, 0.68);\n"
-                "\t\t\ths_out = (1.0 - hs_entA) * hs_out + (hs_rc.rgb * hs_lm_c * vec3(0.88, 0.95, 1.04)) * hs_entK;\n"
+                "\t\t\tif (hs_rmask > 0.0) {\n"
+                "\t\t\t\tvec2 hs_rwave = vec2((noise0 - noise1), (noise1 - noise2)) * (0.010 * clamp(HS_REFL_CFG.y, 0.0, 1.5));\n"
+                "\t\t\t\tvec4 hs_rc = texture2D(HS_REFL_TEX, clamp(hs_ruv0 + hs_rwave, vec2(0.002), vec2(0.998)));\n"
+                "\t\t\t\tfloat hs_entK = clamp(hs_rmask * (0.50 + 0.38 * hs_F), 0.0, 0.68);\n"
+                "\t\t\t\tfloat hs_entA = clamp(hs_rc.a * hs_entK, 0.0, 0.68);\n"
+                "\t\t\t\ths_out = (1.0 - hs_entA) * hs_out + (hs_rc.rgb * hs_lm_c * vec3(0.88, 0.95, 1.04)) * hs_entK;\n"
+                "\t\t\t}\n"
                 "\t\t}\n"
                 "\t}\n"
                 "\tcolour.rgb = hs_out;\n\t";
@@ -8103,7 +8258,7 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                 "\t\t\t\tfloat hs_hf = clamp(HS_HD2D_SHAD_DYN.z, 0.0, 1.0);\n"
                 "\t\t\t\tfloat hs_hfade = mix(1.0, 1.0 - 0.18 * smoothstep(2.50, 8.50, hs_sh), hs_hf);\n"
                 "\t\t\t\tfloat hs_cov = clamp(hs_sa, 0.0, 1.0) * hs_hfade * clamp(HS_LOCAL_METRES.x, 0.0, 1.0);\n"
-                "\t\t\t\tif (HS_SHADOW_BOUNDS.w > 0.5 && hs_cov < 0.03) { discard; }\n"
+                "\t\t\t\tif (HS_SHADOW_BOUNDS.w > 0.5) { if (hs_cov < 0.38) { discard; } hs_cov = 1.0; }\n"
                 "\t\t\t\tif (HS_SHADOW_PASS > 1.25) {\n"
                 "\t\t\t\t\tfloat hs_hn = clamp(hs_sh / 7.5, 0.0, 1.0);\n"
                 "\t\t\t\t\tgl_FragColor = vec4(mix(0.08, 1.0, 1.0 - hs_hn) * step(0.02, hs_cov), hs_hn * step(0.06, hs_cov), 0.0, 1.0);\n"
@@ -8137,12 +8292,13 @@ static bool TransformHd2dShaderSource(const std::string& src, std::string& outSr
                   "\t\t\t\t\tfloat hs_ly = max(hs_fd.y, 0.0);\n";
             static constexpr const char* kAnimBodyPre =
                 "\n\t\tbool hs_hasPtFire = (HS_ANIM_PT_COL0.w > 0.005 || HS_ANIM_PT_COL1.w > 0.005 || HS_ANIM_PT_COL2.w > 0.005);\n"
-                "\t\tif (HS_HD2D_PARAMS.x > 0.001 || HS_SHADE_LIT_PRE.w > 0.001 || hs_hasPtFire || HS_RECV_TINT.a > 0.001) {\n"
-                "\t\t\tfloat hs_a = gl_FragColor.a;\n"
+                "\t\tfloat hs_a = gl_FragColor.a;\n"
+                "\t\tfloat hs_coverage = smoothstep(0.06, 0.45, hs_a);\n"
+                "\t\tif (hs_coverage > 0.0 && (HS_HD2D_PARAMS.x > 0.001 || HS_SHADE_LIT_PRE.w > 0.001 || hs_hasPtFire || HS_RECV_TINT.a > 0.001)) {\n"
                 "\t\t\tfloat hs_aSafe = max(hs_a, 0.001);\n"
                 "\t\t\tvec3 hs_col = gl_FragColor.rgb / hs_aSafe;\n"
                 "\t\t\tfloat hs_peak = max(hs_col.r, max(hs_col.g, hs_col.b));\n"
-                "\t\t\tfloat hs_effMask = smoothstep(0.06, 0.45, hs_a) * (1.0 - smoothstep(0.05, 0.35, LIGHT_OVERRIDE)) * (1.0 - smoothstep(1.02, 1.30, hs_peak));\n"
+                "\t\t\tfloat hs_effMask = hs_coverage * (1.0 - smoothstep(0.05, 0.35, LIGHT_OVERRIDE)) * (1.0 - smoothstep(1.02, 1.30, hs_peak));\n"
                 "\t\t\tif (hs_effMask > 0.001) {\n"
                 "\t\t\t\tfloat hs_luma = dot(hs_col, vec3(0.299, 0.587, 0.114));\n"
                 "\t\t\t\tfloat hs_ink = smoothstep(0.05, 0.22, hs_luma);\n"
@@ -8615,8 +8771,15 @@ static thread_local uint32_t       tl_curExtProfSlotPlus1 = 0u;
 //     GL_TIME_ELAPSED queries (zero GL_INVALID_OPERATION!).
 //   - Populates g_emaGpuDrainUs & g_lastNativeGpuUs on Native OpenGL.
 // =============================================================================
-static constexpr uint32_t kGlTimestamp        = 0x8E28u;
-static constexpr uint32_t kNativeGpuTimerRing = 4u;
+static constexpr uint32_t kGlTimestamp         = 0x8E28u;
+static constexpr uint32_t kNativeGpuTimerRing  = 4u;
+static constexpr uint32_t kMaxGpuSubIntervals  = 4u;
+
+enum class GpuSubPass : uint8_t {
+    ShadowRebuild   = 0u,
+    ShadowComposite = 1u,
+    Clarity         = 2u,
+};
 
 struct TlNativeGpuTimer {
     bool                    resolved             = false;
@@ -8625,6 +8788,15 @@ struct TlNativeGpuTimer {
     uint32_t                head                 = 0u;
     uint32_t                qStart[kNativeGpuTimerRing]{};
     uint32_t                qEnd[kNativeGpuTimerRing]{};
+    uint32_t                qPostStart[kNativeGpuTimerRing]{};
+    uint32_t                qPostEnd[kNativeGpuTimerRing]{};
+    uint32_t                qSubStart[kNativeGpuTimerRing][kMaxGpuSubIntervals]{};
+    uint32_t                qSubEnd[kNativeGpuTimerRing][kMaxGpuSubIntervals]{};
+    GpuSubPass              subKind[kNativeGpuTimerRing][kMaxGpuSubIntervals]{};
+    uint8_t                 subCount[kNativeGpuTimerRing]{};
+    bool                    hasPost[kNativeGpuTimerRing]{};
+    bool                    postOpen[kNativeGpuTimerRing]{};
+    int8_t                  openSubIdx[kNativeGpuTimerRing]{ -1, -1, -1, -1 };
     bool                    pending[kNativeGpuTimerRing]{};
     GlGenQueries_t          pGenQueries          = nullptr;
     GlDeleteQueries_t       pDeleteQueries       = nullptr;
@@ -8659,31 +8831,45 @@ struct TlNativeGpuTimer {
         if (pGenQueries && pDeleteQueries && pQueryCounter && pGetQueryObjectiv && pGetQueryObjectui64v) {
             pGenQueries(static_cast<int32_t>(kNativeGpuTimerRing), qStart);
             pGenQueries(static_cast<int32_t>(kNativeGpuTimerRing), qEnd);
+            pGenQueries(static_cast<int32_t>(kNativeGpuTimerRing), qPostStart);
+            pGenQueries(static_cast<int32_t>(kNativeGpuTimerRing), qPostEnd);
+            pGenQueries(static_cast<int32_t>(kNativeGpuTimerRing * kMaxGpuSubIntervals), &qSubStart[0][0]);
+            pGenQueries(static_cast<int32_t>(kNativeGpuTimerRing * kMaxGpuSubIntervals), &qSubEnd[0][0]);
             bool allOk = true;
-            for (uint32_t i = 0u; i < kNativeGpuTimerRing; ++i) {
-                if (qStart[i] == 0u || qEnd[i] == 0u) {
+            for (uint32_t i = 0u; i < kNativeGpuTimerRing && allOk; ++i) {
+                if (qStart[i] == 0u || qEnd[i] == 0u || qPostStart[i] == 0u || qPostEnd[i] == 0u) {
                     allOk = false;
                     break;
+                }
+                for (uint32_t s = 0u; s < kMaxGpuSubIntervals; ++s) {
+                    if (qSubStart[i][s] == 0u || qSubEnd[i][s] == 0u) {
+                        allOk = false;
+                        break;
+                    }
                 }
             }
             if (allOk) {
                 supported = true;
-                LogMsg("[GL_NATIVE][GPU_TIMER] Async 4-frame GL_TIMESTAMP query ring active (0ms stall, non-nesting)");
+                LogMsg("[GL_NATIVE][GPU_TIMER] Async 4-frame GL_TIMESTAMP query ring + per-pass breakdown active (0ms stall, non-nesting)");
             } else {
                 pDeleteQueries(static_cast<int32_t>(kNativeGpuTimerRing), qStart);
                 pDeleteQueries(static_cast<int32_t>(kNativeGpuTimerRing), qEnd);
+                pDeleteQueries(static_cast<int32_t>(kNativeGpuTimerRing), qPostStart);
+                pDeleteQueries(static_cast<int32_t>(kNativeGpuTimerRing), qPostEnd);
+                pDeleteQueries(static_cast<int32_t>(kNativeGpuTimerRing * kMaxGpuSubIntervals), &qSubStart[0][0]);
+                pDeleteQueries(static_cast<int32_t>(kNativeGpuTimerRing * kMaxGpuSubIntervals), &qSubEnd[0][0]);
                 std::memset(qStart, 0, sizeof(qStart));
                 std::memset(qEnd, 0, sizeof(qEnd));
+                std::memset(qPostStart, 0, sizeof(qPostStart));
+                std::memset(qPostEnd, 0, sizeof(qPostEnd));
+                std::memset(qSubStart, 0, sizeof(qSubStart));
+                std::memset(qSubEnd, 0, sizeof(qSubEnd));
             }
         }
     }
 
     void DrainCompleted() noexcept {
         if (!supported) return;
-        // Oldest slot is `head` (3 frames behind the slot just ended at `(head - 1) & 3`).
-        // Iterate oldest-first (skipping the slot just ended at step == kNativeGpuTimerRing - 1),
-        // stop on first not-ready (FIFO GPU queue order), skip redundant qStart avail check
-        // (qStart precedes qEnd on the same queue), and harvest at most 1 slot per frame (<=1 query/frame).
         for (uint32_t step = 0u; step < kNativeGpuTimerRing - 1u; ++step) {
             const uint32_t k = (head + step) & (kNativeGpuTimerRing - 1u);
             if (!pending[k]) continue;
@@ -8699,6 +8885,40 @@ struct TlNativeGpuTimer {
                 if (gpuUs >= 0.0 && gpuUs < 500000.0) {
                     UpdateAtomicEma(g_emaGpuDrainUs, static_cast<float>(gpuUs), 0.06f);
                     g_lastNativeGpuUs.store(static_cast<uint32_t>(gpuUs), std::memory_order_relaxed);
+                    double shRebUs = 0.0, shCompUs = 0.0, clarityUs = 0.0;
+                    const uint32_t sc = std::min<uint32_t>(subCount[k], kMaxGpuSubIntervals);
+                    for (uint32_t s = 0u; s < sc; ++s) {
+                        uint64_t ts0 = 0ULL, ts1 = 0ULL;
+                        pGetQueryObjectui64v(qSubStart[k][s], kGlQueryResult, &ts0);
+                        pGetQueryObjectui64v(qSubEnd[k][s], kGlQueryResult, &ts1);
+                        if (ts1 > ts0 && ts0 >= tStart && ts1 <= tEnd) {
+                            const double dur = static_cast<double>(ts1 - ts0) * 1e-3;
+                            if (subKind[k][s] == GpuSubPass::ShadowRebuild) shRebUs += dur;
+                            else if (subKind[k][s] == GpuSubPass::ShadowComposite) shCompUs += dur;
+                            else if (subKind[k][s] == GpuSubPass::Clarity) clarityUs += dur;
+                        }
+                    }
+                    double postUs = 0.0, worldUs = 0.0, uiUs = 0.0;
+                    if (hasPost[k]) {
+                        uint64_t tp0 = 0ULL, tp1 = 0ULL;
+                        pGetQueryObjectui64v(qPostStart[k], kGlQueryResult, &tp0);
+                        pGetQueryObjectui64v(qPostEnd[k], kGlQueryResult, &tp1);
+                        if (tp0 >= tStart && tp1 >= tp0 && tp1 <= tEnd) {
+                            postUs = static_cast<double>(tp1 - tp0) * 1e-3;
+                            const double prePostUs = static_cast<double>(tp0 - tStart) * 1e-3;
+                            worldUs = std::max(0.0, prePostUs - shRebUs - shCompUs);
+                            const double postToEndUs = static_cast<double>(tEnd - tp1) * 1e-3;
+                            uiUs = std::max(0.0, postToEndUs - clarityUs);
+                        }
+                    } else {
+                        uiUs = std::max(0.0, gpuUs - shRebUs - shCompUs - clarityUs);
+                    }
+                    UpdateAtomicEma(g_emaGpuPassWorldUs,   static_cast<float>(worldUs),   0.06f);
+                    UpdateAtomicEma(g_emaGpuPassShRebUs,   static_cast<float>(shRebUs),   0.06f);
+                    UpdateAtomicEma(g_emaGpuPassShCompUs,  static_cast<float>(shCompUs),  0.06f);
+                    UpdateAtomicEma(g_emaGpuPassPostUs,    static_cast<float>(postUs),    0.06f);
+                    UpdateAtomicEma(g_emaGpuPassClarityUs, static_cast<float>(clarityUs), 0.06f);
+                    UpdateAtomicEma(g_emaGpuPassUiUs,      static_cast<float>(uiUs),      0.06f);
                 }
             }
             break;
@@ -8716,12 +8936,50 @@ struct TlNativeGpuTimer {
                 return;
             }
         }
+        subCount[head]   = 0u;
+        hasPost[head]    = false;
+        postOpen[head]   = false;
+        openSubIdx[head] = -1;
         pQueryCounter(qStart[head], kGlTimestamp);
         frameOpen = true;
     }
 
+    void MarkPostStart() noexcept {
+        if (!supported || !frameOpen || postOpen[head] || hasPost[head]) return;
+        pQueryCounter(qPostStart[head], kGlTimestamp);
+        postOpen[head] = true;
+    }
+
+    void MarkPostEnd() noexcept {
+        if (!supported || !frameOpen || !postOpen[head]) return;
+        pQueryCounter(qPostEnd[head], kGlTimestamp);
+        postOpen[head] = false;
+        hasPost[head]  = true;
+    }
+
+    void BeginSubPass(GpuSubPass kind) noexcept {
+        if (!supported || !frameOpen || openSubIdx[head] >= 0) return;
+        const uint8_t idx = subCount[head];
+        if (idx >= kMaxGpuSubIntervals) return;
+        subKind[head][idx] = kind;
+        openSubIdx[head]   = static_cast<int8_t>(idx);
+        pQueryCounter(qSubStart[head][idx], kGlTimestamp);
+    }
+
+    void EndSubPass(GpuSubPass kind) noexcept {
+        if (!supported || !frameOpen || openSubIdx[head] < 0) return;
+        const uint8_t idx = static_cast<uint8_t>(openSubIdx[head]);
+        openSubIdx[head]  = -1;
+        if (subKind[head][idx] == kind) {
+            pQueryCounter(qSubEnd[head][idx], kGlTimestamp);
+            subCount[head] = idx + 1u;
+        }
+    }
+
     void EndFrame() noexcept {
         if (!supported || !frameOpen) return;
+        postOpen[head]   = false;
+        openSubIdx[head] = -1;
         pQueryCounter(qEnd[head], kGlTimestamp);
         pending[head] = true;
         head = (head + 1u) & (kNativeGpuTimerRing - 1u);
@@ -8732,9 +8990,21 @@ struct TlNativeGpuTimer {
         if (hasAliveCtx && supported && pDeleteQueries) {
             pDeleteQueries(static_cast<int32_t>(kNativeGpuTimerRing), qStart);
             pDeleteQueries(static_cast<int32_t>(kNativeGpuTimerRing), qEnd);
+            pDeleteQueries(static_cast<int32_t>(kNativeGpuTimerRing), qPostStart);
+            pDeleteQueries(static_cast<int32_t>(kNativeGpuTimerRing), qPostEnd);
+            pDeleteQueries(static_cast<int32_t>(kNativeGpuTimerRing * kMaxGpuSubIntervals), &qSubStart[0][0]);
+            pDeleteQueries(static_cast<int32_t>(kNativeGpuTimerRing * kMaxGpuSubIntervals), &qSubEnd[0][0]);
         }
         std::memset(qStart, 0, sizeof(qStart));
         std::memset(qEnd, 0, sizeof(qEnd));
+        std::memset(qPostStart, 0, sizeof(qPostStart));
+        std::memset(qPostEnd, 0, sizeof(qPostEnd));
+        std::memset(qSubStart, 0, sizeof(qSubStart));
+        std::memset(qSubEnd, 0, sizeof(qSubEnd));
+        std::memset(subCount, 0, sizeof(subCount));
+        std::memset(hasPost, 0, sizeof(hasPost));
+        std::memset(postOpen, 0, sizeof(postOpen));
+        std::memset(openSubIdx, -1, sizeof(openSubIdx));
         std::memset(pending, 0, sizeof(pending));
         head      = 0u;
         frameOpen = false;
@@ -10268,7 +10538,9 @@ static inline void RunGpuClarityPreUiIfNeeded(bool fromSwap = false) {
     const bool extQueryOpen = (g_extProfCount.load(std::memory_order_relaxed) > 0u) && tl_extProf.queryOpen;
     known.sampleTimer = !extQueryOpen && ((tl_gpuClarityTimerFrame++ & 7u) == 0u);
 
+    tl_nativeGpuTimer.BeginSubPass(GpuSubPass::Clarity);
     const bool ran = tl_gpuClarity.ProcessFrame(targetFbo, targetW, targetH, cfg, &known);
+    tl_nativeGpuTimer.EndSubPass(GpuSubPass::Clarity);
     if (ran) {
         tl_glCache.ResetBindingsOnly();
         ClearLazyBatchBindings();
@@ -10508,6 +10780,9 @@ static inline void FlushDeferredWorldShadowsIfPending() {
     const auto saved = BuildShadowPassState();
     auto& glc = GetSyncedGlCache();
 
+    if (hasBat || hasShU) {
+        tl_nativeGpuTimer.BeginSubPass(GpuSubPass::ShadowRebuild);
+    }
     if (hasBat) {
         const int64_t t0 = IsRtWorldXrayActive() ? NowQpc() : 0;
         tl_worldShadow.FlushDeferredBatchedShadows(GetCachedShadowConfig(), saved, glc);
@@ -10550,6 +10825,9 @@ static inline void FlushDeferredWorldShadowsIfPending() {
             if (t1 > t0) tl_rtShUnbQpc += (t1 - t0);
         }
         addTouched(pArr, pCnt);
+    }
+    if (hasBat || hasShU) {
+        tl_nativeGpuTimer.EndSubPass(GpuSubPass::ShadowRebuild);
     }
 
     if (hasRfU) {
@@ -10709,7 +10987,23 @@ static const std::string& GetHsCapturePpmPath() noexcept {
     static const std::string s_path = []() -> std::string {
         char buf[512] = {};
         const DWORD n = GetEnvironmentVariableA("HS_CAPTURE_PPM", buf, sizeof(buf));
-        return (n > 0 && n < sizeof(buf)) ? std::string(buf, n) : std::string();
+        if (n > 0 && n < sizeof(buf)) return std::string(buf, n);
+        if (!g_selfModule) return {};
+        char modulePath[MAX_PATH] = {};
+        const DWORD pathLen = GetModuleFileNameA(g_selfModule, modulePath, MAX_PATH);
+        if (pathLen == 0u || pathLen >= MAX_PATH) return {};
+        std::string path(modulePath, pathLen);
+        const size_t slash = path.find_last_of("\\/");
+        if (slash == std::string::npos) return {};
+        path.resize(slash + 1u);
+        path += "hs_capture_ppm.txt";
+        std::ifstream input(path);
+        std::string line;
+        if (!std::getline(input, line)) return {};
+        const size_t first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) return {};
+        const size_t last = line.find_last_not_of(" \t\r\n");
+        return line.substr(first, last - first + 1u);
     }();
     return s_path;
 }
@@ -10718,7 +11012,7 @@ static void MaybeCaptureSwapFrame() noexcept {
     const std::string& outPath = GetHsCapturePpmPath();
     if (outPath.empty()) return;
     static thread_local uint32_t tl_capPollCnt = 0u;
-    if ((++tl_capPollCnt & 15u) != 0u) return;
+    if ((++tl_capPollCnt & 3u) != 0u) return;
     const std::string goPath = outPath + ".go";
     if (GetFileAttributesA(goPath.c_str()) == INVALID_FILE_ATTRIBUTES) return;
 
@@ -10802,7 +11096,9 @@ static inline void EnsureShadowCompositeAndBeginWrite(const hs_world_shadow::Sha
     const bool wasFailed = g_worldShadowFailed.load(std::memory_order_relaxed);
     const auto saved = BuildShadowPassState();
     const int64_t compT0 = IsRtWorldXrayActive() ? NowQpc() : 0;
+    tl_nativeGpuTimer.BeginSubPass(GpuSubPass::ShadowComposite);
     const bool ok = tl_worldShadow.OnBeforeFirstStandingEntity(cfg, saved, GetSyncedGlCache());
+    tl_nativeGpuTimer.EndSubPass(GpuSubPass::ShadowComposite);
     if (compT0 != 0) {
         const int64_t compT1 = NowQpc();
         if (compT1 > compT0) tl_rtShCompQpc += (compT1 - compT0);
@@ -11333,6 +11629,7 @@ static __declspec(noinline) void SyncSpriteBatcherSlow(uint32_t gen) {
         ops.glClearColor               = g_origGlClearColor;
         ops.glClear                    = g_origGlClear;
         ops.glReadPixels               = g_origGlReadPixels;
+        ops.glUseProgram               = g_origGlUseProgram;
         ops.glEnable                   = g_origGlEnable;
         ops.glDisable                  = g_origGlDisable;
         ops.glColorMask                = g_origGlColorMask;
@@ -11348,6 +11645,10 @@ static __declspec(noinline) void SyncSpriteBatcherSlow(uint32_t gen) {
             g_nativeGlActive.load(std::memory_order_acquire)
                 ? g_wglRt.ResolveGlProc("glGetUniformfv")
                 : (g_origEglGetProcAddress ? g_origEglGetProcAddress("glGetUniformfv") : nullptr));
+        ops.glGetUniformiv             = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetUniformiv_t>(
+            g_nativeGlActive.load(std::memory_order_acquire)
+                ? g_wglRt.ResolveGlProc("glGetUniformiv")
+                : (g_origEglGetProcAddress ? g_origEglGetProcAddress("glGetUniformiv") : nullptr));
         ops.glIsEnabled                = g_fnGlIsEnabled;
         ops.glGetVertexAttribiv        = reinterpret_cast<hs_sprite_batch::GlBatchOps::GetVertexAttribiv_t>(
             g_nativeGlActive.load(std::memory_order_acquire)
@@ -11387,6 +11688,435 @@ static inline void SyncSpriteBatcher() {
 }
 
 static thread_local hs_pbo_tex::PersistentPboTexRing tl_pboTexRing;
+static thread_local hs_pbo_tex::AdaptiveProgressiveTexUploader tl_adaptiveTexUploader;
+static thread_local uint32_t tl_adaptiveTexOpsGen = 0u;
+static thread_local uint32_t tl_adaptiveVisibleTexture = 0u;
+static thread_local uint64_t tl_adaptiveVisibleGeneration = 0u;
+static thread_local uint64_t tl_adaptiveNextGeneration = 1u;
+static thread_local uint32_t tl_adaptiveLastAdvanceFrame = UINT32_MAX;
+static thread_local std::unordered_map<uint32_t, uint64_t> tl_adaptiveTextureGenerations;
+static thread_local std::unordered_map<uint32_t, uint32_t> tl_adaptiveTextureRemaps;
+static thread_local std::unordered_map<uint32_t, uint32_t> tl_adaptiveReverseRemaps;
+struct AdaptiveCapturedMip { int32_t level=0, width=0, height=0; uint32_t format=0; std::vector<uint8_t> bytes; };
+static thread_local std::vector<AdaptiveCapturedMip> tl_adaptiveCapturedMips;
+static thread_local uint32_t tl_adaptiveCapturedTexture = 0u;
+static thread_local size_t tl_adaptiveCapturedBytes = 0u;
+static thread_local std::vector<AdaptiveCapturedMip> tl_adaptiveActiveFallbackMips;
+static thread_local uint32_t tl_adaptiveFallbackTexture = 0u;
+static thread_local std::unordered_map<uint32_t, std::vector<AdaptiveCapturedMip>> tl_adaptiveRetainedFallbackMips;
+static constexpr size_t kAdaptiveRetainedFallbackBudgetBytes = 32u * 1024u * 1024u;
+static std::atomic<uint64_t> g_adaptiveTexStarted{0u};
+static std::atomic<uint64_t> g_adaptiveTexCompleted{0u};
+static std::atomic<uint64_t> g_adaptiveTexFallback{0u};
+static std::atomic<uint64_t> g_adaptiveTexFailed{0u};
+static std::atomic<uint64_t> g_adaptiveTexBytesDeferred{0u};
+
+using AdaptiveGlGetTexParameteriv_t = void (WINAPI*)(uint32_t, uint32_t, int32_t*);
+using AdaptiveGlGetTexParameterfv_t = void (WINAPI*)(uint32_t, uint32_t, float*);
+using AdaptiveGlTexParameterf_t = void (WINAPI*)(uint32_t, uint32_t, float);
+struct AdaptiveGlDispatch {
+    GlGenTextures_t genTextures = nullptr;
+    GlDeleteTextures_t deleteTextures = nullptr;
+    GlBindTexture_t bindTexture = nullptr;
+    GlTexStorage2D_t texStorage2D = nullptr;
+    GlCompressedTexSubImage2D_t compressedTexSubImage2D = nullptr;
+    GlTexParameteri_t texParameteri = nullptr;
+    AdaptiveGlTexParameterf_t texParameterf = nullptr;
+    AdaptiveGlGetTexParameteriv_t getTexParameteriv = nullptr;
+    AdaptiveGlGetTexParameterfv_t getTexParameterfv = nullptr;
+    GlGetError_t getError = nullptr;
+};
+static thread_local AdaptiveGlDispatch tl_adaptiveGlDispatch;
+static inline void SyncPboTexRing() noexcept;
+
+static void ClearAdaptiveCapturedMips() {
+    tl_adaptiveCapturedMips.clear();
+    tl_adaptiveCapturedTexture = 0u;
+    tl_adaptiveCapturedBytes = 0u;
+}
+
+static uint64_t AdaptiveNowMicros() {
+    const int64_t qpc = NowQpc();
+    return qpc > 0 && g_qpcToUs > 0.0 ? static_cast<uint64_t>(static_cast<double>(qpc) * g_qpcToUs) : 0u;
+}
+static uint64_t AdaptiveTextureGeneration(uint32_t texture) {
+    if (!texture) return 0u;
+    auto it = tl_adaptiveTextureGenerations.find(texture);
+    if (it == tl_adaptiveTextureGenerations.end()) it = tl_adaptiveTextureGenerations.emplace(texture, tl_adaptiveNextGeneration++).first;
+    return it->second;
+}
+static bool AdaptiveValidateTexture(uint32_t texture, uint64_t generation, void*) {
+    const auto it = tl_adaptiveTextureGenerations.find(texture);
+    return texture != 0u && it != tl_adaptiveTextureGenerations.end() && it->second == generation;
+}
+static bool AdaptiveSwitchTexture(uint32_t oldTexture, uint64_t oldGeneration, uint32_t newTexture, void*) {
+    if (!newTexture || (oldTexture && !AdaptiveValidateTexture(oldTexture, oldGeneration, nullptr)) ||
+        (oldTexture && tl_adaptiveTextureRemaps.find(oldTexture) != tl_adaptiveTextureRemaps.end())) return false;
+    if (oldTexture) {
+        tl_adaptiveTextureRemaps[oldTexture] = newTexture;
+        tl_adaptiveReverseRemaps[newTexture] = oldTexture;
+    }
+    tl_adaptiveVisibleTexture = newTexture;
+    tl_adaptiveVisibleGeneration = AdaptiveTextureGeneration(newTexture);
+    return true;
+}
+
+template<typename T>
+static T AdaptiveResolveAngleProc(const char* name) noexcept {
+    void* proc = nullptr;
+    HMODULE gles = GetModuleHandleW(L"libGLESv2.dll");
+    if (gles) proc = reinterpret_cast<void*>(GetProcAddress(gles, name));
+    if (!proc && g_origEglGetProcAddress) proc = g_origEglGetProcAddress(name);
+    return reinterpret_cast<T>(proc);
+}
+
+static bool AdaptiveConfigureTexture(uint32_t staging, uint32_t source, void* ctx) {
+    auto* gl = static_cast<AdaptiveGlDispatch*>(ctx);
+    if (!gl || !staging || !source || !gl->bindTexture || !gl->texParameteri) return false;
+    AdaptiveSamplerParams params{};
+    const auto tracked = tl_adaptiveSamplerParams.find(source);
+    if (tracked != tl_adaptiveSamplerParams.end()) params = tracked->second;
+    gl->bindTexture(0x0DE1u, source);
+    if (gl->getTexParameteriv) {
+        gl->getTexParameteriv(0x0DE1u, 0x2801u, &params.minFilter);
+        gl->getTexParameteriv(0x0DE1u, 0x2800u, &params.magFilter);
+        gl->getTexParameteriv(0x0DE1u, 0x2802u, &params.wrapS);
+        gl->getTexParameteriv(0x0DE1u, 0x2803u, &params.wrapT);
+    }
+    const bool native = g_nativeGlActive.load(std::memory_order_acquire);
+    const bool hasAniso = g_afCapsProbeState.load(std::memory_order_acquire) == 1;
+    const bool hasLodBias = native;
+    if (gl->getTexParameterfv) {
+        if (hasAniso) gl->getTexParameterfv(0x0DE1u, 0x84FEu, &params.maxAnisotropy);
+        if (hasLodBias) gl->getTexParameterfv(0x0DE1u, 0x8501u, &params.lodBias);
+    }
+    gl->bindTexture(0x0DE1u, staging);
+    gl->texParameteri(0x0DE1u, 0x2801u, params.minFilter);
+    gl->texParameteri(0x0DE1u, 0x2800u, params.magFilter);
+    gl->texParameteri(0x0DE1u, 0x2802u, params.wrapS);
+    gl->texParameteri(0x0DE1u, 0x2803u, params.wrapT);
+    if (gl->texParameterf && hasAniso) gl->texParameterf(0x0DE1u, 0x84FEu, params.maxAnisotropy);
+    if (gl->texParameterf && hasLodBias) gl->texParameterf(0x0DE1u, 0x8501u, params.lodBias);
+    return true;
+}
+
+static void SyncAdaptiveTexUploader() {
+    const uint32_t gen = g_sbOpsGen.load(std::memory_order_acquire);
+    if (tl_adaptiveTexOpsGen == gen) return;
+    AdaptiveGlDispatch gl{};
+    if (g_nativeGlActive.load(std::memory_order_acquire)) {
+        gl.genTextures = reinterpret_cast<GlGenTextures_t>(g_wglRt.ResolveGlProc("glGenTextures"));
+        gl.deleteTextures = reinterpret_cast<GlDeleteTextures_t>(g_wglRt.ResolveGlProc("glDeleteTextures"));
+        gl.bindTexture = reinterpret_cast<GlBindTexture_t>(g_wglRt.ResolveGlProc("glBindTexture"));
+        gl.texStorage2D = g_fnGlTexStorage2D ? g_fnGlTexStorage2D :
+            reinterpret_cast<GlTexStorage2D_t>(g_wglRt.ResolveGlProc("glTexStorage2D"));
+        gl.compressedTexSubImage2D = reinterpret_cast<GlCompressedTexSubImage2D_t>(g_wglRt.ResolveGlProc("glCompressedTexSubImage2D"));
+        gl.texParameteri = reinterpret_cast<GlTexParameteri_t>(g_wglRt.ResolveGlProc("glTexParameteri"));
+        gl.texParameterf = reinterpret_cast<AdaptiveGlTexParameterf_t>(g_wglRt.ResolveGlProc("glTexParameterf"));
+        gl.getTexParameteriv = reinterpret_cast<AdaptiveGlGetTexParameteriv_t>(g_wglRt.ResolveGlProc("glGetTexParameteriv"));
+        gl.getTexParameterfv = reinterpret_cast<AdaptiveGlGetTexParameterfv_t>(g_wglRt.ResolveGlProc("glGetTexParameterfv"));
+        gl.getError = reinterpret_cast<GlGetError_t>(g_wglRt.ResolveGlProc("glGetError"));
+    } else {
+        gl.genTextures = AdaptiveResolveAngleProc<GlGenTextures_t>("glGenTextures");
+        gl.deleteTextures = AdaptiveResolveAngleProc<GlDeleteTextures_t>("glDeleteTextures");
+        gl.bindTexture = AdaptiveResolveAngleProc<GlBindTexture_t>("glBindTexture");
+        gl.texStorage2D = AdaptiveResolveAngleProc<GlTexStorage2D_t>("glTexStorage2D");
+        if (!gl.texStorage2D) gl.texStorage2D = AdaptiveResolveAngleProc<GlTexStorage2D_t>("glTexStorage2DEXT");
+        gl.compressedTexSubImage2D = AdaptiveResolveAngleProc<GlCompressedTexSubImage2D_t>("glCompressedTexSubImage2D");
+        gl.texParameteri = AdaptiveResolveAngleProc<GlTexParameteri_t>("glTexParameteri");
+        gl.texParameterf = AdaptiveResolveAngleProc<AdaptiveGlTexParameterf_t>("glTexParameterf");
+        gl.getTexParameteriv = AdaptiveResolveAngleProc<AdaptiveGlGetTexParameteriv_t>("glGetTexParameteriv");
+        gl.getTexParameterfv = AdaptiveResolveAngleProc<AdaptiveGlGetTexParameterfv_t>("glGetTexParameterfv");
+        gl.getError = AdaptiveResolveAngleProc<GlGetError_t>("glGetError");
+    }
+    tl_adaptiveGlDispatch = gl;
+    hs_pbo_tex::AdaptiveTexOps ops{};
+    ops.glGenTextures = gl.genTextures;
+    ops.glDeleteTextures = gl.deleteTextures;
+    ops.glBindTexture = gl.bindTexture;
+    ops.glTexStorage2D = gl.texStorage2D;
+    ops.glCompressedTexSubImage2D = gl.compressedTexSubImage2D;
+    ops.glTexParameteri = gl.texParameteri;
+    ops.glGetError = gl.getError;
+    ops.nowMicros = &AdaptiveNowMicros;
+    ops.atomicSwitch = &AdaptiveSwitchTexture;
+    ops.configureTexture = &AdaptiveConfigureTexture;
+    ops.validateHandle = &AdaptiveValidateTexture;
+    tl_adaptiveTexUploader.SetOps(ops, &tl_adaptiveGlDispatch);
+    tl_adaptiveTexOpsGen = gen;
+}
+
+static void ClearAdaptiveGlErrors() noexcept {
+    if (!tl_adaptiveGlDispatch.getError) return;
+    for (uint32_t i = 0u; i < 32u && tl_adaptiveGlDispatch.getError() != 0u; ++i) {}
+}
+
+static void AdaptiveSyncBoundTexture(uint32_t unit, uint32_t texture) noexcept {
+    if (unit >= 32u) unit = 0u;
+    tl_boundTex2d[unit] = texture;
+    if (unit < 16u) tl_lazyTex2dDirtyMask &= ~(1u << unit);
+    if (IsGlCacheOperational() && unit < hs_gl_cache::kMaxTexUnits) {
+        auto& st = GetSyncedGlCache();
+        if (unit < hs_gl_cache::kMaxTexUnits) {
+            st.boundTex2D[unit] = texture;
+            st.activeUnit = static_cast<int32_t>(unit);
+        } else {
+            st.activeUnit = -1;
+        }
+    }
+}
+
+static bool AdaptiveUploadMipSetPass(uint32_t texture, const std::vector<AdaptiveCapturedMip>& mips,
+                                     bool shiftLevels, bool usePboRing) {
+    if (!texture || !tl_adaptiveGlDispatch.bindTexture || !g_origGlCompressedTexImage2D) return false;
+    CommitLazyBatchBindings();
+    const uint32_t unit = (tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u;
+    const uint32_t savedTex = tl_boundTex2d[unit];
+    const uint32_t savedPbo = tl_boundUnpackPbo;
+    if (savedPbo && !g_origGlBindBuffer) return false;
+    ClearAdaptiveGlErrors();
+    if (savedPbo) g_origGlBindBuffer(0x88ECu, 0u);
+    tl_adaptiveGlDispatch.bindTexture(0x0DE1u, texture);
+    bool ok = true;
+    if (usePboRing && g_nativeGlActive.load(std::memory_order_acquire)) SyncPboTexRing();
+    for (const auto& mip : mips) {
+        if (mip.level < 0 || mip.bytes.empty() || mip.bytes.size() > static_cast<size_t>(INT32_MAX)) { ok = false; break; }
+        const int32_t targetLevel = shiftLevels ? mip.level - 1 : mip.level;
+        if (targetLevel < 0) continue;
+        bool usedPbo = false;
+        if (usePboRing && g_nativeGlActive.load(std::memory_order_acquire)) {
+            usedPbo = tl_pboTexRing.TryUploadCompressedTexImage2D(
+                g_origGlCompressedTexImage2D, 0x0DE1u, targetLevel, mip.format, mip.width, mip.height, 0,
+                static_cast<int32_t>(mip.bytes.size()), mip.bytes.data(),
+                hs_pbo_tex::UnpackState{0u, 0, 0, 0, 4});
+        }
+        if (!usedPbo) {
+            g_origGlCompressedTexImage2D(0x0DE1u, targetLevel, mip.format, mip.width, mip.height, 0,
+                                         static_cast<int32_t>(mip.bytes.size()), mip.bytes.data());
+        }
+        if (tl_adaptiveGlDispatch.getError && tl_adaptiveGlDispatch.getError() != 0u) { ok = false; break; }
+    }
+    tl_adaptiveGlDispatch.bindTexture(0x0DE1u, savedTex);
+    if (savedPbo) g_origGlBindBuffer(0x88ECu, savedPbo);
+    AdaptiveSyncBoundTexture(unit, savedTex);
+    return ok;
+}
+
+static bool AdaptiveUploadMipSetSync(uint32_t texture, const std::vector<AdaptiveCapturedMip>& mips,
+                                     bool shiftLevels) {
+    if (AdaptiveUploadMipSetPass(texture, mips, shiftLevels, true)) return true;
+    return AdaptiveUploadMipSetPass(texture, mips, shiftLevels, false);
+}
+
+static size_t AdaptiveRetainedFallbackBytes() noexcept {
+    size_t total = 0u;
+    for (const auto& entry : tl_adaptiveRetainedFallbackMips) {
+        for (const auto& mip : entry.second) total += mip.bytes.size();
+    }
+    return total;
+}
+
+static bool AdaptiveRestoreOriginalMipChain(uint32_t texture) {
+    if (tl_adaptiveFallbackTexture == texture && !tl_adaptiveActiveFallbackMips.empty()) {
+        if (!AdaptiveUploadMipSetSync(texture, tl_adaptiveActiveFallbackMips, false)) return false;
+        tl_adaptiveActiveFallbackMips.clear();
+        tl_adaptiveFallbackTexture = 0u;
+        return true;
+    }
+    auto retained = tl_adaptiveRetainedFallbackMips.find(texture);
+    if (retained == tl_adaptiveRetainedFallbackMips.end()) return false;
+    if (!AdaptiveUploadMipSetSync(texture, retained->second, false)) return false;
+    tl_adaptiveRetainedFallbackMips.erase(retained);
+    return true;
+}
+
+static bool AdaptiveRestoreAllFallbackMipChains() {
+    bool ok = true;
+    if (tl_adaptiveFallbackTexture && !tl_adaptiveActiveFallbackMips.empty()) {
+        if (AdaptiveUploadMipSetSync(tl_adaptiveFallbackTexture, tl_adaptiveActiveFallbackMips, false)) {
+            tl_adaptiveActiveFallbackMips.clear();
+            tl_adaptiveFallbackTexture = 0u;
+        } else {
+            ok = false;
+        }
+    }
+    for (auto it = tl_adaptiveRetainedFallbackMips.begin(); it != tl_adaptiveRetainedFallbackMips.end();) {
+        if (AdaptiveUploadMipSetSync(it->first, it->second, false)) it = tl_adaptiveRetainedFallbackMips.erase(it);
+        else { ok = false; ++it; }
+    }
+    return ok;
+}
+
+static bool FlushAdaptiveCapturedMipsSync() {
+    if (tl_adaptiveCapturedMips.empty()) return true;
+    SyncAdaptiveTexUploader();
+    const uint32_t texture = tl_adaptiveCapturedTexture;
+    const bool ok = AdaptiveUploadMipSetSync(texture, tl_adaptiveCapturedMips, false);
+    if (ok) {
+        g_adaptiveTexFallback.fetch_add(1u, std::memory_order_relaxed);
+        ClearAdaptiveCapturedMips();
+    }
+    return ok;
+}
+
+static bool AdaptiveCaptureMip(uint32_t texture, int32_t level, int32_t width, int32_t height,
+                               uint32_t format, int32_t imageSize, const void* data) {
+    if (tl_adaptiveCapturedTexture && tl_adaptiveCapturedTexture != texture) {
+        if (!FlushAdaptiveCapturedMipsSync()) return false;
+    }
+    const size_t incomingBytes = imageSize > 0 ? static_cast<size_t>(imageSize) : 0u;
+    const bool startsCapture = tl_adaptiveCapturedMips.empty() && level == 0 &&
+        (width >= 1024 || height >= 1024) && imageSize >= 512 * 1024 && incomingBytes <= 16u * 1024u * 1024u;
+    const bool continuesCapture = !tl_adaptiveCapturedMips.empty() && tl_adaptiveCapturedTexture == texture &&
+        tl_adaptiveCapturedMips.size() < 16u && incomingBytes <= 16u * 1024u * 1024u &&
+        tl_adaptiveCapturedBytes <= 16u * 1024u * 1024u - incomingBytes;
+    if (!startsCapture && !continuesCapture) {
+        if (!tl_adaptiveCapturedMips.empty()) FlushAdaptiveCapturedMipsSync();
+        return false;
+    }
+    AdaptiveCapturedMip mip{};
+    mip.level = level; mip.width = width; mip.height = height; mip.format = format;
+    mip.bytes.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + imageSize);
+    if (startsCapture) tl_adaptiveCapturedTexture = texture;
+    tl_adaptiveCapturedBytes += mip.bytes.size();
+    g_adaptiveTexBytesDeferred.fetch_add(mip.bytes.size(), std::memory_order_relaxed);
+    tl_adaptiveCapturedMips.push_back(std::move(mip));
+    return true;
+}
+
+static bool AdaptiveValidateCapturedMipChain(const std::vector<AdaptiveCapturedMip>& mips) {
+    if (mips.size() < 2u || mips.size() > 16u) return false;
+    const AdaptiveCapturedMip* levels[16]{};
+    const AdaptiveCapturedMip* base = nullptr;
+    int32_t maxLevel = -1;
+    for (const auto& mip : mips) {
+        if (mip.level < 0 || mip.level >= 16 || levels[mip.level] || mip.width <= 0 || mip.height <= 0 || mip.bytes.empty()) return false;
+        levels[mip.level] = &mip;
+        if (mip.level == 0) base = &mip;
+        maxLevel = std::max(maxLevel, mip.level);
+    }
+    if (!base || maxLevel < 1 || mips.size() != static_cast<size_t>(maxLevel + 1) ||
+        base->bytes.size() < 512u * 1024u || base->width > 8192 || base->height > 8192) return false;
+    const uint32_t format = base->format;
+    const size_t blockBytes = (format == 0x83F0u || format == 0x83F1u) ? 8u :
+                              ((format == 0x83F2u || format == 0x83F3u) ? 16u : 0u);
+    if (!blockBytes) return false;
+    for (int32_t level = 0; level <= maxLevel; ++level) {
+        const auto* mip = levels[level];
+        if (!mip || mip->format != format || mip->width != std::max(1, base->width >> level) ||
+            mip->height != std::max(1, base->height >> level)) return false;
+        const size_t blocksX = (static_cast<size_t>(mip->width) + 3u) / 4u;
+        const size_t blocksY = (static_cast<size_t>(mip->height) + 3u) / 4u;
+        if (blocksX > static_cast<size_t>(INT32_MAX) / blockBytes / blocksY ||
+            mip->bytes.size() != blocksX * blocksY * blockBytes) return false;
+    }
+    return levels[maxLevel]->width == 1 && levels[maxLevel]->height == 1;
+}
+
+static void TryBeginAdaptiveTexUpload() {
+    if (tl_adaptiveCapturedMips.empty()) return;
+    const uint32_t texture = tl_adaptiveCapturedTexture;
+    if (!AdaptiveValidateCapturedMipChain(tl_adaptiveCapturedMips) || tl_adaptiveTexUploader.IsActive() ||
+        !texture || tl_adaptiveTextureRemaps.find(texture) != tl_adaptiveTextureRemaps.end() ||
+        tl_adaptiveReverseRemaps.find(texture) != tl_adaptiveReverseRemaps.end()) {
+        FlushAdaptiveCapturedMipsSync();
+        return;
+    }
+    SyncAdaptiveTexUploader();
+    const auto& gl = tl_adaptiveGlDispatch;
+    if (!gl.genTextures || !gl.deleteTextures || !gl.bindTexture || !gl.texStorage2D ||
+        !gl.compressedTexSubImage2D || !gl.texParameteri || !gl.getError || !g_origGlCompressedTexImage2D) {
+        FlushAdaptiveCapturedMipsSync();
+        return;
+    }
+    const size_t retainedFallbackBytes = AdaptiveRetainedFallbackBytes();
+    if (retainedFallbackBytes > kAdaptiveRetainedFallbackBudgetBytes ||
+        tl_adaptiveCapturedBytes > kAdaptiveRetainedFallbackBudgetBytes - retainedFallbackBytes) {
+        FlushAdaptiveCapturedMipsSync();
+        return;
+    }
+    std::vector<hs_pbo_tex::AdaptiveMipData> views;
+    views.reserve(tl_adaptiveCapturedMips.size());
+    for (const auto& mip : tl_adaptiveCapturedMips) {
+        views.push_back({mip.level, mip.width, mip.height, mip.format, mip.bytes.size(), mip.bytes.data()});
+    }
+    if (!AdaptiveUploadMipSetSync(texture, tl_adaptiveCapturedMips, true)) {
+        g_adaptiveTexFailed.fetch_add(1u, std::memory_order_relaxed);
+        if (AdaptiveUploadMipSetSync(texture, tl_adaptiveCapturedMips, false)) {
+            g_adaptiveTexFallback.fetch_add(1u, std::memory_order_relaxed);
+            ClearAdaptiveCapturedMips();
+        } else {
+            g_adaptiveTexFailed.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return;
+    }
+    CommitLazyBatchBindings();
+    const uint32_t unit = (tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u;
+    const uint32_t savedTex = tl_boundTex2d[unit];
+    const uint32_t savedPbo = tl_boundUnpackPbo;
+    bool began = false;
+    if (!savedPbo || g_origGlBindBuffer) {
+        tl_adaptiveTexUploader.SetRestoreTexture(savedTex);
+        ClearAdaptiveGlErrors();
+        if (savedPbo) g_origGlBindBuffer(0x88ECu, 0u);
+        const uint64_t generation = AdaptiveTextureGeneration(texture);
+        began = tl_adaptiveTexUploader.Begin(texture, views.data(), views.size(),
+            hs_pbo_tex::AdaptiveProgressiveTexUploader::Mode::GameplayReplace, 600u, generation);
+        if (savedPbo) g_origGlBindBuffer(0x88ECu, savedPbo);
+        AdaptiveSyncBoundTexture(unit, savedTex);
+    }
+    if (!began) {
+        g_adaptiveTexFailed.fetch_add(1u, std::memory_order_relaxed);
+        if (AdaptiveUploadMipSetSync(texture, tl_adaptiveCapturedMips, false)) {
+            g_adaptiveTexFallback.fetch_add(1u, std::memory_order_relaxed);
+            ClearAdaptiveCapturedMips();
+        } else {
+            g_adaptiveTexFailed.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return;
+    }
+    tl_adaptiveFallbackTexture = texture;
+    tl_adaptiveActiveFallbackMips = std::move(tl_adaptiveCapturedMips);
+    ClearAdaptiveCapturedMips();
+    g_adaptiveTexStarted.fetch_add(1u, std::memory_order_relaxed);
+}
+
+static void AdvanceAdaptiveTexUploader() {
+    if (!tl_adaptiveTexUploader.IsActive()) return;
+    CommitLazyBatchBindings();
+    SyncAdaptiveTexUploader();
+    const uint32_t unit = (tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u;
+    const uint32_t savedTex = tl_boundTex2d[unit];
+    const uint32_t savedPbo = tl_boundUnpackPbo;
+    if (savedPbo && !g_origGlBindBuffer) return;
+    tl_adaptiveTexUploader.SetRestoreTexture(savedTex);
+    ClearAdaptiveGlErrors();
+    if (savedPbo) g_origGlBindBuffer(0x88ECu, 0u);
+    const bool advanced = tl_adaptiveTexUploader.Advance(true, 600u);
+    if (savedPbo) g_origGlBindBuffer(0x88ECu, savedPbo);
+    AdaptiveSyncBoundTexture(unit, savedTex);
+    if (advanced && tl_adaptiveTexUploader.IsComplete()) {
+        g_adaptiveTexCompleted.fetch_add(1u, std::memory_order_relaxed);
+        if (tl_adaptiveFallbackTexture && !tl_adaptiveActiveFallbackMips.empty()) {
+            tl_adaptiveRetainedFallbackMips.emplace(tl_adaptiveFallbackTexture,
+                                                     std::move(tl_adaptiveActiveFallbackMips));
+        }
+        tl_adaptiveActiveFallbackMips.clear();
+        tl_adaptiveFallbackTexture = 0u;
+    } else if (!advanced && tl_adaptiveTexUploader.Failed()) {
+        g_adaptiveTexFailed.fetch_add(1u, std::memory_order_relaxed);
+        if (tl_adaptiveFallbackTexture && !tl_adaptiveActiveFallbackMips.empty()) {
+            if (AdaptiveUploadMipSetSync(tl_adaptiveFallbackTexture, tl_adaptiveActiveFallbackMips, false)) {
+                g_adaptiveTexFallback.fetch_add(1u, std::memory_order_relaxed);
+                tl_adaptiveActiveFallbackMips.clear();
+                tl_adaptiveFallbackTexture = 0u;
+            } else {
+                g_adaptiveTexFailed.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+    }
+}
+
 static thread_local uint32_t tl_pboOpsGen = 0u;
 static thread_local bool     tl_pboSyncedThisFrame = false;
 
@@ -12187,6 +12917,26 @@ static uint32_t WINAPI HookEglMakeCurrent(void* dpy, void* draw, void* read, voi
     }
     if (prevCtx != ctx) {
         if (prevCtx != nullptr) {
+            if (!AdaptiveRestoreAllFallbackMipChains())
+                LogMsg("[AdaptiveTex] failed to restore one or more mip chains before context teardown");
+            AdaptiveReleaseAllRemappedTextures();
+        }
+        tl_adaptiveTexUploader.ResetContext(const_cast<void*>(ctx), prevCtx != nullptr);
+        tl_adaptiveCapturedMips.clear();
+        tl_adaptiveCapturedTexture = 0u;
+        tl_adaptiveCapturedBytes = 0u;
+        tl_adaptiveActiveFallbackMips.clear();
+        tl_adaptiveFallbackTexture = 0u;
+        tl_adaptiveRetainedFallbackMips.clear();
+        tl_adaptiveTextureGenerations.clear();
+        tl_adaptiveTextureRemaps.clear();
+        tl_adaptiveReverseRemaps.clear();
+        tl_adaptiveSamplerParams.clear();
+        tl_adaptiveVisibleTexture = 0u;
+        tl_adaptiveVisibleGeneration = 0u;
+        tl_adaptiveLastAdvanceFrame = UINT32_MAX;
+        tl_adaptiveTexOpsGen = 0u;
+        if (prevCtx != nullptr) {
             // Free per-context scratch GPU objects WHILE prevCtx is still current,
             // but NEVER discard per-context program tables before eglMakeCurrent succeeds (preserves A->B->A!).
             tl_spriteBatcher.ReleaseGpuResources();
@@ -12275,6 +13025,7 @@ static uint32_t WINAPI HookEglMakeCurrent(void* dpy, void* draw, void* read, voi
         ClearLazyBatchBindings();
         tl_drawFrameCache.valid = false;
         tl_glCache.OnMakeCurrent(ctx);
+        if (prevCtx != ctx) SyncAdaptiveTexUploader();
         if (prevCtx != ctx) {
             tl_uiDisabledCapDefer.Reset();
             ResetMipTexTracker(ctx);
@@ -12354,6 +13105,11 @@ static uint32_t WINAPI HookEglMakeCurrent(void* dpy, void* draw, void* read, voi
             }
         }
     } else {
+        if (prevCtx != ctx) {
+            tl_adaptiveTexUploader.ResetContext(const_cast<void*>(prevCtx), false);
+            tl_adaptiveTexOpsGen = 0u;
+            SyncAdaptiveTexUploader();
+        }
         // MakeCurrent failed: keep prevCtx's program tables intact (do NOT wipe!) and invalidate GL bindings only.
         // When prevCtx == ctx (pre-switch cleanup was skipped), preserve live GPU handles in SpriteBatcher /
         // UiBatcher / WorldShadow so nothing is orphaned or leaked while prevCtx stays active!
@@ -12387,6 +13143,14 @@ static uint32_t WINAPI HookEglSwapBuffers(void* dpy, void* surface) {
     FlushDeferredWorldShadowsIfPending();
     tl_spriteBatcher.OnEndFrame();
     tl_pboTexRing.OnEndFrame();
+    if (tl_glCache.curContext != nullptr &&
+        (g_nativeGlActive.load(std::memory_order_acquire) || g_fnGlTexStorage2D)) {
+        const uint32_t frame = g_frameSeq.load(std::memory_order_acquire);
+        if (tl_adaptiveLastAdvanceFrame != frame) {
+            AdvanceAdaptiveTexUploader();
+            tl_adaptiveLastAdvanceFrame = frame;
+        }
+    }
     tl_sbSyncedThisFrame = false;
     tl_pboSyncedThisFrame = false;
     tl_drawFrameCache.valid = false;
@@ -12580,6 +13344,17 @@ static void WINAPI HookGlBindTexture(uint32_t target, uint32_t texture) {
     const auto& tls = HotTls();
     auto& sb = *tls.sb;
     auto& ui = *tls.ui;
+    if (target == 0x0DE1u && texture != 0u) {
+        uint32_t resolved = texture;
+        for (uint32_t depth = 0u; depth < 16u; ++depth) {
+            const auto remap = tl_adaptiveTextureRemaps.find(resolved);
+            if (remap == tl_adaptiveTextureRemaps.end() || remap->second == 0u || remap->second == resolved) break;
+            resolved = remap->second;
+        }
+        texture = resolved;
+        tl_adaptiveVisibleTexture = texture;
+        tl_adaptiveVisibleGeneration = AdaptiveTextureGeneration(texture);
+    }
     SyncMipTexTrackerContext();
     const uint32_t curGen = g_visualTexParamGen.load(std::memory_order_relaxed);
     if (curGen != tl_mipTexLastGen) {
@@ -12638,36 +13413,136 @@ static void WINAPI HookGlBindTexture(uint32_t target, uint32_t texture) {
     ApplyPendingMipTexUpgrade(mipUpgrade);
 }
 
+static void AdaptiveEraseTextureTrackers(uint32_t texture) {
+    tl_adaptiveTextureGenerations.erase(texture);
+    tl_adaptiveSamplerParams.erase(texture);
+    tl_adaptiveRetainedFallbackMips.erase(texture);
+    auto mip = tl_mipTexGen.find(texture);
+    if (mip != tl_mipTexGen.end()) {
+        if (mip->second.gen != tl_mipTexLastGen && tl_mipTexPending > 0u) --tl_mipTexPending;
+        tl_mipTexGen.erase(mip);
+    }
+    for (uint32_t unit = 0u; unit < 32u; ++unit) {
+        if (tl_boundTex2d[unit] == texture) tl_boundTex2d[unit] = 0u;
+    }
+    if (tl_adaptiveVisibleTexture == texture) {
+        tl_adaptiveVisibleTexture = 0u;
+        tl_adaptiveVisibleGeneration = 0u;
+    }
+    if (tl_adaptiveCapturedTexture == texture) ClearAdaptiveCapturedMips();
+    if (tl_adaptiveFallbackTexture == texture) {
+        tl_adaptiveActiveFallbackMips.clear();
+        tl_adaptiveFallbackTexture = 0u;
+    }
+}
+
+static void AdaptiveNotifyDeletedTexture(uint32_t texture) {
+    if (!texture) return;
+    tl_spriteBatcher.OnDeleteTextures(1, &texture);
+    tl_ccRgbTracker.OnDeleteTextures(1, &texture);
+    tl_uiBatcher.OnDeleteTextures(1, &texture);
+    tl_glCache.OnDeleteTextures(1, &texture);
+    AdaptiveEraseTextureTrackers(texture);
+}
+
+static bool AdaptiveRevokeImmutableTexture(uint32_t texture, uint32_t activeUnit) {
+    const auto reverse = tl_adaptiveReverseRemaps.find(texture);
+    if (reverse == tl_adaptiveReverseRemaps.end()) return false;
+    const uint32_t original = reverse->second;
+    if (!AdaptiveRestoreOriginalMipChain(original)) return false;
+    tl_adaptiveReverseRemaps.erase(texture);
+    const auto forward = tl_adaptiveTextureRemaps.find(original);
+    if (forward != tl_adaptiveTextureRemaps.end() && forward->second == texture) tl_adaptiveTextureRemaps.erase(forward);
+    auto bindTexture = tl_adaptiveGlDispatch.bindTexture ? tl_adaptiveGlDispatch.bindTexture : g_origGlBindTexture;
+    auto deleteTextures = tl_adaptiveGlDispatch.deleteTextures ? tl_adaptiveGlDispatch.deleteTextures : g_origGlDeleteTextures;
+    if (!bindTexture || !deleteTextures) return false;
+    bool rebound[32]{};
+    for (uint32_t unit = 0u; unit < 32u; ++unit) {
+        if (tl_boundTex2d[unit] != texture || (unit != activeUnit && !g_origGlActiveTexture)) continue;
+        if (unit != activeUnit) g_origGlActiveTexture(0x84C0u + unit);
+        bindTexture(0x0DE1u, original);
+        tl_boundTex2d[unit] = original;
+        rebound[unit] = true;
+    }
+    if (g_origGlActiveTexture && activeUnit < 32u) g_origGlActiveTexture(0x84C0u + activeUnit);
+    deleteTextures(1, &texture);
+    InvalidateFboCompletenessCache();
+    AdaptiveNotifyDeletedTexture(texture);
+    if (IsGlCacheOperational()) {
+        auto& st = GetSyncedGlCache();
+        for (uint32_t unit = 0u; unit < hs_gl_cache::kMaxTexUnits; ++unit) {
+            if (rebound[unit]) st.boundTex2D[unit] = original;
+        }
+        st.activeUnit = activeUnit < hs_gl_cache::kMaxTexUnits ? static_cast<int32_t>(activeUnit) : -1;
+    }
+    tl_adaptiveVisibleTexture = original;
+    tl_adaptiveVisibleGeneration = AdaptiveTextureGeneration(original);
+    return true;
+}
+
+static void AdaptiveReleaseAllRemappedTextures() {
+    while (!tl_adaptiveReverseRemaps.empty()) {
+        const uint32_t texture = tl_adaptiveReverseRemaps.begin()->first;
+        tl_adaptiveReverseRemaps.erase(texture);
+        for (auto it = tl_adaptiveTextureRemaps.begin(); it != tl_adaptiveTextureRemaps.end();) {
+            if (it->second == texture) it = tl_adaptiveTextureRemaps.erase(it);
+            else ++it;
+        }
+        if (tl_adaptiveGlDispatch.deleteTextures) tl_adaptiveGlDispatch.deleteTextures(1, &texture);
+        else if (g_origGlDeleteTextures) g_origGlDeleteTextures(1, &texture);
+        AdaptiveNotifyDeletedTexture(texture);
+    }
+    tl_adaptiveTextureRemaps.clear();
+}
+
 static void WINAPI HookGlDeleteTextures(int32_t n, const uint32_t* textures) {
     InvalidateFboCompletenessCache();
     FlushDeferredWorldShadowsIfPending();
     CommitLazyBatchBindings();
     SyncMipTexTrackerContext();
+    std::vector<uint32_t> remappedTextures;
     if (n > 0 && textures != nullptr) {
         for (int32_t i = 0; i < n; ++i) {
             const uint32_t id = textures[i];
             if (id == 0u) continue;
-            auto it = tl_mipTexGen.find(id);
-            if (it != tl_mipTexGen.end()) {
-                if (it->second.gen != tl_mipTexLastGen && tl_mipTexPending > 0u) {
-                    --tl_mipTexPending;
+            tl_adaptiveTexUploader.NotifyTextureDeleted(id);
+            auto remap = tl_adaptiveTextureRemaps.find(id);
+            if (remap != tl_adaptiveTextureRemaps.end()) {
+                const uint32_t replacement = remap->second;
+                const bool alsoRequested = std::find(textures, textures + n, replacement) != textures + n;
+                if (replacement && replacement != id && !alsoRequested &&
+                    std::find(remappedTextures.begin(), remappedTextures.end(), replacement) == remappedTextures.end()) {
+                    remappedTextures.push_back(replacement);
                 }
-                tl_mipTexGen.erase(it);
+                tl_adaptiveReverseRemaps.erase(replacement);
+                tl_adaptiveTextureRemaps.erase(remap);
             }
-            for (uint32_t u = 0u; u < 32u; ++u) {
-                if (tl_boundTex2d[u] == id) tl_boundTex2d[u] = 0u;
+            auto reverse = tl_adaptiveReverseRemaps.find(id);
+            if (reverse != tl_adaptiveReverseRemaps.end()) {
+                const uint32_t original = reverse->second;
+                tl_adaptiveReverseRemaps.erase(reverse);
+                const auto forward = tl_adaptiveTextureRemaps.find(original);
+                if (forward != tl_adaptiveTextureRemaps.end() && forward->second == id) tl_adaptiveTextureRemaps.erase(forward);
             }
+            if (tl_adaptiveVisibleTexture == id) {
+                tl_adaptiveVisibleTexture = 0u;
+                tl_adaptiveVisibleGeneration = 0u;
+            }
+            AdaptiveEraseTextureTrackers(id);
         }
     }
     if (tl_spriteBatcher.HasPending()) SyncSpriteBatcher();
+    if (tl_uiBatcher.HasPending()) SyncUiBatcher();
+    for (uint32_t replacement : remappedTextures) {
+        tl_adaptiveTexUploader.NotifyTextureDeleted(replacement);
+        AdaptiveNotifyDeletedTexture(replacement);
+        if (g_origGlDeleteTextures) g_origGlDeleteTextures(1, &replacement);
+    }
     tl_spriteBatcher.OnDeleteTextures(n, textures);
     tl_ccRgbTracker.OnDeleteTextures(n, textures);
-    if (tl_uiBatcher.HasPending()) SyncUiBatcher();
     tl_uiBatcher.OnDeleteTextures(n, textures);
     tl_glCache.OnDeleteTextures(n, textures);
-    if (g_origGlDeleteTextures) {
-        g_origGlDeleteTextures(n, textures);
-    }
+    if (g_origGlDeleteTextures) g_origGlDeleteTextures(n, textures);
 }
 
 static void WINAPI HookGlGenTextures(int32_t n, uint32_t* textures) {
@@ -13561,6 +14436,41 @@ static inline void SyncSpriteBatchStencilState(const RtHotTlsPointers& tls) noex
     tls.sb->OnStencilState(key, stateKnown);
 }
 
+static std::atomic<uint64_t> g_tlStencilReadDirectBypass{0ULL};
+static inline bool IsKnownAnimStencilReadDirect(const RtHotTlsPointers& tls) noexcept {
+    const auto& glc = *tls.glc;
+    return tl_curWorldProg && tl_curWorldProg->role == WorldProgRole::AnimWorld &&
+           glc.caps[4] == 1 && glc.stencilFuncValid && glc.stencilOpValid &&
+           glc.stencilFunc == 0x0206u && glc.stencilOpFail == 0x1E00u &&
+           glc.stencilOpZfail == 0x1E00u && glc.stencilOpZpass == 0x1E00u;
+}
+
+static inline void RecordKnownAnimStencilReadDirect() noexcept {
+    static thread_local uint32_t pending = 0u;
+    static thread_local uint32_t intervalCount = 0u;
+    static thread_local int64_t lastReportQpc = 0;
+    ++pending;
+    ++intervalCount;
+    if (pending == 64u) {
+        g_tlStencilReadDirectBypass.fetch_add(64ULL, std::memory_order_relaxed);
+        pending = 0u;
+    }
+    if ((intervalCount & 63u) == 0u) {
+        const int64_t now = NowQpc();
+        if (lastReportQpc == 0) lastReportQpc = now;
+        else if (g_qpcFreq > 0 && now - lastReportQpc >= g_qpcFreq * 10) {
+            if (pending) {
+                g_tlStencilReadDirectBypass.fetch_add(pending, std::memory_order_relaxed);
+                pending = 0u;
+            }
+            LogMsg("[DIAG][STENCIL_READ_DIRECT] 10sDraws=%u total=%llu", intervalCount,
+                   static_cast<unsigned long long>(g_tlStencilReadDirectBypass.load(std::memory_order_relaxed)));
+            intervalCount = 0u;
+            lastReportQpc = now;
+        }
+    }
+}
+
 static inline bool IsStencilDirectBypassActive(const RtHotTlsPointers& tls) noexcept {
     SyncSpriteBatchStencilState(tls);
     return IsGlCacheOperational() && tls.glc->caps[4] == 1 && !tls.sb->CanBatchCurrentStencil();
@@ -13570,64 +14480,69 @@ static inline bool IsColorWriteFullyMasked(const RtHotTlsPointers& tls) noexcept
     return IsGlCacheOperational() && tls.glc->colorMask == 0;
 }
 
-static inline void RecordStencilBypassDraw(const RtHotTlsPointers& tls, uint32_t vertCount) noexcept {
-    g_sbStencilBypassDraws.fetch_add(1ULL, std::memory_order_relaxed);
-
+static inline void RecordStencilBypassDraw(const RtHotTlsPointers& tls, uint32_t vertCount, const char* drawKind, uint32_t indexCount = 0u) noexcept {
     struct StbypSrcEntry {
         uint32_t progId;
         uint16_t func;
         uint16_t opZpass;
         int32_t  lastRef;
         uint8_t  colorMask;
+        uint8_t  drawKind;
         uint32_t drawCount;
         uint64_t vertSum;
+        uint64_t indexSum;
     };
     static thread_local StbypSrcEntry tl_stbypTable[8]{};
     static thread_local uint32_t tl_stbypUsed = 0u;
     static thread_local uint32_t tl_stbypTotal = 0u;
+    static thread_local uint32_t tl_stbypAtomicPending = 0u;
+    static thread_local uint32_t tl_stbypSamplePhase = 0u;
     static thread_local int64_t  tl_stbypLastReportQpc = 0;
 
-    const auto& glc = *tls.glc;
-    const uint16_t func = glc.stencilFuncValid ? glc.stencilFunc : 0xFFFFu;
-    const uint16_t opZpass = glc.stencilOpValid ? glc.stencilOpZpass : 0xFFFFu;
-    const int32_t ref = glc.stencilFuncValid ? glc.stencilRef : -1;
-    const uint8_t cm = glc.colorMask;
-    const uint32_t prog = tl_curBoundProg;
-
-    uint32_t matchIdx = 8u;
-    for (uint32_t i = 0u; i < tl_stbypUsed; ++i) {
-        if (tl_stbypTable[i].progId == prog &&
-            tl_stbypTable[i].func == func &&
-            tl_stbypTable[i].opZpass == opZpass &&
-            tl_stbypTable[i].colorMask == cm) {
-            matchIdx = i;
-            break;
+    ++tl_stbypTotal;
+    if (++tl_stbypAtomicPending == 64u) {
+        g_sbStencilBypassDraws.fetch_add(64ULL, std::memory_order_relaxed);
+        tl_stbypAtomicPending = 0u;
+    }
+    if ((++tl_stbypSamplePhase & 15u) == 0u) {
+        const auto& glc = *tls.glc;
+        const uint16_t func = glc.stencilFuncValid ? glc.stencilFunc : 0xFFFFu;
+        const uint16_t opZpass = glc.stencilOpValid ? glc.stencilOpZpass : 0xFFFFu;
+        const int32_t ref = glc.stencilFuncValid ? glc.stencilRef : -1;
+        const uint8_t cm = glc.colorMask;
+        const uint32_t prog = tl_curBoundProg;
+        const uint8_t kind = (drawKind[1] == 'E') ? 1u : 0u;
+        uint32_t matchIdx = 8u;
+        for (uint32_t i = 0u; i < tl_stbypUsed; ++i) {
+            if (tl_stbypTable[i].progId == prog && tl_stbypTable[i].func == func &&
+                tl_stbypTable[i].opZpass == opZpass && tl_stbypTable[i].lastRef == ref &&
+                tl_stbypTable[i].colorMask == cm && tl_stbypTable[i].drawKind == kind) {
+                matchIdx = i;
+                break;
+            }
+        }
+        if (matchIdx < 8u) {
+            tl_stbypTable[matchIdx].drawCount += 16u;
+            tl_stbypTable[matchIdx].vertSum += static_cast<uint64_t>(vertCount) * 16u;
+            tl_stbypTable[matchIdx].indexSum += static_cast<uint64_t>(indexCount) * 16u;
+        } else if (tl_stbypUsed < 8u) {
+            tl_stbypTable[tl_stbypUsed++] = StbypSrcEntry{
+                prog, func, opZpass, ref, cm, kind, 16u,
+                static_cast<uint64_t>(vertCount) * 16u, static_cast<uint64_t>(indexCount) * 16u};
         }
     }
-    if (matchIdx < 8u) {
-        tl_stbypTable[matchIdx].lastRef = ref;
-        ++tl_stbypTable[matchIdx].drawCount;
-        tl_stbypTable[matchIdx].vertSum += static_cast<uint64_t>(vertCount);
-    } else if (tl_stbypUsed < 8u) {
-        tl_stbypTable[tl_stbypUsed++] = StbypSrcEntry{
-            prog, func, opZpass, ref, cm, 1u, static_cast<uint64_t>(vertCount)
-        };
-    }
-    ++tl_stbypTotal;
 
     if ((tl_stbypTotal & 63u) == 0u) {
         const int64_t nowQpc = NowQpc();
         if (tl_stbypLastReportQpc == 0) {
             tl_stbypLastReportQpc = nowQpc;
         } else if (g_qpcFreq > 0 && (nowQpc - tl_stbypLastReportQpc) >= g_qpcFreq * 10) {
-            if (tl_stbypTotal >= 200u) {
+            if (tl_stbypTotal >= 200u && tl_stbypUsed > 0u) {
                 uint32_t order[8]{0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
                 for (uint32_t i = 0u; i < tl_stbypUsed; ++i) {
                     for (uint32_t j = i + 1u; j < tl_stbypUsed; ++j) {
                         if (tl_stbypTable[order[j]].drawCount > tl_stbypTable[order[i]].drawCount) {
-                            const uint32_t tmp = order[i];
-                            order[i] = order[j];
-                            order[j] = tmp;
+                            const uint32_t tmp = order[i]; order[i] = order[j]; order[j] = tmp;
                         }
                     }
                 }
@@ -13636,27 +14551,26 @@ static inline void RecordStencilBypassDraw(const RtHotTlsPointers& tls, uint32_t
                 const uint32_t limit = (tl_stbypUsed < 4u) ? tl_stbypUsed : 4u;
                 for (uint32_t k = 0u; k < limit; ++k) {
                     const auto& e = tl_stbypTable[order[k]];
-                    const double avgV = (e.drawCount > 0u)
-                        ? (static_cast<double>(e.vertSum) / static_cast<double>(e.drawCount))
-                        : 0.0;
+                    const double avgV = e.drawCount ? static_cast<double>(e.vertSum) / e.drawCount : 0.0;
                     const int n = snprintf(topBuf + pos, sizeof(topBuf) - pos,
-                                           "%sp=%u fn=0x%X opZ=0x%X ref=%d cm=0x%X cnt=%u avgV=%.0f",
-                                           (k > 0u ? " | " : ""),
-                                           e.progId,
-                                           static_cast<uint32_t>(e.func),
-                                           static_cast<uint32_t>(e.opZpass),
-                                           e.lastRef,
-                                           static_cast<uint32_t>(e.colorMask),
-                                           e.drawCount, avgV);
+                        "%sp=%u fn=0x%X opZ=0x%X ref=%d cm=0x%X cnt=%u avgV=%.0f idx=%llu type=%c",
+                        k ? " | " : "", e.progId, static_cast<uint32_t>(e.func), static_cast<uint32_t>(e.opZpass),
+                        e.lastRef, static_cast<uint32_t>(e.colorMask), e.drawCount, avgV,
+                        static_cast<unsigned long long>(e.indexSum), e.drawKind ? 'E' : 'A');
                     if (n <= 0) break;
                     pos += static_cast<size_t>(n);
                     if (pos + 4u >= sizeof(topBuf)) break;
                 }
-                LogMsg("[DIAG][STBYP_SRC] 10sDraws=%u top=[%s]", tl_stbypTotal, topBuf);
+                LogMsg("[DIAG][STBYP_SRC] 10sDraws=%u sample=1/16 top=[%s]", tl_stbypTotal, topBuf);
+            }
+            if (tl_stbypAtomicPending != 0u) {
+                g_sbStencilBypassDraws.fetch_add(tl_stbypAtomicPending, std::memory_order_relaxed);
+                tl_stbypAtomicPending = 0u;
             }
             std::memset(tl_stbypTable, 0, sizeof(tl_stbypTable));
             tl_stbypUsed = 0u;
             tl_stbypTotal = 0u;
+            tl_stbypSamplePhase = 0u;
             tl_stbypLastReportQpc = nowQpc;
         }
     }
@@ -13765,8 +14679,10 @@ static void WINAPI HookGlDrawArrays(uint32_t mode, int32_t first, int32_t count)
     }
     auto& sb = *tls.sb;
     if (sb.IsEnabled() && sb.IsCurrentProgramEligible()) {
-        if (IsStencilDirectBypassActive(tls)) {
-            RecordStencilBypassDraw(tls, (count > 0) ? static_cast<uint32_t>(count) : 0u);
+        if (IsKnownAnimStencilReadDirect(tls)) {
+            RecordKnownAnimStencilReadDirect();
+        } else if (IsStencilDirectBypassActive(tls)) {
+            RecordStencilBypassDraw(tls, (count > 0) ? static_cast<uint32_t>(count) : 0u, "DA");
         } else if (TryHandleSpriteBatchDraw(
                 tls,
                 [&](uint8_t fCls, float swayBase, float wakeBase, const float* entityRoot) {
@@ -13955,8 +14871,10 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
     }
     auto& sb = *tls.sb;
     if (sb.IsEnabled() && sb.IsCurrentProgramEligible()) {
-        if (IsStencilDirectBypassActive(tls)) {
-            RecordStencilBypassDraw(tls, (count > 0) ? static_cast<uint32_t>(count) : 0u);
+        if (IsKnownAnimStencilReadDirect(tls)) {
+            RecordKnownAnimStencilReadDirect();
+        } else if (IsStencilDirectBypassActive(tls)) {
+            RecordStencilBypassDraw(tls, (count > 0) ? static_cast<uint32_t>(count) : 0u, "DE", (count > 0) ? static_cast<uint32_t>(count) : 0u);
         } else if (TryHandleSpriteBatchDraw(
                 tls,
                 [&](uint8_t fCls, float swayBase, float wakeBase, const float* entityRoot) {
@@ -14107,6 +15025,11 @@ static void WINAPI HookGlDrawElements(uint32_t mode, int32_t count, uint32_t typ
 
 static void WINAPI HookGlBindFramebuffer(uint32_t target, uint32_t framebuffer) {
     StampRtFrameStart();
+    const bool drawFboTarget = target == 0x8D40u /*GL_FRAMEBUFFER*/ || target == 0x8CA9u /*GL_DRAW_FRAMEBUFFER*/;
+    if (drawFboTarget && framebuffer != tl_curBoundFbo) {
+        FlushSpriteBatchIfPending(hs_sprite_batch::FlushReason::End);
+        if (IsGlCacheOperational()) GetSyncedGlCache().NotifyFramebufferBoundary();
+    }
     FlushSpriteBatchIfPending(hs_sprite_batch::FlushReason::End);
     if ((target == 0x8D40u /*GL_FRAMEBUFFER*/ || target == 0x8CA9u /*GL_DRAW_FRAMEBUFFER*/) &&
         framebuffer != tl_curBoundFbo) {
@@ -14255,6 +15178,7 @@ static void WINAPI HookGlGetIntegerv(uint32_t pname, int32_t* params) {
 static void WINAPI HookGlClear(uint32_t mask) {
     StampRtFrameStart();
     FlushSpriteBatchIfPending(hs_sprite_batch::FlushReason::End);
+    if (IsGlCacheOperational()) GetSyncedGlCache().NotifyClearBoundary();
     if ((mask & 0x0100u /*GL_DEPTH_BUFFER_BIT*/) != 0u) CommitDeferredUiDepth();
     if ((mask & 0x0400u /*GL_STENCIL_BUFFER_BIT*/) != 0u && IsGlCacheOperational()) {
         CommitDeferredStencilMask(GetSyncedGlCache());
@@ -14315,6 +15239,7 @@ static inline void LogStencilFlushDiagOnce(const char* kind, const hs_gl_cache::
 static void WINAPI HookGlStencilFunc(uint32_t func, int32_t ref, uint32_t mask) {
     if (!g_origGlStencilFunc) return;
     uint32_t cachedOpZpass = 0u;
+    int32_t cachedStencilRef = -1;
     if (IsGlCacheOperational()) {
         auto& st = GetSyncedGlCache();
         const bool redundant = st.IsStencilFuncRedundant(func, ref, mask);
@@ -14330,6 +15255,7 @@ static void WINAPI HookGlStencilFunc(uint32_t func, int32_t ref, uint32_t mask) 
             return;
         }
         cachedOpZpass = st.stencilOpValid ? st.stencilOpZpass : 0u;
+        cachedStencilRef = st.stencilFuncValid ? st.stencilRef : -1;
         LogStencilFlushDiagOnce("Func", st, func, ref, mask);
     }
     const auto& tls = HotTls();
@@ -14366,18 +15292,19 @@ static void WINAPI HookGlStencilFunc(uint32_t func, int32_t ref, uint32_t mask) 
         for (uint32_t i = 0u; i < tl_stencilSrcUsed; ++i) {
             if (tl_stencilSrcTable[i].progId == flushProgId &&
                 tl_stencilSrcTable[i].func == func &&
-                tl_stencilSrcTable[i].opZpass == cachedOpZpass) {
+                tl_stencilSrcTable[i].opZpass == cachedOpZpass &&
+                tl_stencilSrcTable[i].lastRef == cachedStencilRef) {
                 matchIdx = i;
                 break;
             }
         }
         if (matchIdx < 8u) {
-            tl_stencilSrcTable[matchIdx].lastRef = ref;
+            tl_stencilSrcTable[matchIdx].lastRef = cachedStencilRef;
             ++tl_stencilSrcTable[matchIdx].flushCount;
             tl_stencilSrcTable[matchIdx].pendingSpritesSum += static_cast<uint64_t>(pendingSprites);
         } else if (tl_stencilSrcUsed < 8u) {
             tl_stencilSrcTable[tl_stencilSrcUsed++] = StencilSrcEntry{
-                flushProgId, func, cachedOpZpass, ref, 1u, static_cast<uint64_t>(pendingSprites)
+                flushProgId, func, cachedOpZpass, cachedStencilRef, 1u, static_cast<uint64_t>(pendingSprites)
             };
         }
         ++tl_stencilSrcTotal;
@@ -14605,32 +15532,24 @@ static void RecordPboUploadDiag(uint32_t internalformat, int32_t width, int32_t 
 
 static void WINAPI HookGlTexImage2D(uint32_t target, int32_t level, int32_t internalformat, int32_t width,
                                     int32_t height, int32_t border, uint32_t format, uint32_t type, const void* pixels) {
-    if (level == 0) {
-        const uint32_t unit = (tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u;
-        const uint32_t boundTex = (target == 0x0DE1u) ? tl_boundTex2d[unit] : 0u;
-        tl_fboCompleteCache.InvalidateByTexture(boundTex, pixels != nullptr);
-    }
     FlushSpriteBatchStateCause(StateFlushCause::TexImg);
     CommitLazyBatchBindings();
     if (!g_origGlTexImage2D) return;
     const bool isNat = g_nativeGlActive.load(std::memory_order_acquire);
-    if (target == 0x0DE1u) {
-        const uint32_t unit = (tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u;
-        const uint32_t boundTex = tl_boundTex2d[unit];
-        if (boundTex != 0u) {
-            tl_spriteBatcher.OnTexImageMutated(boundTex, pixels == nullptr);
-            if (isNat &&
-                g_compatEnableCcRgbNormalize.load(std::memory_order_relaxed) &&
-                !g_ccRgbNormalizeLiveDisabled.load(std::memory_order_acquire)) {
-                const bool complexUnpack =
-                    (tl_unpackRowLength != 0 || tl_unpackSkipRows != 0 || tl_unpackSkipPixels != 0);
-                tl_ccRgbTracker.OnTexImage2D(
-                    boundTex, target, level, internalformat, width, height, border, format, type,
-                    pixels, tl_boundUnpackPbo, tl_unpackAlignment, complexUnpack);
-            }
+    const uint32_t unit = (tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u;
+    if (target == 0x0DE1u && tl_boundTex2d[unit]) AdaptiveRevokeImmutableTexture(tl_boundTex2d[unit], unit);
+    const uint32_t boundTex = (target == 0x0DE1u) ? tl_boundTex2d[unit] : 0u;
+    if (level == 0) tl_fboCompleteCache.InvalidateByTexture(boundTex, pixels != nullptr);
+    if (target == 0x0DE1u && boundTex != 0u) {
+        tl_spriteBatcher.OnTexImageMutated(boundTex, pixels == nullptr);
+        if (isNat && g_compatEnableCcRgbNormalize.load(std::memory_order_relaxed) &&
+            !g_ccRgbNormalizeLiveDisabled.load(std::memory_order_acquire)) {
+            const bool complexUnpack =
+                (tl_unpackRowLength != 0 || tl_unpackSkipRows != 0 || tl_unpackSkipPixels != 0);
+            tl_ccRgbTracker.OnTexImage2D(boundTex, target, level, internalformat, width, height, border,
+                                         format, type, pixels, tl_boundUnpackPbo, tl_unpackAlignment, complexUnpack);
         }
     }
-
     // 16-bit UNORM LightMap (GL_RGBA16, clamped [0,1]) upgrade inside LightMap::InitRenderTarget (Native OpenGL only).
     // Evaluation vs GL_RGBA16F (0x881A): Klei's shaders/lighting.ksh outputs additive LIGHT_COLOUR into an
     // additively-blended LightMap FBO, and shaders/anim.ksh / ground.ksh multiply directly by
@@ -14691,20 +15610,27 @@ static void WINAPI HookGlTexImage2D(uint32_t target, int32_t level, int32_t inte
         internalformat = 0x1908;
     }
     const int64_t glT0 = tl_inAsyncTexJob ? NowQpc() : 0;
+    int64_t uploadGlQpc = 0;
+    auto timedUpload = [&](uint32_t t, int32_t l, int32_t i, int32_t w, int32_t h, int32_t b,
+                           uint32_t f, uint32_t ty, const void* px) {
+        const int64_t callT0 = tl_inAsyncTexJob ? NowQpc() : 0;
+        g_origGlTexImage2D(t, l, i, w, h, b, f, ty, px);
+        if (callT0 != 0) { const int64_t callT1 = NowQpc(); if (callT1 > callT0) uploadGlQpc += callT1 - callT0; }
+    };
     const bool pboDiag = g_optPboUploadDiag.load(std::memory_order_relaxed);
     const int64_t diagT0 = pboDiag ? NowQpc() : 0;
     bool usedPbo = false;
     if (isNat && pixels != nullptr && tl_unpackStateValid) {
         SyncPboTexRing();
         usedPbo = tl_pboTexRing.TryUploadTexImage2D(
-            g_origGlTexImage2D, target, level, internalformat, width, height, border, format, type, pixels,
+            timedUpload, target, level, internalformat, width, height, border, format, type, pixels,
             hs_pbo_tex::UnpackState{tl_boundUnpackPbo, tl_unpackRowLength, tl_unpackSkipRows,
                                     tl_unpackSkipPixels, tl_unpackAlignment});
     }
     const uint64_t approxBytes = (width > 0 && height > 0)
         ? static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL : 0ULL;
     if (!usedPbo) {
-        g_origGlTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+        timedUpload(target, level, internalformat, width, height, border, format, type, pixels);
     } else {
         RecordPboUploadDiag(static_cast<uint32_t>(internalformat), width, height, approxBytes);
     }
@@ -14716,7 +15642,16 @@ static void WINAPI HookGlTexImage2D(uint32_t target, int32_t level, int32_t inte
     }
     if (glT0 != 0) {
         const int64_t glT1 = NowQpc();
-        if (glT1 > glT0) tl_texJobGlQpc += (glT1 - glT0);
+        if (glT1 > glT0) {
+            const int64_t elapsed = glT1 - glT0;
+            tl_texJobGlQpc += elapsed;
+            RecordAsyncTexMip(level, width, height, static_cast<uint32_t>(std::min<uint64_t>(approxBytes, 0xFFFFFFFFULL)), uploadGlQpc,
+                              (usedPbo && elapsed > uploadGlQpc) ? elapsed - uploadGlQpc : 0, usedPbo,
+                              tl_boundTex2d[(tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u]);
+        } else {
+            RecordAsyncTexMip(level, width, height, static_cast<uint32_t>(std::min<uint64_t>(approxBytes, 0xFFFFFFFFULL)), 0, 0, usedPbo,
+                              tl_boundTex2d[(tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u]);
+        }
         ++tl_texJobGlCalls;
         if (usedPbo) ++tl_texJobPboHits;
         if (width > tl_texJobMaxW) tl_texJobMaxW = width;
@@ -14732,6 +15667,7 @@ static void WINAPI HookGlCompressedTexImage2D(uint32_t target, int32_t level, ui
     FlushSpriteBatchStateCause(StateFlushCause::TexImg, false);
     CommitLazyBatchBindings();
     const uint32_t texUnit = (tl_activeTexUnit < 32u) ? tl_activeTexUnit : 0u;
+    if (target == 0x0DE1u && tl_boundTex2d[texUnit]) AdaptiveRevokeImmutableTexture(tl_boundTex2d[texUnit], texUnit);
     const uint32_t mutatedTex = (target == 0x0DE1u) ? tl_boundTex2d[texUnit] : 0u;
     if (mutatedTex != 0u && tl_uiBatcher.HasPending() && tl_uiBatcher.IsTextureReferencedByPending(mutatedTex)) {
         SyncUiBatcher();
@@ -14745,8 +15681,29 @@ static void WINAPI HookGlCompressedTexImage2D(uint32_t target, int32_t level, ui
             tl_ccRgbTracker.OnCompressedTexImage2D(boundTex);
         }
     }
+        if (tl_inAsyncTexJob && target == 0x0DE1u && data != nullptr && imageSize > 0 && mutatedTex != 0u &&
+            tl_boundUnpackPbo == 0u && width > 0 && height > 0 && border == 0 && level >= 0 &&
+            internalformat >= 0x83F0u && internalformat <= 0x83F3u) {
+            SyncAdaptiveTexUploader();
+            if (tl_adaptiveGlDispatch.bindTexture && g_origGlCompressedTexImage2D &&
+                AdaptiveCaptureMip(mutatedTex, level, width, height, internalformat, imageSize, data)) {
+                RecordAsyncTexMip(level, width, height, static_cast<uint32_t>(imageSize), 0, 0, false, mutatedTex);
+                ++tl_texJobGlCalls;
+                if (width > tl_texJobMaxW) tl_texJobMaxW = width;
+                if (height > tl_texJobMaxH) tl_texJobMaxH = height;
+                tl_texJobFmt = internalformat;
+                return;
+            }
+        }
     if (g_origGlCompressedTexImage2D) {
         const int64_t glT0 = tl_inAsyncTexJob ? NowQpc() : 0;
+        int64_t uploadGlQpc = 0;
+        auto timedUpload = [&](uint32_t t, int32_t l, uint32_t fmt, int32_t w, int32_t h,
+                               int32_t b, int32_t sz, const void* px) {
+            const int64_t callT0 = tl_inAsyncTexJob ? NowQpc() : 0;
+            g_origGlCompressedTexImage2D(t, l, fmt, w, h, b, sz, px);
+            if (callT0 != 0) { const int64_t callT1 = NowQpc(); if (callT1 > callT0) uploadGlQpc += callT1 - callT0; }
+        };
         const bool pboDiag = g_optPboUploadDiag.load(std::memory_order_relaxed);
         const int64_t diagT0 = pboDiag ? NowQpc() : 0;
         bool usedPbo = false;
@@ -14754,12 +15711,12 @@ static void WINAPI HookGlCompressedTexImage2D(uint32_t target, int32_t level, ui
             g_nativeGlActive.load(std::memory_order_acquire)) {
             SyncPboTexRing();
             usedPbo = tl_pboTexRing.TryUploadCompressedTexImage2D(
-                g_origGlCompressedTexImage2D, target, level, internalformat, width, height, border, imageSize, data,
+                timedUpload, target, level, internalformat, width, height, border, imageSize, data,
                 hs_pbo_tex::UnpackState{tl_boundUnpackPbo, tl_unpackRowLength, tl_unpackSkipRows,
                                         tl_unpackSkipPixels, tl_unpackAlignment});
         }
         if (!usedPbo) {
-            g_origGlCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data);
+            timedUpload(target, level, internalformat, width, height, border, imageSize, data);
         } else {
             RecordPboUploadDiag(internalformat, width, height, static_cast<uint64_t>(imageSize));
         }
@@ -14772,7 +15729,14 @@ static void WINAPI HookGlCompressedTexImage2D(uint32_t target, int32_t level, ui
         }
         if (glT0 != 0) {
             const int64_t glT1 = NowQpc();
-            if (glT1 > glT0) tl_texJobGlQpc += (glT1 - glT0);
+            if (glT1 > glT0) {
+                const int64_t elapsed = glT1 - glT0;
+                tl_texJobGlQpc += elapsed;
+                RecordAsyncTexMip(level, width, height, static_cast<uint32_t>(std::max(imageSize, 0)), uploadGlQpc,
+                                  (usedPbo && elapsed > uploadGlQpc) ? elapsed - uploadGlQpc : 0, usedPbo, mutatedTex);
+            } else {
+                RecordAsyncTexMip(level, width, height, static_cast<uint32_t>(std::max(imageSize, 0)), 0, 0, usedPbo, mutatedTex);
+            }
             ++tl_texJobGlCalls;
             if (usedPbo) ++tl_texJobPboHits;
             if (width > tl_texJobMaxW) tl_texJobMaxW = width;
@@ -15193,7 +16157,7 @@ static hs_gl_binary::ProgramBinaryCache& GetGlProgramBinaryCache() {
     return cache;
 }
 
-static bool BuildGlProgramBinaryKey(uint32_t program, hs_gl_binary::Digest& outKey) {
+static bool BuildGlProgramBinaryKeyImpl(uint32_t program, hs_gl_binary::Digest& outKey) {
     if (!g_fnGlGetShaderiv || !g_wglRt.pGlGetString) return false;
     const auto attached = tl_progAttachedShaders.find(program);
     if (attached == tl_progAttachedShaders.end() || attached->second.empty()) return false;
@@ -15222,6 +16186,17 @@ static bool BuildGlProgramBinaryKey(uint32_t program, hs_gl_binary::Digest& outK
     input.attributeBindings = "POS2D_UV=0;HS_BATCH_CMULT=5;HS_BATCH_CADD=6;HS_BATCH_WPOS=7";
     outKey = hs_gl_binary::MakeKey(input);
     return hs_gl_binary::ValidKey(outKey);
+}
+
+static bool BuildGlProgramBinaryKey(uint32_t program, hs_gl_binary::Digest& outKey) {
+    const int64_t startQpc = NowQpc();
+    const bool ok = BuildGlProgramBinaryKeyImpl(program, outKey);
+    const int64_t endQpc = NowQpc();
+    if (endQpc > startQpc && g_qpcToUs > 0.0) {
+        GetGlProgramBinaryCache().RecordHashMicros(static_cast<uint64_t>(
+            std::max(0.0, static_cast<double>(endQpc - startQpc) * g_qpcToUs)));
+    }
+    return ok;
 }
 
 static void WINAPI HookGlLinkProgram(uint32_t program) {
@@ -15260,8 +16235,7 @@ static void WINAPI HookGlLinkProgram(uint32_t program) {
         g_wglRt.pGlProgramBinary(program, cachedBinaryFormat, cachedBinary.data(), static_cast<int32_t>(cachedBinary.size()));
         int32_t binaryLinkStatus = 0;
         g_fnGlGetProgramiv(program, 0x8B82u /*GL_LINK_STATUS*/, &binaryLinkStatus);
-        linkedByBinary = (binaryLinkStatus != 0);
-        if (!linkedByBinary) GetGlProgramBinaryCache().SourceFallback();
+        linkedByBinary = GetGlProgramBinaryCache().ValidateProgram(true, binaryLinkStatus != 0);
     }
     const int64_t t0 = (g_inGameplay.load(std::memory_order_relaxed) != 0) ? NowQpc() : 0;
     if (!linkedByBinary && g_origGlLinkProgram) {
@@ -15392,19 +16366,19 @@ static void WINAPI HookGlLinkProgram(uint32_t program) {
                               binfo.locSampler0 >= 0 &&
                               binfo.locSampler1 >= 0);
             if (binfo.eligible) {
-                if (curCtx != nullptr) {
-                    SyncSpriteBatcher();
-                    const bool verified = tl_spriteBatcher.VerifyStandardAnimCanary(program, binfo);
-                    tl_sbProgs[program] = binfo;
-                    LogMsg("[SBATCH_CANARY] prog=%u verified=%d maxDiff=%u",
-                           program, verified ? 1 : 0, binfo.canaryMaxDiff);
-                }
                 auto gpit = tl_sbGpuProgMask.find(program);
                 auto wroleIt = tl_progWorldRole.find(program);
                 binfo.hasGpuDriven = (gpit != tl_sbGpuProgMask.end() && (gpit->second & 3u) == 3u);
                 binfo.isBloomPass  = (gpit != tl_sbGpuProgMask.end() && (gpit->second & 12u) != 0u) ||
                                      (wroleIt != tl_progWorldRole.end() && wroleIt->second == WorldProgRole::AnimBloom);
                 binfo.hasParamsAbsorption = binfo.hasGpuDriven && !binfo.isBloomPass && (binfo.locParams >= 0);
+                if (curCtx != nullptr) {
+                    SyncSpriteBatcher();
+                    const bool verified = tl_spriteBatcher.VerifyStandardAnimCanary(program, binfo);
+                    LogMsg("[SBATCH_CANARY] prog=%u bloom=%d gpu=%d verified=%d stage=%s maxDiff=%u",
+                           program, binfo.isBloomPass ? 1 : 0, binfo.hasGpuDriven ? 1 : 0,
+                           verified ? 1 : 0, hs_sprite_batch::CanaryStageName(binfo.canaryFailStage), binfo.canaryMaxDiff);
+                }
                 tl_sbProgs[program] = binfo;
                 const uint32_t total = g_sbProgsLinked.fetch_add(1, std::memory_order_relaxed) + 1;
                 LogMsg("[PERF][SBATCH] Linked batchable anim program #%u (prog=%u, pos=%d wpos=%d cm=%d ca=%d matW=%d cx=%d act=%d texLocs=%d triple=%d gpu=%d bloom=%d)",
@@ -16289,6 +17263,7 @@ static void HookGameRender(void* self, void* renderData) {
             }
             auto& orch = GetFrameOrchestrator();
             const uint32_t frameEpoch = orch.BeginFrame();
+            pool.SetMaxActiveWorkers(maxWorkers);
             const int64_t mtT0 = NowQpc();
             mtDispatched = pool.DispatchAndJoin(mtT0, g_worldResetGen.load(std::memory_order_acquire),
                                                 mtEnts, mtBones, mtShed);
@@ -16296,6 +17271,12 @@ static void HookGameRender(void* self, void* renderData) {
                 mtAnimUs = static_cast<double>(NowQpc() - mtT0) * g_qpcToUs;
                 auto bd = pool.LastStageBreakdown();
                 bd.epoch = frameEpoch;
+                if (mtAnimUs >= 8000.0) {
+                    LogMsg("[DIAG][ANIM_HITCH] epoch=%u anim=%.1fus jobs=%u bones=%u prep=%.1fus disp=%.1fus exec=%.1fus wait=%.1fus merge=%.1fus maxBucketUs=%.1f activeWorkers=%u affinityOk=%d stageDropCount=%llu",
+                           frameEpoch, mtAnimUs, bd.jobCount, mtBones, bd.prepUs, bd.dispUs, bd.execUs, bd.waitUs, bd.mergeUs,
+                           pool.LastMaxBucketUs(), bd.activeWorkers, bd.affinityOk ? 1 : 0,
+                           static_cast<unsigned long long>(pool.StageDropCount()));
+                }
                 orch.RecordTaskBreakdown(hs_scheduler::TaskId::SkeletalEval, bd);
                 orch.ValidateCommit(hs_scheduler::TaskId::SkeletalEval, frameEpoch, hs_scheduler::CommitPhase::RenderThreadPreDraw);
                 static thread_local int64_t tl_lastSchedDiagQpc = 0;
@@ -16435,7 +17416,9 @@ static void HookPostProcessorRender(void* pp, void* renderData, uint32_t primary
     if (g_origPostProcessorRender) {
         const bool prevPost = tl_inPostProc;
         tl_inPostProc = true;
+        tl_nativeGpuTimer.MarkPostStart();
         g_origPostProcessorRender(pp, renderData, primaryTexHandle);
+        tl_nativeGpuTimer.MarkPostEnd();
         tl_inPostProc = prevPost;
     }
     const double postUs = static_cast<double>(NowQpc() - t0) * g_qpcToUs;
@@ -21709,6 +22692,10 @@ void RegisterHyperSmoothLuaApi(void* L) {
 }
 
 void HookLuaOpenLibs(void* L) {
+    const int64_t simResetStartQpc = NowQpc();
+    g_loadWorldStartQpc.store(simResetStartQpc, std::memory_order_release);
+    LogMsg("[StageQPC] SimReset begin qpc=%lld", static_cast<long long>(simResetStartQpc));
+    LogMsg("[StageQPC] LoadWorld begin qpc=%lld", static_cast<long long>(simResetStartQpc));
     // CRITICAL SAFETY INVARIANT: every fresh Lua VM (Main Menu, Public Server, Shard Switch)
     // unconditionally resets Client SimTick back to vanilla 30Hz so 60Hz can NEVER leak,
     // and temporarily unlocks unlimited Texture Streaming upload speed during loading screens!
@@ -21797,6 +22784,10 @@ void HookLuaOpenLibs(void* L) {
         g_origLuaOpenLibs(L);
     }
     RegisterHyperSmoothLuaApi(L);
+    const int64_t simResetEndQpc = NowQpc();
+    LogMsg("[StageQPC] SimReset end qpc=%lld elapsedUs=%.1f",
+           static_cast<long long>(simResetEndQpc),
+           simResetEndQpc > simResetStartQpc ? static_cast<double>(simResetEndQpc - simResetStartQpc) * g_qpcToUs : 0.0);
 }
 
 static bool TryResolvePreHookedJump(const uint8_t* src, uint64_t* outNextHop) {
@@ -22857,6 +23848,19 @@ DWORD WINAPI WorkerProc(LPVOID) {
                        snap.resendMsgs, spQ, netBrkBuf);
             }
         }
+        if (tickCounter - lastHitchLogTick >= 20) {
+            lastHitchLogTick = tickCounter;
+            LogMsg("[Hitch] qpcFrames=%llu over16ms=%llu over25ms=%llu over50ms=%llu",
+                   static_cast<unsigned long long>(g_probeValidFrames.load(std::memory_order_relaxed)),
+                   static_cast<unsigned long long>(g_probeOver16ms.load(std::memory_order_relaxed)),
+                   static_cast<unsigned long long>(g_probeOver25ms.load(std::memory_order_relaxed)),
+                   static_cast<unsigned long long>(g_probeOver50ms.load(std::memory_order_relaxed)));
+            const auto binaryTimes = GetGlProgramBinaryCache().GetTimings();
+            LogMsg("[PerfSnap][GLBinary] cacheReadUs=%llu hashUs=%llu asyncEnqueueUs=%llu",
+                   static_cast<unsigned long long>(binaryTimes.cacheReadMicros),
+                   static_cast<unsigned long long>(binaryTimes.hashMicros),
+                   static_cast<unsigned long long>(binaryTimes.asyncEnqueueMicros));
+        }
 
         // Compact 1-line steady-state full-budget accounting & SpriteBatcher flush histogram
         // (logs every 15s while avg < 235 or 1%L < 180, or every 30s at steady 240 FPS)
@@ -22950,6 +23954,19 @@ DWORD WINAPI WorkerProc(LPVOID) {
                        g_sbGpuDrivenActive.load(std::memory_order_relaxed) ? 1 : 0,
                        static_cast<unsigned>(g_sbBindlessCount.load(std::memory_order_relaxed)),
                        static_cast<unsigned long long>(g_sbGpuDrivenDraws.load(std::memory_order_relaxed)));
+                const uint64_t adaptiveStarted = g_adaptiveTexStarted.load(std::memory_order_relaxed);
+                const uint64_t adaptiveCompleted = g_adaptiveTexCompleted.load(std::memory_order_relaxed);
+                const uint64_t adaptiveFallback = g_adaptiveTexFallback.load(std::memory_order_relaxed);
+                const uint64_t adaptiveFailed = g_adaptiveTexFailed.load(std::memory_order_relaxed);
+                const uint64_t adaptiveDeferred = g_adaptiveTexBytesDeferred.load(std::memory_order_relaxed);
+                if (adaptiveStarted || adaptiveFallback || adaptiveFailed) {
+                    LogMsg("[PerfSnap][AdaptiveTex] started=%llu completed=%llu fallback=%llu failed=%llu deferred=%.2fMB",
+                           static_cast<unsigned long long>(adaptiveStarted),
+                           static_cast<unsigned long long>(adaptiveCompleted),
+                           static_cast<unsigned long long>(adaptiveFallback),
+                           static_cast<unsigned long long>(adaptiveFailed),
+                           static_cast<double>(adaptiveDeferred) / (1024.0 * 1024.0));
+                }
                 const uint64_t vbUs = g_xrayVbPoolUs.exchange(0, std::memory_order_relaxed);
                 const uint64_t vbCalls = g_xrayVbPoolCalls.exchange(0, std::memory_order_relaxed);
                 LogMsg("[SB_XRAY] res=%.2f inFl=%.2f wait=%.2f up=%.2f drw=%.2f | sw=%llu lat=%llu(now=%d) den=%llu[mut=%llu nil=%llu h0=%llu] ovf=%llu fbr=%llu fetch=%llu | pk=(v=%u i=%u s=%u) | pbo=(act=%d up=%llu %.1fMB sk=%llu ovf=%llu to=%llu) | glErrSkip=%llu texPool=(hit=%llu ref=%llu av=%u) | clEff=%d(%llu) sh1T=%d lmAd=%d | kFast=(uHit=%llu uSkip=%llu uFb=%llu dHit=%llu dMiss=%llu) kLk=%llu | mtPrev=%llu | vb=(%llu %.2fms) | fboSkip=%llu fboDriver=%llu fboSlow=%llu fboSameAttach=%llu stByp=%llu",
@@ -23014,6 +24031,17 @@ DWORD WINAPI WorkerProc(LPVOID) {
                         LogMsg("[EXT_GPU_XRAY] %s | clarityGpu=%.2fms", extBuf,
                                static_cast<double>(g_gpuClarityGpuUs.load(std::memory_order_relaxed)) * 0.001);
                     }
+                }
+                if (g_nativeGlActive.load(std::memory_order_relaxed) &&
+                    g_emaGpuDrainUs.load(std::memory_order_relaxed) > 0.0f) {
+                    LogMsg("[GPU_PASS_XRAY] total=%.2fms (worldHd2d=%.2fms shReb=%.2fms shComp=%.2fms post=%.2fms clarity=%.2fms ui=%.2fms)",
+                           static_cast<double>(g_emaGpuDrainUs.load(std::memory_order_relaxed)) * 0.001,
+                           static_cast<double>(g_emaGpuPassWorldUs.load(std::memory_order_relaxed)) * 0.001,
+                           static_cast<double>(g_emaGpuPassShRebUs.load(std::memory_order_relaxed)) * 0.001,
+                           static_cast<double>(g_emaGpuPassShCompUs.load(std::memory_order_relaxed)) * 0.001,
+                           static_cast<double>(g_emaGpuPassPostUs.load(std::memory_order_relaxed)) * 0.001,
+                           static_cast<double>(g_emaGpuPassClarityUs.load(std::memory_order_relaxed)) * 0.001,
+                           static_cast<double>(g_emaGpuPassUiUs.load(std::memory_order_relaxed)) * 0.001);
                 }
                 if (g_hd2dShadowDensity.load(std::memory_order_relaxed) > 0.001f ||
                     g_hd2dWaterReflStr.load(std::memory_order_relaxed) > 0.001f) {

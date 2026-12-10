@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
+#include <vector>
 
 #ifndef WINAPI
 #define WINAPI __stdcall
@@ -171,6 +172,13 @@ public:
                 ops_.glDeleteSync(fences_[frameIdx_]);
             }
             fences_[frameIdx_] = ops_.glFenceSync(kGlSyncGpuCommandsComplete, 0u);
+            if (!fences_[frameIdx_]) {
+                failed_ = true; // A missing fence is not proof that the GPU finished reading this slot.
+                return;
+            }
+        } else {
+            failed_ = true;
+            return;
         }
         frameIdx_     = (frameIdx_ + 1u) % kFramesInFlight;
         cursor_       = 0u;
@@ -510,6 +518,229 @@ private:
     uint32_t     count_   = 0u;
     uint64_t     hits_    = 0ULL;
     uint64_t     refills_ = 0ULL;
+};
+
+struct AdaptiveMipData {
+    int32_t level = 0, width = 0, height = 0;
+    uint32_t format = 0u;
+    size_t size = 0u;
+    const void* bytes = nullptr;
+};
+
+struct ProgressiveTexStats {
+    uint64_t uploadedBytes = 0u, uploadedChunks = 0u, uploadedLevels = 0u;
+    uint64_t cpuMicros = 0u, failedJobs = 0u;
+    uint64_t mipMicros[16]{};
+};
+
+struct TexChunkTiming { int32_t level=0, yOffset=0, height=0; size_t bytes=0; uint64_t cpuMicros=0; };
+
+struct AdaptiveTexOps {
+    using GenTextures_t = void (WINAPI*)(int32_t, uint32_t*);
+    using DeleteTextures_t = void (WINAPI*)(int32_t, const uint32_t*);
+    using BindTexture_t = void (WINAPI*)(uint32_t, uint32_t);
+    using TexStorage2D_t = void (WINAPI*)(uint32_t, int32_t, uint32_t, int32_t, int32_t);
+    using CompressedTexSubImage2D_t = void (WINAPI*)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, int32_t, const void*);
+    using TexParameteri_t = void (WINAPI*)(uint32_t, uint32_t, int32_t);
+    using GetError_t = uint32_t (WINAPI*)();
+    using NowMicros_t = uint64_t (*)();
+    // Must atomically compare oldGeneration and publish newTexture; oldTexture may be zero for a new object.
+    using AtomicSwitch_t = bool (*)(uint32_t oldTexture, uint64_t oldGeneration, uint32_t newTexture, void* ctx);
+    // Copy all sampling parameters (filtering, wrapping, anisotropy, swizzles) from sourceTexture to stagingTexture.
+    using Configure_t = bool (*)(uint32_t stagingTexture, uint32_t sourceTexture, void* ctx);
+    // Return true only while texture still names the object captured by generation.
+    using ValidateHandle_t = bool (*)(uint32_t texture, uint64_t generation, void* ctx);
+    GenTextures_t glGenTextures = nullptr;
+    DeleteTextures_t glDeleteTextures = nullptr;
+    BindTexture_t glBindTexture = nullptr;
+    TexStorage2D_t glTexStorage2D = nullptr;
+    CompressedTexSubImage2D_t glCompressedTexSubImage2D = nullptr;
+    TexParameteri_t glTexParameteri = nullptr;
+    GetError_t glGetError = nullptr;
+    NowMicros_t nowMicros = nullptr;
+    AtomicSwitch_t atomicSwitch = nullptr;
+    Configure_t configureTexture = nullptr;
+    ValidateHandle_t validateHandle = nullptr;
+};
+
+class AdaptiveProgressiveTexUploader {
+public:
+    static constexpr uint32_t kGlTexture2D = 0x0DE1u;
+    static constexpr uint32_t kGlDxt1Rgb = 0x83F0u;
+    static constexpr uint32_t kGlDxt1 = 0x83F1u;
+    static constexpr uint32_t kGlDxt3 = 0x83F2u;
+    static constexpr uint32_t kGlDxt5 = 0x83F3u;
+    static constexpr uint32_t kGlTextureBaseLevel = 0x813Cu;
+    static constexpr uint32_t kGlTextureMaxLevel = 0x813Du;
+    static constexpr uint64_t kDefaultBudgetUs = 600u;
+    enum class Mode : uint8_t { LowPressureSync, GameplayReplace, GameplayNewTexture };
+    struct MipRecord { int32_t level=0, width=0, height=0; uint32_t format=0; size_t size=0; std::vector<uint8_t> owned; size_t nextBlockRow=0; bool complete=false; uint64_t cpuMicros=0; };
+
+    void SetOps(const AdaptiveTexOps& ops, void* context = nullptr) noexcept { ops_ = ops; ctx_ = context; }
+    void SetRestoreTexture(uint32_t texture2D) noexcept { restoreTexture_ = texture2D; }
+    bool Begin(uint32_t visibleTexture, const AdaptiveMipData* mips, size_t mipCount, Mode mode,
+               uint64_t budgetUs = kDefaultBudgetUs, uint64_t visibleGeneration = 0u) {
+        Cancel(true);
+        if (!ops_.glBindTexture || !ops_.glCompressedTexSubImage2D || !ops_.glGetError ||
+            !ops_.glTexStorage2D || !ops_.glTexParameteri ||
+            (mode != Mode::GameplayNewTexture && !visibleTexture) || !mips || mipCount == 0u || mipCount > 16u ||
+            restoreTexture_ == 0xFFFFFFFFu) return false;
+        if (!ops_.glGenTextures || !ops_.glDeleteTextures || !ops_.atomicSwitch || !ops_.configureTexture ||
+            !ops_.validateHandle || !ops_.nowMicros || (visibleTexture && !visibleGeneration)) return false;
+        levels_.clear(); levels_.reserve(mipCount); chunkTimings_.clear(); stats_ = {};
+        completed_ = false;
+        for (size_t i = 0; i < mipCount; ++i) {
+            const auto& src = mips[i];
+            if (!src.bytes || src.size == 0u || src.level < 0 || src.width <= 0 || src.height <= 0 ||
+                !BlockBytes(src.format) || src.width > 8192 || src.height > 8192) { levels_.clear(); return false; }
+            const size_t blocksX = (static_cast<size_t>(src.width) + 3u) / 4u;
+            const size_t blocksY = (static_cast<size_t>(src.height) + 3u) / 4u;
+            if (blocksX > (static_cast<size_t>(-1) / BlockBytes(src.format)) / blocksY ||
+                blocksX * blocksY * BlockBytes(src.format) != src.size) { levels_.clear(); return false; }
+            MipRecord r{}; r.level=src.level; r.width=src.width; r.height=src.height; r.format=src.format; r.size=src.size;
+            r.owned.resize(src.size); std::memcpy(r.owned.data(), src.bytes, src.size); levels_.push_back(std::move(r));
+        }
+        for (size_t i=0;i<levels_.size();++i) for(size_t j=i+1;j<levels_.size();++j) if(levels_[i].level==levels_[j].level) { levels_.clear(); return false; }
+        int32_t maxLevel = -1;
+        const MipRecord* base = nullptr;
+        for (const auto& m : levels_) {
+            if (m.level > maxLevel) maxLevel = m.level;
+            if (m.level == 0) base = &m;
+        }
+        if (!base) { levels_.clear(); return false; }
+        int32_t maxPossibleLevel=0;
+        for (int32_t dim=std::max(base->width,base->height); dim>1; dim>>=1) ++maxPossibleLevel;
+        if (maxLevel > maxPossibleLevel || mipCount != static_cast<size_t>(maxLevel + 1)) { levels_.clear(); return false; }
+        for (int32_t level=0; level<=maxLevel; ++level) {
+            const MipRecord* found=nullptr;
+            for (const auto& m : levels_) if (m.level==level) { found=&m; break; }
+            if (!found || found->format!=base->format ||
+                found->width!=std::max(1,base->width>>level) || found->height!=std::max(1,base->height>>level)) { levels_.clear(); return false; }
+        }
+        mode_ = mode; visibleTexture_ = visibleTexture; visibleGeneration_ = visibleGeneration;
+        budgetUs_ = budgetUs ? budgetUs : kDefaultBudgetUs;
+        maxChunkBytes_ = 16u * 1024u;
+        ops_.glGenTextures(1, &stagingTexture_);
+        if (!stagingTexture_) { levels_.clear(); return false; }
+        texture_ = stagingTexture_;
+        ops_.glBindTexture(kGlTexture2D, texture_);
+        ops_.glTexStorage2D(kGlTexture2D, maxLevel + 1, base->format, base->width, base->height);
+        ops_.glTexParameteri(kGlTexture2D, kGlTextureMaxLevel, maxLevel);
+        if (!ops_.configureTexture(texture_, visibleTexture_, ctx_)) {
+            ops_.glBindTexture(kGlTexture2D, restoreTexture_);
+            Fail();
+            return false;
+        }
+        ops_.glBindTexture(kGlTexture2D, restoreTexture_);
+        if (ops_.glGetError() != 0u) { Fail(); return false; }
+        active_ = true; failed_ = false;
+        return true;
+    }
+
+    // One call advances uploads until the CPU time estimate or budget is reached. A GL call itself is indivisible.
+    bool Advance(bool gameplay = true, uint64_t budgetUs = 0u) noexcept {
+        if (!active_ || failed_) return false;
+        const uint64_t budget = gameplay ? (budgetUs ? budgetUs : budgetUs_) : UINT64_MAX;
+        const uint64_t start = Now();
+        uint64_t spent = 0u;
+        size_t frameBytes = 0u;
+        while (true) {
+            MipRecord* m = NextMip();
+            if (!m) return Finish();
+            const size_t blocksX = (static_cast<size_t>(m->width) + 3u) / 4u;
+            const size_t blockRows = (static_cast<size_t>(m->height) + 3u) / 4u;
+            const size_t rowBytes = blocksX * BlockBytes(m->format);
+            if (visibleTexture_ && !ops_.validateHandle(visibleTexture_, visibleGeneration_, ctx_)) { Fail(); return false; }
+            const size_t maxRows = std::max<size_t>(1u, maxChunkBytes_ / rowBytes);
+            const size_t rows = std::min(maxRows, blockRows - m->nextBlockRow);
+            const size_t y = m->nextBlockRow * 4u;
+            const size_t h = std::min(static_cast<size_t>(m->height) - y, rows * 4u);
+            const size_t bytes = rowBytes * rows;
+            const uint64_t callStart = Now();
+            ops_.glBindTexture(kGlTexture2D, texture_);
+            ops_.glCompressedTexSubImage2D(kGlTexture2D, m->level, 0, static_cast<int32_t>(y), m->width,
+                static_cast<int32_t>(h), m->format, static_cast<int32_t>(bytes), m->owned.data() + m->nextBlockRow * rowBytes);
+            ops_.glBindTexture(kGlTexture2D, restoreTexture_);
+            const uint64_t callEnd = Now();
+            const uint64_t elapsed = callEnd >= callStart ? callEnd - callStart : 0u;
+            if (gameplay && elapsed > budget && maxChunkBytes_ > rowBytes)
+                maxChunkBytes_ = std::max(rowBytes, maxChunkBytes_ / 2u);
+            spent += elapsed; stats_.cpuMicros += elapsed; m->cpuMicros += elapsed;
+            if (m->level >= 0 && m->level < 16) stats_.mipMicros[m->level] += elapsed;
+            if (ops_.glGetError() != 0u) { Fail(); return false; }
+            chunkTimings_.push_back({m->level, static_cast<int32_t>(y), static_cast<int32_t>(h), bytes, elapsed});
+            m->nextBlockRow += rows; stats_.uploadedBytes += bytes; ++stats_.uploadedChunks; frameBytes += bytes;
+            if (m->nextBlockRow == blockRows) {
+                m->complete = true; ++stats_.uploadedLevels;
+            }
+            if (spent >= budget || (Now() >= start && Now() - start >= budget) ||
+                (gameplay && (spent + elapsed > budget || frameBytes >= 64u * 1024u))) return true;
+        }
+    }
+
+    void NotifyTextureDeleted(uint32_t textureId) noexcept {
+        if (!active_) return;
+        if (textureId == visibleTexture_ || textureId == stagingTexture_ || textureId == texture_) {
+            ++stats_.failedJobs;
+            Cancel(textureId != texture_);
+        }
+    }
+    void ResetContext(void* newContext, bool deleteOnCurrentContext) noexcept {
+        if (newContext != ctx_ || newContext == nullptr) Cancel(deleteOnCurrentContext);
+        ctx_ = newContext;
+    }
+    void Cancel(bool deleteStaging) noexcept {
+        if (deleteStaging && stagingTexture_ && stagingTexture_ != visibleTexture_ && ops_.glDeleteTextures)
+            ops_.glDeleteTextures(1, &stagingTexture_);
+        levels_.clear(); active_=false; failed_=false; completed_=false; published_=false;
+        texture_=0u; stagingTexture_=0u; visibleTexture_=0u;
+    }
+    bool IsActive() const noexcept { return active_; }
+    bool IsComplete() const noexcept { return !active_ && !failed_ && completed_; }
+    bool Failed() const noexcept { return failed_; }
+    uint32_t StagingTexture() const noexcept { return stagingTexture_; }
+    const std::vector<MipRecord>& Mips() const noexcept { return levels_; }
+    const std::vector<TexChunkTiming>& ChunkTimings() const noexcept { return chunkTimings_; }
+    const ProgressiveTexStats& Stats() const noexcept { return stats_; }
+private:
+    static size_t BlockBytes(uint32_t f) noexcept { return (f==kGlDxt1Rgb || f==kGlDxt1) ? 8u : ((f==kGlDxt3 || f==kGlDxt5) ? 16u : 0u); }
+    uint64_t Now() const noexcept { return ops_.nowMicros ? ops_.nowMicros() : 0u; }
+    MipRecord* NextMip() noexcept {
+        // Upload coarse mip levels first to prioritize a usable lower-resolution level in staging.
+        MipRecord* best=nullptr;
+        for (auto& m : levels_) if (!m.complete && (!best || m.level > best->level)) best=&m;
+        return best;
+    }
+    bool Finish() noexcept {
+        if (visibleTexture_ && !ops_.validateHandle(visibleTexture_, visibleGeneration_, ctx_)) { Fail(); return false; }
+        if (!ops_.configureTexture(texture_, visibleTexture_, ctx_)) {
+            ops_.glBindTexture(kGlTexture2D, restoreTexture_);
+            Fail();
+            return false;
+        }
+        ops_.glBindTexture(kGlTexture2D, restoreTexture_);
+        if (ops_.glGetError() != 0u) { Fail(); return false; }
+        if (!ops_.atomicSwitch(visibleTexture_, visibleGeneration_, texture_, ctx_)) { Fail(); return false; }
+        visibleTexture_ = texture_; visibleGeneration_ = 0u; stagingTexture_ = 0u; published_ = true;
+        active_=false; completed_=true; return true;
+    }
+    void Fail() noexcept {
+        failed_=true; active_=false; ++stats_.failedJobs;
+        if (stagingTexture_ && !published_ && ops_.glDeleteTextures) ops_.glDeleteTextures(1,&stagingTexture_);
+        levels_.clear(); texture_=0u; stagingTexture_=0u;
+    }
+    AdaptiveTexOps ops_{};
+    void* ctx_=nullptr;
+    std::vector<MipRecord> levels_;
+    std::vector<TexChunkTiming> chunkTimings_;
+    ProgressiveTexStats stats_{};
+    Mode mode_=Mode::LowPressureSync;
+    uint32_t visibleTexture_=0u, stagingTexture_=0u, texture_=0u;
+    uint64_t visibleGeneration_=0u;
+    uint32_t restoreTexture_=0xFFFFFFFFu;
+    uint64_t budgetUs_=kDefaultBudgetUs;
+    size_t maxChunkBytes_=16u * 1024u;
+    bool active_=false, failed_=false, completed_=false, published_=false;
 };
 
 } // namespace hs_pbo_tex

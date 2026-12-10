@@ -6,11 +6,19 @@
 #include <windows.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
+#include <memory>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace hs_gl_binary {
@@ -73,74 +81,198 @@ inline bool ValidKey(const Digest& key) noexcept { for(uint8_t b:key) if(b) retu
 struct RecordHeader { char magic[8]; uint32_t schema; uint32_t format; uint64_t length; uint8_t key[32]; uint8_t checksum[32]; };
 inline constexpr char kMagic[8]={'H','S','G','L','B','I','N','1'};
 class ProgramBinaryCache {
+    struct Job {
+        std::wstring root;
+        Digest key{};
+        uint32_t format=0;
+        std::shared_ptr<const std::vector<uint8_t>> payload;
+        bool purge=false;
+        BY_HANDLE_FILE_INFORMATION oldInfo{};
+        bool haveOldInfo=false;
+    };
+    struct Queue {
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::deque<Job> jobs;
+        size_t queuedBytes=0;
+        bool started=false;
+        HMODULE moduleReference=nullptr;
+    };
+    struct MemoryEntry { Digest key{}; uint32_t format=0; std::shared_ptr<const std::vector<uint8_t>> payload; };
+    struct CandidateContext {
+        State state=State::Empty;
+        Digest key{};
+        bool loaded=false;
+        BY_HANDLE_FILE_INFORMATION info{};
+        bool infoValid=false;
+    };
+    struct Timings {
+        std::atomic<uint64_t> cacheReadMicros{0};
+        std::atomic<uint64_t> hashMicros{0};
+        std::atomic<uint64_t> asyncEnqueueMicros{0};
+    };
+    struct ReadTimer {
+        std::atomic<uint64_t>& target;
+        std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+        explicit ReadTimer(std::atomic<uint64_t>& value):target(value){}
+        ~ReadTimer(){target.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count()),std::memory_order_relaxed);}
+    };
     std::wstring root_;
-    State state_=State::Empty;
     bool enabled_=true;
-    Digest candidateKey_{};
-    bool candidateLoaded_=false;
-    BY_HANDLE_FILE_INFORMATION candidateInfo_{};
-    bool candidateInfoValid_=false;
-    std::mutex storeMutex_;
-    std::wstring Path(const Digest& key) const {
-        static constexpr wchar_t hx[]=L"0123456789abcdef"; std::wstring p=root_+L"\\";
+    uint64_t instanceId_=0;
+    mutable std::mutex memoryMutex_;
+    mutable std::vector<MemoryEntry> memory_;
+    mutable size_t memoryBytes_=0;
+    Timings timings_{};
+
+    static uint64_t NextInstanceId() noexcept { static std::atomic<uint64_t> next{1};return next.fetch_add(1,std::memory_order_relaxed); }
+    static std::unordered_map<uint64_t,CandidateContext>& ThreadStates() { thread_local std::unordered_map<uint64_t,CandidateContext> states;return states; }
+    CandidateContext& Context() { return ThreadStates()[instanceId_]; }
+    static constexpr size_t kMaxQueuedJobs=8;
+    static constexpr size_t kMaxQueuedBytes=32u*1024u*1024u;
+    static Queue* AsyncQueue() noexcept { static Queue q;return &q; }
+    static std::wstring PathFor(const std::wstring& root,const Digest& key) {
+        static constexpr wchar_t hx[]=L"0123456789abcdef"; std::wstring p=root+L"\\";
         for(uint8_t b:key){p.push_back(hx[b>>4]);p.push_back(hx[b&15]);} p+=L".glb";return p;
     }
-    bool EnsureRoot() const { return CreateDirectoryW(root_.c_str(),nullptr) || GetLastError()==ERROR_ALREADY_EXISTS; }
-    HANDLE LockRoot(OVERLAPPED& ov) const {
-        HANDLE h=CreateFileW((root_+L"\\cache.lock").c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_HIDDEN,nullptr);
+    std::wstring Path(const Digest& key) const { return PathFor(root_,key); }
+    static HANDLE LockRoot(const std::wstring& root,OVERLAPPED& ov) {
+        HANDLE h=CreateFileW((root+L"\\cache.lock").c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_HIDDEN,nullptr);
         if(h==INVALID_HANDLE_VALUE)return h;ov={};
         if(!LockFileEx(h,LOCKFILE_EXCLUSIVE_LOCK,0,1,0,&ov)){CloseHandle(h);return INVALID_HANDLE_VALUE;}return h;
     }
-    static void UnlockRoot(HANDLE h,OVERLAPPED& ov) noexcept { UnlockFileEx(h,0,1,0,&ov);CloseHandle(h); }
-    void Purge(const Digest& k) const {
-        OVERLAPPED ov{};HANDLE lock=LockRoot(ov);if(lock==INVALID_HANDLE_VALUE)return;DeleteFileW(Path(k).c_str());UnlockRoot(lock,ov);
+    static void PurgeNow(const std::wstring& root,const Digest& key,const BY_HANDLE_FILE_INFORMATION* oldInfo) {
+        OVERLAPPED ov{};HANDLE lock=LockRoot(root,ov);if(lock==INVALID_HANDLE_VALUE)return;
+        struct Unlock { HANDLE h; OVERLAPPED* ov; ~Unlock(){UnlockFileEx(h,0,1,0,ov);CloseHandle(h);} } unlock{lock,&ov};
+        const std::wstring p=PathFor(root,key);
+        if(!oldInfo) DeleteFileW(p.c_str());
+        else {
+            HANDLE f=CreateFileW(p.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(f!=INVALID_HANDLE_VALUE){BY_HANDLE_FILE_INFORMATION now{};const bool same=GetFileInformationByHandle(f,&now)&&now.dwVolumeSerialNumber==oldInfo->dwVolumeSerialNumber&&now.nFileIndexHigh==oldInfo->nFileIndexHigh&&now.nFileIndexLow==oldInfo->nFileIndexLow;CloseHandle(f);if(same)DeleteFileW(p.c_str());}
+        }
     }
-    void PurgeIfSameFile(const Digest& k,const BY_HANDLE_FILE_INFORMATION& oldInfo,bool haveOldInfo) const {
-        if(!haveOldInfo)return;OVERLAPPED ov{};HANDLE lock=LockRoot(ov);if(lock==INVALID_HANDLE_VALUE)return;
-        const std::wstring p=Path(k);HANDLE f=CreateFileW(p.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-        if(f!=INVALID_HANDLE_VALUE){BY_HANDLE_FILE_INFORMATION now{};const bool same=GetFileInformationByHandle(f,&now)&&now.dwVolumeSerialNumber==oldInfo.dwVolumeSerialNumber&&now.nFileIndexHigh==oldInfo.nFileIndexHigh&&now.nFileIndexLow==oldInfo.nFileIndexLow;CloseHandle(f);if(same)DeleteFileW(p.c_str());}
-        UnlockRoot(lock,ov);
-    }
-public:
-    explicit ProgramBinaryCache(std::wstring root, bool enabled=true):root_(std::move(root)),state_(enabled?State::Empty:State::Disabled),enabled_(enabled){}
-    State GetState() const noexcept { return state_; }
-    void SourceFallback() noexcept { state_=State::SourceFallback; }
-    bool TryLoad(const Digest& expected, uint32_t& format, std::vector<uint8_t>& payload) {
-        if(!enabled_){state_=State::Disabled;return false;} if(!ValidKey(expected)){state_=State::SourceFallback;return false;} state_=State::Candidate; candidateKey_=expected; candidateLoaded_=false; state_=State::ValidateKey;
-        HANDLE f=CreateFileW(Path(expected).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-        if(f==INVALID_HANDLE_VALUE){state_=State::SourceFallback;return false;}
-        LARGE_INTEGER sz{}; RecordHeader h{}; DWORD got=0;BY_HANDLE_FILE_INFORMATION openedInfo{};const bool haveOpenedInfo=GetFileInformationByHandle(f,&openedInfo)!=FALSE;
-        bool ok=GetFileSizeEx(f,&sz)&&sz.QuadPart>=static_cast<LONGLONG>(sizeof(h))&&sz.QuadPart<=static_cast<LONGLONG>(sizeof(h)+kMaxPayload)&&ReadFile(f,&h,sizeof(h),&got,nullptr)&&got==sizeof(h);
-        if(ok) ok=std::memcmp(h.magic,kMagic,8)==0&&h.schema==kSchema&&h.format!=0&&h.length>0&&h.length<=kMaxPayload&&sz.QuadPart==static_cast<LONGLONG>(sizeof(h)+h.length)&&std::memcmp(h.key,expected.data(),32)==0;
-        if(ok){payload.resize(static_cast<size_t>(h.length));Digest recorded{};std::memcpy(recorded.data(),h.checksum,recorded.size());ok=ReadFile(f,payload.data(),static_cast<DWORD>(payload.size()),&got,nullptr)&&got==payload.size()&&Sha256::Hash(payload.data(),payload.size())==recorded;}
-        CloseHandle(f);
-        if(!ok){payload.clear();PurgeIfSameFile(expected,openedInfo,haveOpenedInfo);state_=State::SourceFallback;return false;} format=h.format;candidateKey_=expected;candidateInfo_=openedInfo;candidateInfoValid_=haveOpenedInfo;candidateLoaded_=true;state_=State::TryProgramBinary;return true;
-    }
-    bool ValidateProgram(bool glProgramBinarySucceeded, bool linkStatus) noexcept {
-        if(state_!=State::TryProgramBinary)return false;
-        if(!glProgramBinarySucceeded||!linkStatus){if(candidateLoaded_)PurgeIfSameFile(candidateKey_,candidateInfo_,candidateInfoValid_);candidateLoaded_=false;candidateInfoValid_=false;state_=State::SourceFallback;return false;} candidateLoaded_=false;candidateInfoValid_=false;state_=State::Hit;return true;
-    }
-    bool Store(const Digest& key,uint32_t format,const void* bytes,size_t length) {
-        std::lock_guard<std::mutex> guard(storeMutex_);
-        if(!enabled_||!ValidKey(key)||format==0||!bytes||length==0||length>kMaxPayload||!EnsureRoot())return false;
-        const std::wstring lockPath=root_+L"\\cache.lock";
-        HANDLE lockFile=CreateFileW(lockPath.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_HIDDEN,nullptr);
-        if(lockFile==INVALID_HANDLE_VALUE)return false;
-        OVERLAPPED lockOv{};if(!LockFileEx(lockFile,LOCKFILE_EXCLUSIVE_LOCK,0,1,0,&lockOv)){CloseHandle(lockFile);return false;}
-        struct RootUnlock{HANDLE h;OVERLAPPED* ov;~RootUnlock(){UnlockFileEx(h,0,1,0,ov);CloseHandle(h);}} unlock{lockFile,&lockOv};
-        WIN32_FIND_DATAW stale{};HANDLE staleFind=FindFirstFileW((root_+L"\\*.glb.tmp.*").c_str(),&stale);
-        if(staleFind!=INVALID_HANDLE_VALUE){do{if(!(stale.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))DeleteFileW((root_+L"\\"+stale.cFileName).c_str());}while(FindNextFileW(staleFind,&stale));FindClose(staleFind);}
-        WIN32_FIND_DATAW fd{}; HANDLE find=FindFirstFileW((root_+L"\\*.glb").c_str(),&fd); uint32_t files=0; uint64_t total=0;
+    static bool WriteRecord(const Job& job) {
+        const std::wstring& root=job.root;
+        if(!CreateDirectoryW(root.c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)return false;
+        OVERLAPPED ov{};HANDLE lock=LockRoot(root,ov);if(lock==INVALID_HANDLE_VALUE)return false;
+        struct Unlock { HANDLE h; OVERLAPPED* ov; ~Unlock(){UnlockFileEx(h,0,1,0,ov);CloseHandle(h);} } unlock{lock,&ov};
+        WIN32_FIND_DATAW stale{};HANDLE staleFind=FindFirstFileW((root+L"\\*.glb.tmp.*").c_str(),&stale);
+        if(staleFind!=INVALID_HANDLE_VALUE){do{if(!(stale.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))DeleteFileW((root+L"\\"+stale.cFileName).c_str());}while(FindNextFileW(staleFind,&stale));FindClose(staleFind);}
+        WIN32_FIND_DATAW fd{};HANDLE find=FindFirstFileW((root+L"\\*.glb").c_str(),&fd);uint32_t files=0;uint64_t total=0;
         if(find!=INVALID_HANDLE_VALUE){do{if(!(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)){++files;total+=(uint64_t(fd.nFileSizeHigh)<<32)|fd.nFileSizeLow;}}while(FindNextFileW(find,&fd));FindClose(find);}
-        const std::wstring dest=Path(key); const DWORD attr=GetFileAttributesW(dest.c_str()); const bool exists=attr!=INVALID_FILE_ATTRIBUTES;
-        if((!exists&&files>=kMaxFiles)||total+sizeof(RecordHeader)+length>kMaxTotalBytes)return false;
-        RecordHeader h{};std::memcpy(h.magic,kMagic,8);h.schema=kSchema;h.format=format;h.length=length;std::memcpy(h.key,key.data(),32);Digest sum=Sha256::Hash(bytes,length);std::memcpy(h.checksum,sum.data(),32);
+        const std::wstring dest=PathFor(root,job.key);const DWORD attr=GetFileAttributesW(dest.c_str());const bool exists=attr!=INVALID_FILE_ATTRIBUTES;
+        const size_t payloadSize=job.payload?job.payload->size():0;
+        if((!exists&&files>=kMaxFiles)||total+sizeof(RecordHeader)+payloadSize>kMaxTotalBytes)return false;
+        RecordHeader h{};std::memcpy(h.magic,kMagic,8);h.schema=kSchema;h.format=job.format;h.length=payloadSize;std::memcpy(h.key,job.key.data(),32);
+        const Digest sum=Sha256::Hash(job.payload->data(),payloadSize);std::memcpy(h.checksum,sum.data(),32);
         const std::wstring tmp=dest+L".tmp."+std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(GetCurrentThreadId());
         HANDLE f=CreateFileW(tmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);if(f==INVALID_HANDLE_VALUE)return false;
-        DWORD wrote=0;bool ok=WriteFile(f,&h,sizeof(h),&wrote,nullptr)&&wrote==sizeof(h);if(ok)ok=WriteFile(f,bytes,static_cast<DWORD>(length),&wrote,nullptr)&&wrote==length;if(ok)ok=FlushFileBuffers(f)!=FALSE;CloseHandle(f);
+        DWORD wrote=0;bool ok=WriteFile(f,&h,sizeof(h),&wrote,nullptr)&&wrote==sizeof(h);if(ok)ok=WriteFile(f,job.payload->data(),static_cast<DWORD>(payloadSize),&wrote,nullptr)&&wrote==payloadSize;if(ok)ok=FlushFileBuffers(f)!=FALSE;CloseHandle(f);
         if(!ok){DeleteFileW(tmp.c_str());return false;}if(!MoveFileExW(tmp.c_str(),dest.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){DeleteFileW(tmp.c_str());return false;}return true;
     }
-    void Invalidate(const Digest& key) const { Purge(key); }
+    static void Worker(Queue* q) noexcept {
+        for(;;){
+            Job job;
+            {
+                std::unique_lock<std::mutex> lock(q->mutex);
+                if(!q->wake.wait_for(lock,std::chrono::seconds(2),[q](){return !q->jobs.empty();})){
+                    HMODULE module=q->moduleReference;q->moduleReference=nullptr;q->started=false;lock.unlock();
+                    if(module)FreeLibraryAndExitThread(module,0);
+                    return;
+                }
+                job=std::move(q->jobs.front());q->queuedBytes-=job.payload?job.payload->size():0;q->jobs.pop_front();
+            }
+            if(job.purge)PurgeNow(job.root,job.key,job.haveOldInfo?&job.oldInfo:nullptr);else (void)WriteRecord(job);
+        }
+    }
+    static bool Enqueue(Job&& job) noexcept {
+        Queue* q=AsyncQueue();if(!q)return false;
+        std::unique_lock<std::mutex> lock(q->mutex,std::try_to_lock);if(!lock.owns_lock())return false;
+        if(!q->started){
+            HMODULE module=nullptr;
+            if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,reinterpret_cast<LPCWSTR>(&Worker),&module))return false;
+            std::thread([q](){Worker(q);}).detach();
+            q->moduleReference=module;q->started=true;
+        }
+        const size_t bytes=job.payload?job.payload->size():0;
+        if(job.purge&&q->jobs.size()>=kMaxQueuedJobs){
+            auto it=std::find_if(q->jobs.begin(),q->jobs.end(),[](const Job& queued){return !queued.purge;});
+            if(it!=q->jobs.end()){q->queuedBytes-=it->payload?it->payload->size():0;q->jobs.erase(it);}
+        }
+        if(q->jobs.size()>=kMaxQueuedJobs||bytes>kMaxQueuedBytes-q->queuedBytes)return false;
+        q->jobs.push_back(std::move(job));q->queuedBytes+=bytes;
+        lock.unlock();q->wake.notify_one();return true;
+    }
+    void Remember(const Digest& key,uint32_t format,const std::shared_ptr<const std::vector<uint8_t>>& payload) {
+        const size_t length=payload->size();MemoryEntry entry;entry.key=key;entry.format=format;entry.payload=payload;
+        std::lock_guard<std::mutex> lock(memoryMutex_);
+        for(auto it=memory_.begin();it!=memory_.end();++it)if(it->key==key){memoryBytes_-=it->payload->size();memory_.erase(it);break;}
+        while(!memory_.empty()&&(memory_.size()>=kMaxFiles||memoryBytes_+length>kMaxTotalBytes)){memoryBytes_-=memory_.front().payload->size();memory_.erase(memory_.begin());}
+        memoryBytes_+=length;memory_.push_back(std::move(entry));
+    }
+    bool FindMemory(const Digest& key,uint32_t& format,std::vector<uint8_t>& payload) {
+        std::shared_ptr<const std::vector<uint8_t>> found;
+        {
+            std::lock_guard<std::mutex> lock(memoryMutex_);
+            for(auto it=memory_.begin();it!=memory_.end();++it)if(it->key==key){format=it->format;found=it->payload;MemoryEntry entry=std::move(*it);memory_.erase(it);memory_.push_back(std::move(entry));break;}
+        }
+        if(!found)return false;payload=*found;return true;
+    }
+    void ForgetMemory(const Digest& key) const noexcept {
+        std::lock_guard<std::mutex> lock(memoryMutex_);for(auto it=memory_.begin();it!=memory_.end();++it)if(it->key==key){memoryBytes_-=it->payload->size();memory_.erase(it);return;}
+    }
+public:
+    struct TimingSnapshot { uint64_t cacheReadMicros=0; uint64_t hashMicros=0; uint64_t asyncEnqueueMicros=0; };
+    explicit ProgramBinaryCache(std::wstring root,bool enabled=true):root_(std::move(root)),enabled_(enabled),instanceId_(NextInstanceId()){}
+    State GetState() const noexcept {
+        const auto& states=ThreadStates();const auto it=states.find(instanceId_);
+        return it==states.end()?(enabled_?State::Empty:State::Disabled):it->second.state;
+    }
+    TimingSnapshot GetTimings() const noexcept { return {timings_.cacheReadMicros.load(std::memory_order_relaxed),timings_.hashMicros.load(std::memory_order_relaxed),timings_.asyncEnqueueMicros.load(std::memory_order_relaxed)}; }
+    void RecordHashMicros(uint64_t micros) noexcept { timings_.hashMicros.fetch_add(micros,std::memory_order_relaxed); }
+    void SourceFallback() noexcept {
+        CandidateContext& ctx=Context();
+        if(ctx.state==State::TryProgramBinary&&ctx.loaded){
+            ForgetMemory(ctx.key);
+            Job job{};job.root=root_;job.key=ctx.key;job.purge=true;job.oldInfo=ctx.info;job.haveOldInfo=ctx.infoValid;
+            (void)Enqueue(std::move(job));ctx.loaded=false;ctx.infoValid=false;
+        }
+        ctx.state=State::SourceFallback;
+    }
+    bool TryLoad(const Digest& expected,uint32_t& format,std::vector<uint8_t>& payload) {
+        CandidateContext& ctx=Context();
+        if(!enabled_){ctx.state=State::Disabled;return false;}if(!ValidKey(expected)){ctx.state=State::SourceFallback;return false;}
+        ctx.state=State::Candidate;ctx.key=expected;ctx.loaded=false;ctx.state=State::ValidateKey;
+        if(FindMemory(expected,format,payload)){ctx.loaded=true;ctx.infoValid=false;ctx.state=State::TryProgramBinary;return true;}
+        ReadTimer readTimer(timings_.cacheReadMicros);
+        HANDLE f=CreateFileW(Path(expected).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(f==INVALID_HANDLE_VALUE){ctx.state=State::SourceFallback;return false;}
+        LARGE_INTEGER sz{};RecordHeader h{};DWORD got=0;BY_HANDLE_FILE_INFORMATION openedInfo{};const bool haveOpenedInfo=GetFileInformationByHandle(f,&openedInfo)!=FALSE;
+        bool ok=GetFileSizeEx(f,&sz)&&sz.QuadPart>=static_cast<LONGLONG>(sizeof(h))&&sz.QuadPart<=static_cast<LONGLONG>(sizeof(h)+kMaxPayload)&&ReadFile(f,&h,sizeof(h),&got,nullptr)&&got==sizeof(h);
+        if(ok)ok=std::memcmp(h.magic,kMagic,8)==0&&h.schema==kSchema&&h.format!=0&&h.length>0&&h.length<=kMaxPayload&&sz.QuadPart==static_cast<LONGLONG>(sizeof(h)+h.length)&&std::memcmp(h.key,expected.data(),32)==0;
+        if(ok){payload.resize(static_cast<size_t>(h.length));Digest recorded{};std::memcpy(recorded.data(),h.checksum,recorded.size());ok=ReadFile(f,payload.data(),static_cast<DWORD>(payload.size()),&got,nullptr)&&got==payload.size();if(ok){const auto start=std::chrono::steady_clock::now();ok=Sha256::Hash(payload.data(),payload.size())==recorded;timings_.hashMicros.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count()),std::memory_order_relaxed);}}
+        CloseHandle(f);
+        if(!ok){payload.clear();Job purge{};purge.root=root_;purge.key=expected;purge.purge=true;purge.oldInfo=openedInfo;purge.haveOldInfo=haveOpenedInfo;(void)Enqueue(std::move(purge));ctx.state=State::SourceFallback;return false;}
+        format=h.format;ctx.key=expected;ctx.info=openedInfo;ctx.infoValid=haveOpenedInfo;ctx.loaded=true;ctx.state=State::TryProgramBinary;return true;
+    }
+    bool ValidateProgram(bool glProgramBinarySucceeded,bool linkStatus) noexcept {
+        CandidateContext& ctx=Context();
+        if(ctx.state!=State::TryProgramBinary)return false;
+        if(!glProgramBinarySucceeded||!linkStatus){SourceFallback();return false;}
+        ctx.loaded=false;ctx.infoValid=false;ctx.state=State::Hit;return true;
+    }
+    bool Store(const Digest& key,uint32_t format,const void* bytes,size_t length) {
+        const auto start=std::chrono::steady_clock::now();
+        if(!enabled_||!ValidKey(key)||format==0||!bytes||length==0||length>kMaxPayload)return false;
+        auto owned=std::make_shared<std::vector<uint8_t>>(length);std::memcpy(owned->data(),bytes,length);
+        std::shared_ptr<const std::vector<uint8_t>> payload=owned;Remember(key,format,payload);
+        Job job{};job.root=root_;job.key=key;job.format=format;job.payload=std::move(payload);
+        const bool queued=Enqueue(std::move(job));timings_.asyncEnqueueMicros.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count()),std::memory_order_relaxed);return queued;
+    }
+    void Invalidate(const Digest& key) const {
+        ForgetMemory(key);
+        Job job{};job.root=root_;job.key=key;job.purge=true;(void)Enqueue(std::move(job));
+    }
 };
 static_assert(sizeof(RecordHeader)==88,"binary cache record header layout");
 } // namespace hs_gl_binary

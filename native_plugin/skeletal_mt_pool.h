@@ -45,6 +45,8 @@ struct MtAnimJob {
     int32_t     playMode  = 0;
     float       time      = 0.0f;
     float       axisX[3]  = { 1.0f, 0.0f, 0.0f };
+    uint32_t    estimatedCost = 1u;
+    uint32_t    boneCountHint = 1u;
     uint32_t    resultIdx = 0u;
 };
 
@@ -107,26 +109,28 @@ public:
                        void* userCtx = nullptr, uint32_t maxWorkersOverride = 0u,
                        uintptr_t workerAffinityMask = 0u) {
         if (started_.load(std::memory_order_acquire)) {
-            return numShards_ > 1u;
+            SetMaxActiveWorkers(maxWorkersOverride > 0u ? maxWorkersOverride : numShards_);
+            return numShards_ > 1u && maxActiveWorkers_.load(std::memory_order_acquire) > 1u;
         }
         AcquireSRWLockExclusive(&wakeLock_);
         if (started_.load(std::memory_order_relaxed)) {
             ReleaseSRWLockExclusive(&wakeLock_);
-            return numShards_ > 1u;
+            SetMaxActiveWorkers(maxWorkersOverride > 0u ? maxWorkersOverride : numShards_);
+            return numShards_ > 1u && maxActiveWorkers_.load(std::memory_order_acquire) > 1u;
         }
         evalFn_  = evalFn;
         resetFn_ = resetFn;
         userCtx_ = userCtx;
 
         uint32_t target = ComputeOptimalShards(logicalCores);
-        if (maxWorkersOverride > 0u) {
-            target = std::min(target, maxWorkersOverride);
-        }
         if (target > kMaxWorkers) target = kMaxWorkers;
         numShards_ = target;
+        maxActiveWorkers_.store(maxWorkersOverride > 0u
+            ? std::min(maxWorkersOverride, numShards_) : numShards_, std::memory_order_release);
 
         if (numShards_ <= 1u || !evalFn_) {
             numShards_ = 1u;
+            maxActiveWorkers_.store(1u, std::memory_order_release);
             started_.store(true, std::memory_order_release);
             ReleaseSRWLockExclusive(&wakeLock_);
             return false;
@@ -155,9 +159,8 @@ public:
                 break;
             }
             SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
-            if (workerAffinityMask != 0u) {
-                SetThreadAffinityMask(h, static_cast<DWORD_PTR>(workerAffinityMask));
-            }
+            workerAffinityOk_[w] = workerAffinityMask == 0u ||
+                SetThreadAffinityMask(h, static_cast<DWORD_PTR>(workerAffinityMask)) != 0u;
             workerThreads_[w] = h;
         }
         if (!allThreadsOk) {
@@ -185,6 +188,7 @@ public:
                 }
             }
             numShards_ = 1u;
+            maxActiveWorkers_.store(1u, std::memory_order_release);
             started_.store(true, std::memory_order_release);
             return false;
         }
@@ -215,6 +219,7 @@ public:
             }
         }
         numShards_         = 1u;
+        maxActiveWorkers_.store(1u, std::memory_order_release);
         lastActiveWorkers_ = 0u;
         inFrame_           = false;
         for (uint32_t bk = 0u; bk < kResultBanks; ++bk) {
@@ -222,10 +227,18 @@ public:
         }
     }
 
-    uint32_t NumShards() const noexcept         { return numShards_; }
+    void SetMaxActiveWorkers(uint32_t workers) noexcept {
+        const uint32_t cap = std::max<uint32_t>(1u, std::min(workers, numShards_));
+        maxActiveWorkers_.store(cap, std::memory_order_release);
+    }
+    uint32_t MaxActiveWorkers() const noexcept { return maxActiveWorkers_.load(std::memory_order_acquire); }
+    uint64_t StageDropCount() const noexcept { return stageDropCount_.load(std::memory_order_relaxed); }
+    bool LastAffinityOk() const noexcept { return lastBreakdown_.affinityOk; }
+
+    uint32_t NumShards() const noexcept         { return MaxActiveWorkers(); }
     uint32_t NumBuckets() const noexcept        { return kVirtualBuckets; }
     uint32_t LastActiveWorkers() const noexcept { return lastActiveWorkers_; }
-    bool     IsActive() const noexcept          { return started_.load(std::memory_order_acquire) && numShards_ > 1u; }
+    bool     IsActive() const noexcept          { return started_.load(std::memory_order_acquire) && numShards_ > 1u && maxActiveWorkers_.load(std::memory_order_acquire) > 1u; }
     bool     HasActiveResults() const noexcept  { return inFrame_; }
     uint64_t TotalHits() const noexcept         { return totalHits_.load(std::memory_order_relaxed); }
     uint64_t PrevBankHits() const noexcept      { return prevBankHits_.load(std::memory_order_relaxed); }
@@ -265,7 +278,7 @@ public:
         const uint32_t tail = stageTail_.load(std::memory_order_relaxed);
         const uint32_t head = stageHead_.load(std::memory_order_acquire);
         if (static_cast<uint32_t>(tail - head) >= kMaxStagedJobs) {
-            // Ring saturated without consumer drain: drop oldest batch safely on consumer side
+            stageDropCount_.fetch_add(1u, std::memory_order_relaxed);
             return;
         }
         stageRing_[tail & kStageRingMask] = job;
@@ -285,6 +298,8 @@ public:
                              uint32_t& outEnts, uint32_t& outBones, uint32_t& outShed) {
         outEnts = 0u; outBones = 0u; outShed = 0u;
         inFrame_ = false;
+        ++dispatchGen_;
+        if (dispatchGen_ == 0u) ++dispatchGen_;
         const int64_t tPrep0 = NowQpcLocal();
         localBatch_.clear();
 
@@ -314,11 +329,18 @@ public:
             }
         }
 
-        ++dispatchGen_;
-        if (dispatchGen_ == 0u) ++dispatchGen_;
-
-        if (numShards_ <= 1u || !evalFn_ || localBatch_.size() < kMinMtJobs) {
+        if (numShards_ <= 1u || maxActiveWorkers_.load(std::memory_order_acquire) <= 1u || !evalFn_ || localBatch_.size() < kMinMtJobs) {
             lastActiveWorkers_ = localBatch_.empty() ? 0u : 1u;
+            lastMaxBucketUs_ = 0.0;
+            const int64_t tDone = NowQpcLocal();
+            lastBreakdown_ = {};
+            lastBreakdown_.prepUs = static_cast<double>(tDone - tPrep0) * qpcToUs_;
+            lastBreakdown_.jobCount = static_cast<uint32_t>(localBatch_.size());
+            lastBreakdown_.activeWorkers = lastActiveWorkers_;
+            lastBreakdown_.epoch = dispatchGen_;
+            lastBreakdown_.stageDropCount = static_cast<uint32_t>(std::min<uint64_t>(StageDropCount(), UINT32_MAX));
+            lastBreakdown_.maxBucketUs = 0.0;
+            lastBreakdown_.affinityOk = true;
             // Keep unconsumed 1-frame carry-over bank reachable when MainThread already
             // pre-staged Frame N+1 during Frame N and RenderThread entered Frame N+1 with
             // an empty/tiny staging queue (eliminates full-scene single-thread fallback!).
@@ -346,6 +368,7 @@ public:
             buckets_[b].shedOut      = 0u;
             buckets_[b].sleepHitsOut = 0u;
             buckets_[b].wakeupsOut   = 0u;
+            buckets_[b].estimatedCost = 0u;
         }
         for (uint32_t i = 0u; i < totalJobs; ++i) {
             MtAnimJob job = localBatch_[i];
@@ -354,6 +377,8 @@ public:
                 job.cmdPtr, job.entityKey, job.animPtr, job.playMode, job.time, nullptr, 0u
             };
             const uint32_t bIdx = BucketForKey(job.entityKey);
+            buckets_[bIdx].estimatedCost += std::max<uint32_t>(1u,
+                std::max(job.estimatedCost, job.boneCountHint));
             buckets_[bIdx].jobs.push_back(job);
         }
 
@@ -376,9 +401,9 @@ public:
         // makespan tail when 12 workers steal across 16 uneven entity buckets.
         for (uint32_t i = 1u; i < activeBucketCount_; ++i) {
             const uint32_t keyB = activeBuckets_[i];
-            const size_t keySz  = buckets_[keyB].jobs.size();
+            const uint64_t keyCost = buckets_[keyB].estimatedCost;
             uint32_t j = i;
-            while (j > 0u && buckets_[activeBuckets_[j - 1u]].jobs.size() < keySz) {
+            while (j > 0u && buckets_[activeBuckets_[j - 1u]].estimatedCost < keyCost) {
                 activeBuckets_[j] = activeBuckets_[j - 1u];
                 --j;
             }
@@ -390,19 +415,21 @@ public:
         uint32_t bucketJobCounts[kVirtualBuckets]{};
         for (uint32_t b = 0u; b < kVirtualBuckets; ++b) bucketJobCounts[b] = static_cast<uint32_t>(buckets_[b].jobs.size());
         lastUsefulWork_ = hs_scheduler::EstimateUsefulWork(bucketJobCounts, kVirtualBuckets);
-        const uint32_t baselineWorkers = ComputeElasticActiveWorkers(totalJobs, numShards_);
-        const bool mtAdmitted = hs_scheduler::ShouldDispatchMt(lastUsefulWork_, numShards_);
+        const uint32_t baselineWorkers = ComputeElasticActiveWorkers(totalJobs, maxActiveWorkers_.load(std::memory_order_acquire));
+        const bool mtAdmitted = hs_scheduler::ShouldDispatchMt(lastUsefulWork_, maxActiveWorkers_.load(std::memory_order_acquire));
         const uint32_t chosenWorkers = !mtAdmitted ? 1u : (adaptiveTieringEnabled_
-            ? tierCtrl_.SelectWorkers(estActiveJobs, numShards_, baselineWorkers)
+            ? tierCtrl_.SelectWorkers(estActiveJobs, maxActiveWorkers_.load(std::memory_order_acquire), baselineWorkers)
             : baselineWorkers);
         const uint32_t wantWorkers = std::min(chosenWorkers, activeBucketCount_);
         lastActiveWorkers_ = wantWorkers;
-        batchNowQpc_       = nowQpc;
-        sampleBucketTiming_ = (dispatchGen_ % 120u) == 0u;
-        if (sampleBucketTiming_) {
-            std::fill(std::begin(lastBucketUs_), std::end(lastBucketUs_), 0.0);
-            lastMaxBucketUs_ = 0.0;
+        bool frameAffinityOk = true;
+        for (uint32_t w = 1u; w < wantWorkers; ++w) {
+            frameAffinityOk = frameAffinityOk && workerAffinityOk_[w];
         }
+        batchNowQpc_       = nowQpc;
+        sampleBucketTiming_ = true;
+        std::fill(std::begin(lastBucketUs_), std::end(lastBucketUs_), 0.0);
+        lastMaxBucketUs_ = 0.0;
 
         const int64_t tDisp0 = NowQpcLocal();
         int64_t tExec0 = tDisp0;
@@ -519,6 +546,9 @@ public:
         lastBreakdown_.jobCount      = totalJobs;
         lastBreakdown_.activeWorkers = wantWorkers;
         lastBreakdown_.epoch         = dispatchGen_;
+        lastBreakdown_.maxBucketUs   = lastMaxBucketUs_;
+        lastBreakdown_.stageDropCount = static_cast<uint32_t>(std::min<uint64_t>(StageDropCount(), UINT32_MAX));
+        lastBreakdown_.affinityOk    = frameAffinityOk;
         if (adaptiveTieringEnabled_) {
             hs_scheduler::StageBreakdownUs sampleBd = lastBreakdown_;
             if (sleepCacheEnabled_ && sampleBd.jobCount > frameSleepHits) {
@@ -615,6 +645,7 @@ private:
         uint32_t                  sleepHitsOut = 0u;
         uint32_t                  wakeupsOut   = 0u;
         uint32_t                  bucketIndex  = 0u;
+        uint64_t                  estimatedCost = 0u;
         double                    lastRunUs    = 0.0;
     };
 
@@ -847,6 +878,7 @@ private:
     std::atomic<uint32_t>   activeWorkersWanted_{0u};
     std::atomic<uint64_t>   totalHits_{0u};
     std::atomic<uint64_t>   prevBankHits_{0u};
+    std::atomic<uint64_t>   stageDropCount_{0u};
 
     // Cache-line isolated hot synchronization counters (0 false sharing!)
     CacheLineAtomicU32      batchGen_{};
@@ -859,6 +891,8 @@ private:
     std::unique_ptr<MtAnimJob[]>      stageRing_;
 
     uint32_t                numShards_         = 1u;
+    std::atomic<uint32_t>   maxActiveWorkers_{1u};
+    bool                    workerAffinityOk_[kMaxWorkers]{};
     uint32_t                lastActiveWorkers_ = 0u;
     uint32_t                activeBucketCount_ = 0u;
     uint32_t                activeBuckets_[kVirtualBuckets]{};
