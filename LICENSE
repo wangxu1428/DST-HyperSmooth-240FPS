@@ -1,0 +1,42 @@
+DST HyperSmooth 240FPS & DST HyperCore Server — Freeware Non-Commercial License (All Rights Reserved)
+Copyright (c) 2026 Hakimi Tech Lab (wangxu1428). All Rights Reserved.
+Official Release Portal: https://github.com/wangxu1428/DST-HyperSmooth-240FPS
+
+================================================================================
+1. GRANT OF FREE PERSONAL & NON-COMMERCIAL USE
+================================================================================
+Permission is hereby granted, free of charge, to any individual or community
+server administrator to download, install, and run the official unmodified
+release artifacts published on this repository's GitHub Releases page for
+personal or non-commercial Don't Starve Together (DST) gameplay.
+
+================================================================================
+2. STRICT PROHIBITIONS (ALL COMMERCIAL USE, RESALE & REBRANDING PROHIBITED)
+================================================================================
+Without prior explicit written authorization from the Copyright Holder, you may
+NOT:
+  (a) Sell, rent, license, bundle for a fee, or monetize this software or any
+      derivative/modified version in any form (including paid mod packs, paid
+      boost services, or paid server panels).
+  (b) Reverse-engineer, decompile, disassemble, deobfuscate, dump, or extract
+      protected/embedded code from the official release artifacts (including
+      dinput8.dll, iphlpapi.dll, libhypercore.so, or sealed modmain.lua).
+  (c) Remove, obscure, or alter any copyright notice, author attribution
+      ("Hakimi Tech Lab"), verification banner, or official repository link.
+  (d) Redistribute modified, rebranded, or repackaged versions of this software.
+
+================================================================================
+3. DISCLAIMER & NO SUPPORT FOR UNOFFICIAL / MODIFIED BUILDS
+================================================================================
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND. THE AUTHOR
+PROVIDES ZERO TECHNICAL SUPPORT AND ACCEPTS ZERO LIABILITY FOR ANY CRASHES,
+SAVE CORRUPTION, DESYNCS, OR PERFORMANCE REGRESSIONS CAUSED BY UNOFFICIAL,
+REPACKAGED, OR THIRD-PARTY MODIFIED COPIES. If you paid for this software or
+obtained a modified build, contact your distributor — you were scammed.
+
+================================================================================
+4. THIRD-PARTY OPEN-SOURCE COMPONENT NOTICES
+================================================================================
+Release builds incorporate open-source libraries under their respective MIT
+licenses (including LuaJIT 2.1, StarveJIT, mimalloc v2.1.7, and libdeflate
+v1.23). See THIRD_PARTY_NOTICES.md for the full third-party attribution ledger.
