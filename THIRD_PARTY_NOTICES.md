@@ -1,57 +1,59 @@
 # Third-Party Notices, Licensing & Asset Provenance Ledger
 # 第三方依赖、开源适配与资源授权台账
 
-This document records the exact licensing, copyright holders, integration scope, and origin of every third-party library, open-source algorithm reference, generated binary asset, and runtime game resource used by **DST HyperSmooth 240FPS & Visual Studio** (licensed under the MIT License; see [LICENSE](LICENSE)).
+This document records the licensing, copyright holders, integration scope, and origin of every third-party open-source library, algorithm reference, generated asset, and runtime game resource referenced by official releases of **DST HyperSmooth 240FPS (Client)** and **DST HyperCore Server (Server)** (distributed under **Freeware Non-Commercial · All Rights Reserved**; see [LICENSE](LICENSE)).
 
-本文档记录 **DST HyperSmooth 240FPS & Visual Studio**（本项目遵循 MIT 许可证，详见 [LICENSE](LICENSE)）所涉及的全部第三方依赖库、开源算法参考、仓库生成素材与游戏运行时资源的精确许可证、版权方、引用范围与隔离边界。
+本文档记录 **DST HyperSmooth 240FPS（客户端）** 与 **DST HyperCore Server（服务端）** 官方发行版（本项目遵循 **Freeware Non-Commercial · 免费非商用 · 保留所有权利**，详见 [LICENSE](LICENSE)）所涉及的全部第三方开源依赖库、开源算法参考、工程生成资产与游戏运行时资源的精确许可证、版权方、引用范围与隔离边界。
 
 ---
 
 ## 1. Statically Linked C/C++ Third-Party Libraries / 静态链接 C/C++ 第三方依赖库
 
-| Library / 库名 | Version / 版本 | Copyright Holder / 版权方 | License / 许可证 | Upstream License & Local Build Path / 上游协议与本地构建目录 | Usage Scope / 使用范围 |
+| Library / 库名 | Version / 版本 | Copyright Holder / 版权方 | License / 许可证 | Upstream License / 上游协议 | Usage Scope / 使用范围 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **libdeflate** | v1.23 | Copyright 2016 Eric Biggers; Copyright 2024 Google LLC | **MIT License** | [Upstream `COPYING`](https://github.com/ebiggers/libdeflate/blob/master/COPYING) (local build: `third_party/libdeflate-1.23/COPYING`) | Statically compiled into `dinput8.dll` for SIMD-accelerated ZIP/zlib decompression (`unzReadCurrentFile`, `uncompress`) and save compression (`compress2`, `klei_save_codec.h`). |
-| **mimalloc** | v2.1.7 | Copyright (c) 2018-2021 Microsoft Corporation, Daan Leijen | **MIT License** | [Upstream `LICENSE`](https://github.com/microsoft/mimalloc/blob/master/LICENSE) (local build: `third_party/mimalloc-2.1.7/LICENSE`) | Statically compiled into `dinput8.dll` as an opt-in hermetic lockless heap allocator for the DST Lua 5.1 VM (`lua_newstate`); auto-yields when `DontStarveLuaJIT2` is detected. |
+| **libdeflate** | v1.23 | Copyright 2016 Eric Biggers; Copyright 2024 Google LLC | **MIT License** | [Upstream `COPYING`](https://github.com/ebiggers/libdeflate/blob/master/COPYING) | Statically compiled into client `dinput8.dll` and server `iphlpapi.dll` / `libhypercore.so` for SIMD-accelerated ZIP/zlib decompression and save compression. |
+| **mimalloc** | v2.1.7 | Copyright (c) 2018-2024 Microsoft Corporation, Daan Leijen | **MIT License** | [Upstream `LICENSE`](https://github.com/microsoft/mimalloc/blob/master/LICENSE) | Statically compiled as an opt-in lockless heap allocator for the DST Lua VM; automatically yields when external `DontStarveLuaJIT2` is detected. |
+| **LuaJIT** | 2.1 | Copyright (C) 2005-2025 Mike Pall | **MIT License** | [Upstream `COPYRIGHT`](https://github.com/LuaJIT/LuaJIT/blob/v2.1/COPYRIGHT) | Statically linked inside HyperCore Server v2.0+ native engine for high-performance Lua 5.1 JIT execution. |
+| **StarveJIT** | — | StarveJIT Contributors | **MIT License** | MIT License (preserved in upstream distribution) | LuaJIT-based DST VM adaptation layer used by HyperCore Server v2.0+. |
 
 ---
 
-## 2. Third-Party Open-Source Code & Design Adaptations / 第三方开源代码与设计适配
+## 2. Third-Party Open-Source Design & Algorithm Adaptations / 第三方开源设计与算法适配
 
 | Upstream Project / 上游项目 | Copyright Holder / 版权方 | License / 许可证 | Upstream URL / 上游地址 | Exact Scope & Boundary / 精确引用范围与边界 |
 | :--- | :--- | :--- | :--- | :--- |
-| **DST-BCAS-Studio** | Copyright 2026 Nanmianyi (楠眠已) | **MIT License** | https://github.com/Nanmianyi/DST-BCAS-Studio | 1. **Post-process shader formulas** in [`tools/build_shaders.py`](tools/build_shaders.py): YCoCg Bilateral Adaptive Sharpening (BCAS), asymmetric ink deconvolution, AURA anti-overshoot envelope, cinematic ACES grading layout, and identity-LUT ColourCube scaling.<br>2. **Legacy v2.8.0 Bloom blue-channel shadow separation (`Contract v17`)** in [`tools/build_shaders.py`](tools/build_shaders.py) and [`native_plugin/dinput8.cpp`](native_plugin/dinput8.cpp): originally adapted in v2.8.0 and superseded in upcoming v2.9.x by this project's independent native C++ World-Space Orthographic ShadowMask FBO (`native_plugin/world_shadow_engine.h`, upcoming v2.9.x); retained solely as a fail-closed fallback if FBO initialization fails.<br>3. **Runtime Coexistence**: [`workshop_mod/dst_smooth_highfps/modmain.lua`](workshop_mod/dst_smooth_highfps/modmain.lua) (`IsExternalBcasActive()`) detects standalone `DST-BCAS-Studio` and automatically yields post-processing to avoid conflicts. |
-| **DST-KeyBind-UI** | rtk0c / liolok | **MIT License** | https://github.com/liolok/DST-KeyBind-UI<br>https://github.com/rtk0c/dont-starve-mods/tree/master/KeybindMagic | Interaction design inspiration for the click-to-record hotkey widgets in [`workshop_mod/dst_smooth_highfps/keybind.lua`](workshop_mod/dst_smooth_highfps/keybind.lua) (Mod Config & `ESC -> Settings -> Controls`), independently re-implemented and uniquely namespaced for conflict-free coexistence with upstream keybind mods. |
+| **DST-BCAS-Studio** | Copyright 2026 Nanmianyi (楠眠已) | **MIT License** | https://github.com/Nanmianyi/DST-BCAS-Studio | 1. **Post-process shader formulas** (HyperSmooth Pro): YCoCg Bilateral Adaptive Sharpening (BCAS), asymmetric ink deconvolution, AURA anti-overshoot envelope, cinematic ACES grading layout, and identity-LUT ColourCube scaling.<br>2. **Legacy v2.8.0 Bloom blue-channel shadow separation**: retained strictly as a fail-closed fallback behind the native C++ World-Space Orthographic ShadowMask FBO.<br>3. **Runtime Coexistence**: automatically detects standalone `DST-BCAS-Studio` and yields post-processing to avoid conflicts. |
+| **DST-KeyBind-UI** | rtk0c / liolok | **MIT License** | https://github.com/liolok/DST-KeyBind-UI<br>https://github.com/rtk0c/dont-starve-mods/tree/master/KeybindMagic | Interaction design inspiration for the click-to-record hotkey widgets in client Mod Config and `ESC -> Settings -> Controls`, independently re-implemented and uniquely namespaced for conflict-free coexistence. |
 
 ---
 
-## 3. Repository-Generated Assets & Shaders / 仓库源码独立生成的资产与着色器
+## 3. Project-Generated Assets & Shaders / 原创工程生成的资产与着色器
 
-All packaged `.tex`, `.xml`, `.ksh`, and lookup-table assets distributed with this mod are **100% deterministically generated from source scripts inside this repository** — zero third-party textures, sprites, or precompiled binaries are copied or redistributed:
+All packaged `.tex`, `.xml`, `.ksh`, and noise lookup-table assets distributed in official releases are **100% deterministically generated from the author's private build pipeline** — zero third-party textures, sprites, or unattributed binaries are copied or redistributed:
 
-本模组打包分发的全部 `.tex`、`.xml`、`.ksh` 及噪声查找表均由**本仓库内源码脚本 100% 确定性生成**，不包含任何第三方贴图、美术素材或来源不明的二进制文件：
+官方发行包内的全部 `.tex`、`.xml`、`.ksh` 及噪声查找表均由作者私有构建管线 **100% 确定性生成**，不包含任何第三方贴图、美术素材或来源不明的二进制文件：
 
-| Artifact / 产物 | Generator Source / 生成脚本与源码 | License / 许可归属 |
+| Artifact / 产物 | Origin / 来源说明 | License / 许可归属 |
 | :--- | :--- | :--- |
-| `workshop_mod/dst_smooth_highfps/shaders/hs_kawase_down.ksh`<br>`workshop_mod/dst_smooth_highfps/shaders/hs_kawase_up.ksh`<br>`workshop_mod/dst_smooth_highfps/shaders/hs_postprocess_bloom.ksh`<br>`workshop_mod/dst_smooth_highfps/shaders/hs_visual_final.ksh` | [`tools/build_shaders.py`](tools/build_shaders.py) | Project MIT + MIT notices in Section 2 |
-| `workshop_mod/dst_smooth_highfps/images/hs_cloud_shade.tex` *(upcoming v2.9.x)* | `tools/build_cloud_tex.py` *(upcoming v2.9.x, procedural multi-octave noise in Klei KTEX DXT5 format)* | Project MIT (100% original procedural asset) |
-| `workshop_mod/dst_smooth_highfps/modicon.tex`<br>`workshop_mod/dst_smooth_highfps/modicon.xml`<br>`workshop_preview.png` | [`tools/build_modicon.py`](tools/build_modicon.py) | Project MIT (original cover asset) |
-| `native_plugin/blue_noise_64.h` *(upcoming v2.9.x)* | Precomputed 64×64 Toroidal Void-and-Cluster Blue Noise table (Ulichney 1993 algorithm) | Project MIT (mathematical lookup table) |
-| `sdk/example_hs_crt_vintage/shaders/hs_ext_vintage_crt.ksh` | [`tools/hs_pack_shader.py`](tools/hs_pack_shader.py) + [`sdk/example_hs_crt_vintage/src/vintage_crt.frag`](sdk/example_hs_crt_vintage/src/vintage_crt.frag) | Project MIT (SDK sample shader) |
+| `hs_kawase_down.ksh` / `hs_kawase_up.ksh`<br>`hs_postprocess_bloom.ksh` / `hs_visual_final.ksh` | Deterministically compiled by the project shader build pipeline | Freeware Non-Commercial ([LICENSE](LICENSE)) + MIT shader notices in Section 2 |
+| `hs_cloud_shade.tex` | Procedural multi-octave noise in Klei KTEX DXT5 format | Freeware Non-Commercial ([LICENSE](LICENSE), 100% original procedural asset) |
+| `modicon.tex` / `modicon.xml` / `workshop_preview.png` | Original generated mod icon and cover art | Freeware Non-Commercial ([LICENSE](LICENSE), original cover asset) |
+| 64×64 Blue Noise LUT | Precomputed Toroidal Void-and-Cluster Blue Noise table (Ulichney 1993) | Freeware Non-Commercial ([LICENSE](LICENSE), mathematical lookup table) |
 
 ---
 
 ## 4. Don't Starve Together Runtime Game Assets / 《饥荒联机版》官方运行时资源边界
 
-Certain client-side Lua modules (such as [`workshop_mod/dst_smooth_highfps/hs_panel.lua`](workshop_mod/dst_smooth_highfps/hs_panel.lua), [`keybind.lua`](workshop_mod/dst_smooth_highfps/keybind.lua), and upcoming v2.9.x `hs_vollight.lua` / `hs_vfx.lua`) reference built-in Klei game asset paths (e.g., `anim/lightrays.zip`, `images/tree.tex`, `images/global.xml`, `images/global_redux.xml`, `fx/*.tex`) strictly at runtime inside the player's own local copy of *Don't Starve Together*.
+Client-side Lua modules reference built-in Klei game asset paths (e.g., `anim/lightrays.zip`, `images/tree.tex`, `images/global.xml`, `images/global_redux.xml`, `fx/*.tex`) strictly at runtime inside the player's own local copy of *Don't Starve Together*.
 
 - **Zero redistribution**: No Klei Entertainment copyrighted textures, animations, audio, or script archives are bundled inside this repository or its releases.
 - All Klei asset paths remain the property of Klei Entertainment Inc. and are invoked solely through official *Don't Starve Together* modding APIs.
 
 ---
 
-## 5. Related Provenance Documents / 关联溯源文档
+## 5. Official Portal Links / 官方门户链接
 
-- Full Technical Provenance, Literature Mapping & Independent Evolution Record (Chinese): [`docs/PROVENANCE_AND_ARCHITECTURE.md`](docs/PROVENANCE_AND_ARCHITECTURE.md)
-- Full Technical Provenance, Literature Mapping & Independent Evolution Record (English): [`docs/PROVENANCE_AND_ARCHITECTURE_EN.md`](docs/PROVENANCE_AND_ARCHITECTURE_EN.md)
-- Root License: [`LICENSE`](LICENSE)
+- Project License / 项目许可协议：[`LICENSE`](LICENSE)
+- Chinese Portal Guide / 中文主页：[`README.md`](README.md)
+- English Portal Guide / 英文主页：[`README_EN.md`](README_EN.md)
+- Official Free Downloads / 官方免费下载：[GitHub Releases](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases)

@@ -2,72 +2,115 @@
   <a href="README.md">简体中文</a> | <strong>English</strong>
 </p>
 
-# DST HyperSmooth — Pure FPS & Motion Engine (Standard Pure Edition)
+<h1 align="center">DST HyperSmooth &amp; HyperCore — Official Free Release Portal</h1>
 
-> **In plain English**: Unlocks *Don't Starve Together* past 60 FPS and makes animations, movement, and input feel silky smooth.  
-> **This branch (`main`) is the Standard Pure Edition**: **100% stock DST visuals** — zero shader, lighting, or graphics hooks for rock-solid compatibility on every PC and laptop.  
-> **Looking for the latest v3.0.0 Studio Edition (Lag-Comp-OFF smooth walking, character & camera damping, 8 optional hand-painted presets, and the ready-to-use snapshot zip)?** Switch to 👉 **[`studio-edition`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/tree/studio-edition)**!
+<p align="center">
+  <strong>Official free distribution portal for DST HyperSmooth 240FPS (Client) &amp; DST HyperCore Server (Dedicated Server)</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases"><img src="https://img.shields.io/badge/Releases-Free%20Official%20Downloads-2ea44f?style=flat-square" alt="Releases" /></a>
+  <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=3843218492"><img src="https://img.shields.io/badge/Steam%20Workshop-3843218492-1b2838?style=flat-square" alt="Steam Workshop" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Freeware%20Non--Commercial-orange?style=flat-square" alt="License" /></a>
+  <img src="https://img.shields.io/badge/QQ%20Group-978808336-12b7f5?style=flat-square" alt="QQ Group" />
+</p>
+
+<p align="center">
+  <a href="#editions-and-downloads">Editions &amp; Downloads</a> ·
+  <a href="#quick-setup">Quick Setup</a> ·
+  <a href="#console-commands">Console Commands</a> ·
+  <a href="#faq">FAQ</a> ·
+  <a href="THIRD_PARTY_NOTICES.md">Third-Party Notices</a> ·
+  <a href="LICENSE">License</a> ·
+  <a href="https://github.com/wangxu1428/DST-HyperSmooth-240FPS/issues">Issues</a>
+</p>
+
+<p align="center">
+  <img src="workshop_preview.png" width="640" alt="DST HyperSmooth 240FPS Preview" />
+</p>
+
+> [!IMPORTANT]
+> - **Permanently Free & Official Portal**: This repository is the official free release portal and issue tracker for **DST HyperSmooth 240FPS (Client)** and **DST HyperCore Server (Dedicated Server)**. Core source code is maintained privately; all official binary releases and DNH auto-update assets remain permanently FREE on **[Releases](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases)**.
+> - **Anti-Resale & Support Disclaimer**: Licensed under [Freeware Non-Commercial (All Rights Reserved)](LICENSE). Commercial resale, paid bundling, removing/altering author attribution (`Hakimi Tech Lab`), reverse-engineering protected release artifacts, and redistributing modified copies are strictly prohibited. If you paid for this software, you were scammed. The author provides **zero support** for unofficial or third-party modified builds.
 
 ---
 
-## Which Edition Should I Pick? (3 Branches)
+## Editions and Downloads
 
-| Edition | Branch | Best For | Summary |
+All official releases and pre-releases are distributed directly on **[GitHub Releases](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases)**:
+
+| Edition | Best For | Highlights | Official Download |
 | :--- | :--- | :--- | :--- |
-| **Standard Pure Edition (You are here)** | **`main`** | Players who **only want smooth high FPS with zero visual changes** | Zero shader/graphics hooks, stock DST rendering, maximum compatibility |
-| **Visual Studio Edition (Latest Snapshot)** | 👉 [`studio-edition`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/tree/studio-edition) | Players who want **v3.0.0 Lag-Comp-OFF walk fix + silky damping + optional 8 hand-painted presets & real shadows** | Starts 100% vanilla by default; includes ready-to-download test snapshot & roadmap |
-| **Dedicated Server Edition** | 👉 [`server-hypercore`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/tree/server-hypercore) | **Server hosts** running mega-base worlds | Dedicated server speedup & optional true 60Hz multiplayer support |
+| **HyperSmooth Standard Pure (Client)** | Players who want 120/144/240Hz smooth FPS with **100% stock DST visuals** | Zero shader/graphics hooks, maximum GPU compatibility, 2.5× faster loading, Lag-Comp-OFF walk fix & dual damping | 👉 [`v2.9.10-pure`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/v2.9.10-pure) · [Workshop `3843218492`](https://steamcommunity.com/sharedfiles/filedetails/?id=3843218492) |
+| **HyperSmooth Pro (Client)** | Players who want high FPS + **optional 8 hand-painted visual presets & real shadows** | Starts 100% vanilla by default; toggle presets live in-game; includes Lag-Comp-OFF walk fix & dual damping | 👉 [`v3.0.0-pro`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/v3.0.0-pro) |
+| **DST HyperCore Server (Dedicated Server)** | Server hosts running mega-base worlds | Native C++ dedicated server acceleration (Windows `iphlpapi.dll` / Linux `libhypercore.so`), zero save lock-in, optional true 60Hz | 👉 [`server-v1.6.0-beta6`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/server-v1.6.0-beta6) · [All Releases](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases) |
+| **DNH Native Host Manager** | Players/hosts who want automatic DLL updates | Auto-fetches official native DLL updates from GitHub Releases via mod metadata | 👉 [`dnh-v1.2.1`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/dnh-v1.2.1) |
+
+> [!WARNING]
+> **Avoid Conflicts**: Do **NOT** enable both **Standard Pure Edition (`3843218492`)** and **HyperSmooth Pro** at the same time — pick one edition and use its matching `bin64/dinput8.dll`.
 
 ---
 
-## What the Standard Pure Edition Does
+## Key Highlights
 
-1. **Unlocks 60 FPS & Auto-Matches Your Monitor**
-   - Smooths 2D character animations, ground shadows, dynamic lights, particles, camera motion, and menus up to 120 / 144 / 165 / 240+ FPS.
-2. **Zero Visual or Shader Hooks**
-   - Keeps 100% stock DST rendering so you never hit GPU-specific black boxes, missing sprites, or lighting conflicts.
-3. **Snappier Input & Faster Loads**
-   - Reduces frame queue delay, prevents missed fast clicks, speeds up world loading & cave transitions, and trims unnecessary UI hitching.
-4. **Built-In Quality-of-Life Helpers**
-   - Smart CJK IME shield (stops IME from stealing WASD while fighting), optional dual-monitor cursor lock (`c_hsclip()`), and a mod lag finder (`c_hsprof()`).
+### Client — DST HyperSmooth 240FPS
+1. **Unlocks 60 FPS & Matches Your Monitor**: Smooths 2D skeletal animations, ground shadows, dynamic lights, particles, camera motion, and menus up to 120 / 144 / 165 / 240+ FPS.
+2. **Snappier Input & 2.5× Faster Loads**: Reduces frame queue delay, smooths Lag-Comp-OFF movement with walk/camera damping, and accelerates world & cave loading.
+3. **Built-In QoL Helpers**: Smart CJK IME shield while fighting, optional dual-monitor cursor lock (`c_hsclip()`), and mod lag profiler (`c_hsprof()`).
+
+### Dedicated Server — DST HyperCore Server
+1. **Zero Client Requirements & Zero Save Lock-In**: Standard `30Hz` mode works with 100% vanilla clients; uninstall anytime and load saves normally on stock DST servers.
+2. **Native C++ Acceleration**: Integrates lockless `mimalloc`, Anti-STW incremental GC shield, fast spatial queries, SIMD `libdeflate` fast-load, and async atomic save commits (with embedded LuaJIT `v2.0` coming next).
 
 ---
 
 ## Quick Setup
 
-1. **Install Client Mod**: Subscribe to **DST HyperSmooth — Pure FPS & Motion Engine** on Steam Workshop (or copy `workshop_mod/dst_smooth_highfps/` into `<DST>/mods/dst_smooth_highfps/`).
-2. **Install `bin64/dinput8.dll`** *(Steam Workshop does not ship native DLLs)*:
-   - Grab the Pure release zip from [Releases](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases) (or via DNH auto-update), close DST, and run the one-click installer (or drop `dinput8.dll` into `<Don't Starve Together>/bin64/`).
-3. Change target FPS anytime in **`ESC → Settings → Graphics → Refresh Rate`**.
-4. **To uninstall**: Delete `bin64/dinput8.dll` and disable the mod — your saves are never touched.
+### Client Setup (Pure / Pro)
+1. Download your chosen edition zip from **[GitHub Releases](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases)** and extract it completely *(Standard Pure users may also subscribe on [Steam Workshop `3843218492`](https://steamcommunity.com/sharedfiles/filedetails/?id=3843218492) and install `dinput8.dll` from Releases or DNH)*.
+2. **Close DST completely** and run the bundled one-click installer (or drop `dinput8.dll` into `<Don't Starve Together>/bin64/` alongside `dontstarve_steam_x64.exe`).
+3. Enable only your chosen edition in **Mods → Client Mods**, then adjust target FPS anytime in **`ESC → Settings → Graphics → Refresh Rate`**.
+
+### Server Setup (HyperCore Server)
+1. Download the server release archive for Windows or Linux x86_64 from **[GitHub Releases](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases)**.
+2. Install the bundled server mod into your dedicated server `mods/` folder, place `bin64/iphlpapi.dll` (Windows) or `bin64/libhypercore.so` (Linux) + `dst_hypercore.ini` into `bin64/`, and start your server with the included guide/script.
+
+### Clean Uninstall
+- **Client**: Delete `bin64/dinput8.dll` (or run the uninstaller) and disable the mod — your saves are never touched.
+- **Server**: Remove `bin64/iphlpapi.dll` (or `LD_PRELOAD` / `libhypercore.so`) and disable the server mod.
 
 ---
 
-## Handy In-Game Console Commands (`~`)
+## Console Commands
 
-| Command | What it does |
+> Press `~` in-game to open the console:
+
+| Command | What It Does |
 | :--- | :--- |
-| `c_hshud("simple" \| "detail" \| "off")` | Switch top-right FPS/latency bar (`simple` / `detail` / `off`) |
+| `c_hshud("simple" \| "detail" \| "off")` | Switch top-right FPS/latency HUD (`simple` / `detail` / `off`) |
 | `c_hshud("en" \| "zh")` | Switch UI language live without restarting |
 | `c_hsopt("walkdamp" \| "camdamp" \| "predlead", 0..1.5)` | Live-tune walk damping, camera damping, or Lag-Comp-OFF lead (`1` default, `0` off) |
-| `c_hs60()` | Toggle 60Hz / 30Hz in solo No-Caves local worlds (disabled on public servers) |
+| `c_hs60()` | Toggle 60Hz / 30Hz in solo No-Caves local worlds (auto-disabled on public servers) |
 | `c_hsclip()` | Toggle dual-monitor cursor lock |
 | `c_hsprof()` | Check which mod is causing FPS drops |
 | `c_hslatency()` | Print input latency & network diagnostics |
 
 ---
 
-## Developer & Open-Source Links
+## FAQ
 
-- **Source & Build**: Native C++ engine in `native_plugin/` (Zig 0.14 via `tools/build_native.ps1`); client mod in `workshop_mod/dst_smooth_highfps/`.
-- **Latest Updates & Roadmap**: See the [`studio-edition` branch](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/tree/studio-edition) ([English Changelog & Roadmap](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/blob/studio-edition/CHANGELOG_AND_ROADMAP_EN.md)) and the long-term blueprint [`docs/V4_0_ARCHITECTURE_ROADMAP.md`](docs/V4_0_ARCHITECTURE_ROADMAP.md).
-- **Provenance & Licensing**: [`docs/PROVENANCE_AND_ARCHITECTURE_EN.md`](docs/PROVENANCE_AND_ARCHITECTURE_EN.md) ([简体中文](docs/PROVENANCE_AND_ARCHITECTURE.md)) | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | [`LICENSE`](LICENSE)
-
+- **Is this safe on official/public servers?**  
+  Yes. Client editions only improve frame pacing, smoothness, and input responsiveness without altering gameplay rules or stats.
+- **Compatible with `DontStarveLuaJIT2` (Workshop `3444078585`)?**  
+  Yes — external LuaJIT detection and safe automatic fallback are built in.
+- **Why are the source branches no longer hosted publicly here?**  
+  To prevent unauthorized commercial repackaging, AI-assisted rebranding, and blame-shifting onto the author, core source code moved to private repositories. Official releases and DNH auto-updates remain **permanently free** right here.
+- **Where do I report bugs?**  
+  Open an issue on **[GitHub Issues](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/issues)** or join QQ Group **`978808336`**, including your official release version and log file.
 
 ---
 
-## Important Notice: Official Free Release Portal, Anti-Resale & Support Disclaimer
+## Licensing & Third-Party Notices
 
-- **Free & Official Release Portal**: This repository serves as the official free release portal and issue tracker for **DST HyperSmooth 240FPS (Client)** and **DST HyperCore Server (Server)**. Core source code is maintained privately; all official binary releases and DNH auto-update assets remain permanently FREE on the **[Releases](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases)** page.
-- **License ([LICENSE](LICENSE))**: Distributed under **Freeware Non-Commercial (All Rights Reserved)**. Commercial resale, paid bundling, removing/altering author attribution (`Hakimi Tech Lab`), reverse-engineering protected release artifacts, and redistributing modified copies are strictly prohibited. If you paid for this software, you were scammed.
-- **No Support for Unofficial / Modified Builds**: Official releases verify integrity; tampered or rebranded copies are refused by the native engine. The author provides **zero support** for any issues caused by unofficial or third-party modified copies.
+- **Project License**: [LICENSE](LICENSE) (Freeware Non-Commercial · All Rights Reserved · Copyright © 2026 Hakimi Tech Lab)
+- **Third-Party Open-Source Notices**: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (`libdeflate v1.23`, `mimalloc v2.1.7`, `LuaJIT 2.1`, `StarveJIT`, `DST-BCAS-Studio`, and `DST-KeyBind-UI`, each under its respective MIT License)
