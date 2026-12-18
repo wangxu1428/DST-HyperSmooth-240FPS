@@ -43,10 +43,11 @@
 | 产品线 | 适用人群 | 核心特点 | 官方下载入口 |
 | :--- | :--- | :--- | :--- |
 | **HyperSmooth 标准纯净版（客户端）** | 只想要 120/144/240Hz 高帧流畅、**100% 不改任何游戏画面**的玩家 | 零光影/着色器钩子、全显卡最稳兼容、2.5× 极速加载、关预测防卡顿与双阻尼手感 | 👉 [`v2.9.11-pure` 下载](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/v2.9.11-pure) · [工坊 `3843218492`](https://steamcommunity.com/sharedfiles/filedetails/?id=3843218492) |
-| **HyperSmooth Pro 光影专业版（客户端）** | 想要高帧丝滑 + **可选 8 套手绘画风与真实阴影**的玩家 | 进图默认原版画风可随时热切、4 语言自动识别、双版本冲突自检 | 👉 [`v3.1.2-pro` 下载](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/v3.1.2-pro) · [工坊 `3852303403`](https://steamcommunity.com/sharedfiles/filedetails/?id=3852303403) |
-| **DST HyperCore Server v2.0 JIT（专服封印版）** | 自己开联机专服 / 租服务器跑千人大基地的服主 | Windows x64 原生 C++ + 内嵌 LuaJIT 2.1 加速引擎（4,662 实体实测 3.8×–4.4× 提速）、零存档锁死、内嵌加密核心正版校验 | 👉 [`server-v2.0.0-beta1` 下载](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/server-v2.0.0-beta1) · [工坊 `3843479810`](https://steamcommunity.com/sharedfiles/filedetails/?id=3843479810) |
+| **HyperSmooth Pro 光影专业版（客户端，公测 / Pre-release）** | 想要高帧丝滑 + **可选 8 套手绘画风与真实阴影**的玩家 | 进图默认原版画风可随时热切、4 语言自动识别、双版本冲突自检 | 👉 [`v3.1.2-pro` 下载](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/v3.1.2-pro) · [工坊 `3852303403`](https://steamcommunity.com/sharedfiles/filedetails/?id=3852303403) |
+| **DST HyperCore Server v2.0 JIT（专服封印版，公测 / Pre-release）** | 自己开联机专服 / 租服务器跑千人大基地的服主 | Windows x64 原生 C++ + 内嵌 LuaJIT 2.1 加速引擎（4,662 实体实测 3.8×–4.4× 提速）、零存档锁死、内嵌加密核心正版校验 | 👉 [`server-v2.0.0-beta1` 下载](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/server-v2.0.0-beta1) · [工坊 `3843479810`](https://steamcommunity.com/sharedfiles/filedetails/?id=3843479810) |
 | **DNH 原生补丁管理器（伴侣工具）** | 希望自动同步更新客户端/服务端原生 DLL 的玩家与服主 | 配合工坊伴侣自动拉取本仓库 Releases 的官方原生 DLL，带备份回滚 | 👉 [`dnh-v1.2.2` 下载](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/dnh-v1.2.2) · [工坊 `3846096084`](https://steamcommunity.com/sharedfiles/filedetails/?id=3846096084) |
 
+> 通道说明：Releases 页的 Latest 仅指标准纯净版通道；v2.9.11-pure 附带的旧专服包 v1.6.0-beta6 与 server-v2.0.0-beta1 是两个通道，服主请按需下载。
 > [!WARNING]
 > **防冲突提醒**：客户端 **「标准纯净版（`3843218492`）」** 与 **「HyperSmooth Pro 专业版（`3852303403`）」** 二选一启用，**切勿同时勾选**；放入 `bin64/dinput8.dll` 时请确保与所选版本配套。
 
