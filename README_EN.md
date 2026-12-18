@@ -43,9 +43,9 @@ All official releases and pre-releases are distributed on **[GitHub Releases](ht
 | Edition | Best For | Highlights | Official Download |
 | :--- | :--- | :--- | :--- |
 | **HyperSmooth Standard Pure (Client)** | Players who want 120/144/240Hz smooth FPS with **100% stock DST visuals** | Zero shader/graphics hooks, maximum GPU compatibility, 2.5× fast load, Lag-Comp-OFF walk fix & dual damping | 👉 [`v2.9.11-pure`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/v2.9.11-pure) · [Workshop `3843218492`](https://steamcommunity.com/sharedfiles/filedetails/?id=3843218492) |
-| **HyperSmooth Pro (Client)** | Players who want high FPS + **optional 8 hand-painted presets & real shadows** | Starts 100% vanilla by default; live preset switching, 4-language UI, built-in edition conflict guard | 👉 [`v3.0.1-pro`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/v3.0.1-pro) · [Workshop `3852303403`](https://steamcommunity.com/sharedfiles/filedetails/?id=3852303403) |
+| **HyperSmooth Pro (Client)** | Players who want high FPS + **optional 8 hand-painted presets & real shadows** | Starts 100% vanilla by default; live preset switching, 4-language UI, built-in edition conflict guard | 👉 [`v3.1.2-pro`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/v3.1.2-pro) · [Workshop `3852303403`](https://steamcommunity.com/sharedfiles/filedetails/?id=3852303403) |
 | **DST HyperCore Server v2.0 JIT (Sealed)** | Server hosts running mega-base worlds | Windows x64 Native C++ + embedded LuaJIT 2.1 engine (3.8×–4.4× speedup in 4,662-entity stress tests), zero save lock-in, sealed integrity verification | 👉 [`server-v2.0.0-beta1`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/server-v2.0.0-beta1) · [Workshop `3843479810`](https://steamcommunity.com/sharedfiles/filedetails/?id=3843479810) |
-| **DNH Native Host Manager** | Players/hosts wanting automatic DLL updates | Auto-fetches official native DLL updates from GitHub Releases with backup & rollback | 👉 [`dnh-v1.2.1`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/dnh-v1.2.1) · [Workshop `3846096084`](https://steamcommunity.com/sharedfiles/filedetails/?id=3846096084) |
+| **DNH Native Host Manager** | Players/hosts wanting automatic DLL updates | Auto-fetches official native DLL updates from GitHub Releases with backup & rollback | 👉 [`dnh-v1.2.2`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/dnh-v1.2.2) · [Workshop `3846096084`](https://steamcommunity.com/sharedfiles/filedetails/?id=3846096084) |
 
 > [!WARNING]
 > **Avoid Conflicts**: Do **NOT** enable both **Standard Pure (`3843218492`)** and **HyperSmooth Pro (`3852303403`)** simultaneously. Pick one edition and install its matching `bin64/dinput8.dll`.
@@ -115,3 +115,4 @@ All official releases and pre-releases are distributed on **[GitHub Releases](ht
 
 - **Project License**: [LICENSE](LICENSE) (Freeware Non-Commercial · All Rights Reserved · Copyright © 2026 Hakimi Tech Lab)
 - **Third-Party Open-Source Notices**: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (`libdeflate v1.23`, `mimalloc v2.1.7`, `LuaJIT 2.1`, `StarveJIT`, `DST-BCAS-Studio`, and `DST-KeyBind-UI`, each under its respective MIT License)
+
