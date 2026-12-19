@@ -47,7 +47,7 @@ All official releases and pre-releases are distributed on **[GitHub Releases](ht
 | **DST HyperCore Server v2.0 JIT (Sealed, Beta / Pre-release)** | Server hosts running mega-base worlds | Windows x64 Native C++ + embedded LuaJIT 2.1 engine (3.8×–4.4× speedup in 4,662-entity stress tests), zero save lock-in, sealed integrity verification | 👉 [`server-v2.0.0-beta1`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/server-v2.0.0-beta1) · [Workshop `3843479810`](https://steamcommunity.com/sharedfiles/filedetails/?id=3843479810) |
 | **DNH Native Host Manager** | Players/hosts wanting automatic DLL updates | Auto-fetches official native DLL updates from GitHub Releases with backup & rollback | 👉 [`dnh-v1.2.2`](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/dnh-v1.2.2) · [Workshop `3846096084`](https://steamcommunity.com/sharedfiles/filedetails/?id=3846096084) |
 
-> Channel note: "Latest" on the Releases page refers to the Standard Pure channel only. The legacy server bundle v1.6.0-beta6 shipped with v2.9.11-pure and server-v2.0.0-beta1 are separate channels; server hosts should pick the one they need.
+> "Latest" on the Releases page refers to Standard Pure. For legacy v1.6.0-beta6 servers on Windows, download the standalone `iphlpapi.dll` from [v2.9.11-pure](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/v2.9.11-pure) and use it with Workshop mod `3843479810`. Keep it separate from the v2.0 server package.
 > [!WARNING]
 > **Avoid Conflicts**: Do **NOT** enable both **Standard Pure (`3843218492`)** and **HyperSmooth Pro (`3852303403`)** simultaneously. Pick one edition and install its matching `bin64/dinput8.dll`.
 
