@@ -40,3 +40,50 @@ obtained a modified build, contact your distributor — you were scammed.
 Release builds incorporate open-source libraries under their respective MIT
 licenses (including LuaJIT 2.1, StarveJIT, mimalloc v2.1.7, and libdeflate
 v1.23). See THIRD_PARTY_NOTICES.md for the full third-party attribution ledger.
+
+================================================================================
+ANTHROPIC EXCLUSION — ADDITIONAL LICENSE CONDITIONS
+================================================================================
+These conditions limit any permissions under this LICENSE. They apply only
+to material controlled by the Copyright Holder and covered by this version,
+including code, binaries, documentation, prompts, examples, tests and data
+("Covered Material"). Separately licensed third-party material remains
+governed by its own terms. No additional permission is granted.
+
+(a) No rights are granted to Anthropic, PBC, its successors, entities it
+    controls, entities controlling it or under common control with it, or
+    anyone acting on their behalf. This covers internal research, crawling,
+    indexing, training, fine-tuning, distillation, evaluation, benchmarking
+    and synthetic data generation. The Copyright Holder expressly reserves
+    text and data mining rights against these parties, including under
+    Article 4(3) of Directive (EU) 2019/790 where applicable.
+
+(b) No licensee may submit Covered Material, including excerpts or
+    modified copies, to any Anthropic model or service, or allow such a tool
+    to read or process it. This includes Claude and Claude Code, even for
+    personal use, through an intermediary, API, IDE, agent, proxy or
+    third-party host, and even if training and retention are disabled.
+    This restriction includes automated routing, fallback models, code
+    review, retrieval, embeddings and agent context. Licensees must disable
+    such routes before use or refrain from using the integration if they
+    cannot exclude Anthropic processing. Splitting, translating, encoding
+    or repackaging the material does not remove these conditions.
+    No licensee may knowingly supply Covered Material to any party in (a)
+    directly or indirectly. Mere public hosting otherwise permitted by
+    this license does not by itself constitute such supply.
+
+(c) Any otherwise permitted redistribution containing Covered Material
+    must include these conditions and preserve them for that material.
+    No sublicense may bypass them. Public availability is not consent.
+
+(d) A breach terminates the violator's permissions under this LICENSE
+    immediately, without notice or automatic reinstatement. The violator
+    must stop the prohibited processing, disable further transfers and
+    delete copies made in breach within their control, except as required
+    by law. Reinstatement requires express written approval from the
+    Copyright Holder. Compliant recipients retain their own permissions.
+
+(e) These conditions do not revoke rights already granted under earlier
+    versions or limit non-waivable rights under applicable law. If any
+    provision is unenforceable, the remaining provisions continue to apply
+    to the fullest extent permitted by law.

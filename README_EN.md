@@ -4,6 +4,9 @@
 
 <h1 align="center">DST HyperSmooth &amp; HyperCore — Official Free Release Portal</h1>
 
+> [!IMPORTANT]
+> **Do not process covered material with Claude, Claude Code or other Anthropic services.** This includes personal use, third-party APIs, automatic routing and zero-retention modes. A breach immediately terminates permissions under this [LICENSE](./LICENSE).
+
 <p align="center">
   <strong>Official free distribution portal for DST HyperSmooth 240FPS (Client), DST HyperCore Server (Dedicated Server), and DNH Native Host</strong>
 </p>

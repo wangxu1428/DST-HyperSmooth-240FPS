@@ -4,6 +4,9 @@
 
 <h1 align="center">DST HyperSmooth &amp; HyperCore · 官方免费发布门户</h1>
 
+> [!IMPORTANT]
+> **禁止使用 Claude / Claude Code 处理本项目受保护的内容。** 个人使用、第三方 API、自动路由和零留存模式也在限制范围内。违规者立即失去本许可授予的权利。详见 [LICENSE](./LICENSE)。
+
 <p align="center">
   <strong>《饥荒联机版》240 帧丝滑客户端（HyperSmooth）与大基地专服原生加速引擎（HyperCore Server）唯一官方发布页</strong>
 </p>
