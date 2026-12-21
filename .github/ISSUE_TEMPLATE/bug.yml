@@ -1,0 +1,30 @@
+name: 故障反馈 / Bug report
+description: 崩溃、卡顿、光影异常、安装或退出问题 / Report a problem
+body:
+  - type: markdown
+    attributes:
+      value: 请先搜索已有问题。每单一件事，可用中文或英文。此处公开，请勿上传账号、令牌、个人路径或完整转储。
+  - type: input
+    id: version
+    attributes:
+      label: 产品与版本 / Edition and version
+      placeholder: Pro 3.1.4.5 U1 或 Pure 2.9.12
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 发生了什么？如何复现？ / What happened and how to reproduce
+      description: 写下操作顺序、预期和实际结果，偶发问题请估计频率。
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: 运行环境 / Setup
+      description: 游戏版本、系统、显卡与驱动、渲染后端、相关模组。不确定可留空。
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 补充材料 / Optional evidence
+      description: 可贴打码截图、短视频或出错前后的少量日志。
