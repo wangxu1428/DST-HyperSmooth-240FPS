@@ -8,9 +8,10 @@
 > **Do not process covered material with Claude, Claude Code or other Anthropic services.** This includes personal use, third-party APIs, automatic routing and zero-retention modes. A breach immediately terminates permissions under this [LICENSE](./LICENSE).
 
 
-**[Report a bug](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/issues/new/choose) · [Search existing issues](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/issues) · [Download the Windows installer](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/download/v3.1.4.5-unified-fix1/HyperSmooth-U1-Windows-x64.zip)**
+**[Report a bug](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/issues/new/choose) · [Search existing issues](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/issues) · [Download the Windows installer](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/download/v3.1.4.5-unified-fix2/HyperSmooth-U1-Windows-x64.zip)**
 
-**U1 Fix 1** · Fixes a startup crash when HyperSmooth and DNH load together. Both Pure and Pro use this update. Close DST and run the updated installer. Keep DNH and your existing settings.
+**U1 Fix 2** · Fixes a Lua error when opening Pro hotkeys from Controls. Native OpenGL keeps the full editor. ANGLE offers a compact FPS panel with a selectable F1–F12 shortcut. Includes the DNH fix.
+
 
 GitHub Issues is the official bug tracker. Add details to an existing issue when possible. Include versions, steps and observed behavior. Remove account IDs, tokens and personal paths from logs. Workshop comments and QQ are for discussion.
 
@@ -19,7 +20,7 @@ GitHub Issues is the official bug tracker. Add details to an existing issue when
 - [Pure 2.9.12](https://steamcommunity.com/sharedfiles/filedetails/?id=3843218492) keeps stock rendering and focuses on frame pacing.
 - [Pro 3.1.4.5](https://steamcommunity.com/sharedfiles/filedetails/?id=3852303403) adds lighting, reflections, a sun-only shadow option and visual presets. F8 opens the panel on a fresh native OpenGL setup.
 
-Both use [HyperSmooth-U1-Windows-x64.zip](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/download/v3.1.4.5-unified-fix1/HyperSmooth-U1-Windows-x64.zip). [Release notes and checksums](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/v3.1.4.5-unified-fix1)
+Both use [HyperSmooth-U1-Windows-x64.zip](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/download/v3.1.4.5-unified-fix2/HyperSmooth-U1-Windows-x64.zip). [Release notes and checksums](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/v3.1.4.5-unified-fix2)
 
 1. Subscribe to one edition. Disable and uninstall local test builds using their original restore script.
 2. Close DST and local servers. Extract outside the game folder and run `一键安装.bat`. Verify the path and confirm with Y. Cancel if another tool manages the same DLL.

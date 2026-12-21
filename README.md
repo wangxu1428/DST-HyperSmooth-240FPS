@@ -8,9 +8,10 @@
 > **禁止使用 Claude / Claude Code 处理本项目受保护的内容。** 个人使用、第三方 API、自动路由和零留存模式也在限制范围内。违规者立即失去本许可授予的权利。详见 [LICENSE](./LICENSE)。
 
 
-**[提交故障报告 · New issue](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/issues/new/choose)　｜　[查看已有问题](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/issues)　｜　[下载 Windows 统一安装包](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/download/v3.1.4.5-unified-fix1/HyperSmooth-U1-Windows-x64.zip)**
+**[提交故障报告 · New issue](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/issues/new/choose)　｜　[查看已有问题](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/issues)　｜　[下载 Windows 统一安装包](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/download/v3.1.4.5-unified-fix2/HyperSmooth-U1-Windows-x64.zip)**
 
-**U1 Fix 1** · 修复 HyperSmooth 与 DNH 同时加载时可能发生的启动闪退。Pure 和 Pro 共用此更新。已安装 U1 的玩家关闭游戏后运行新版「一键安装.bat」即可保留原有设置，无需删除 DNH。
+**U1 Fix 2** · 修复 Pro 在「设置 → 控制」点击「自定义快捷键」时的 Lua 报错。原生 OpenGL 打开完整快捷键面板。ANGLE 兼容模式提供简易帧率面板，可设置 F1 至 F12 作为面板快捷键。保留 DNH 兼容修复，纯净版按键入口不变。
+
 
 **GitHub Issues 是正式反馈渠道。** 先搜相同问题，已有记录请在原帖补充。每个新问题单独提交，写明版本、复现步骤、预期和实际结果。QQ 群 978808336 与工坊评论用于交流。请遮盖日志中的账号、令牌和个人路径，无需上传完整转储。
 
@@ -21,7 +22,7 @@
 | [纯净版 2.9.12](https://steamcommunity.com/sharedfiles/filedetails/?id=3843218492) | 保留原版画面与渲染路径，专注高帧和操作流畅度。无需启用 Pro。 |
 | [Pro 3.1.4.5](https://steamcommunity.com/sharedfiles/filedetails/?id=3852303403) | 高帧渲染配合手绘画面预设、光影、雨天水纹和倒影。无需高清材质包。原生 OpenGL 新装默认按 F8 打开面板。 |
 
-两个版本共用 **[HyperSmooth-U1-Windows-x64.zip](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/download/v3.1.4.5-unified-fix1/HyperSmooth-U1-Windows-x64.zip)**。旧版独立 DLL 需要更新。[发行说明与校验值](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/v3.1.4.5-unified-fix1)
+两个版本共用 **[HyperSmooth-U1-Windows-x64.zip](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/download/v3.1.4.5-unified-fix2/HyperSmooth-U1-Windows-x64.zip)**。旧版独立 DLL 需要更新。[发行说明与校验值](https://github.com/wangxu1428/DST-HyperSmooth-240FPS/releases/tag/v3.1.4.5-unified-fix2)
 
 1. 订阅一个版本。装过本地群测包的请先停用本地入口并用原包卸载还原。
 2. 完全退出游戏与本地服务器，把 ZIP 解压到游戏目录外。双击 `一键安装.bat`，核对路径后输入 Y。其他工具正在管理同名 DLL 时请取消并先核对。
